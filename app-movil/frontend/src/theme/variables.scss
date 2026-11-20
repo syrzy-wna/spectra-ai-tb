@@ -1,49 +1,147 @@
-$color-main:      #050a30;
-$color-bg:        #ffffff;
-$color-bg-soft:   #f9f9f9;
-$color-surface-1: #f1f5ff;
-$color-surface-2: #fff8e7;
-$color-accent:    #f5c26b;
+@use 'sass:color';
 
-$state-low:       #e6f8ea;
-$state-medium:    #fff5e0;
-$state-high:      #ffeaef;
 
-$ink-strong:      #03061b;
+// --- Palet Jenama KKM ---
+$kkm-blue:        #005BAC;   // Warna Utama — Biru KKM
+$kkm-blue-dark:   #004A8F;   // Keadaan tuding/aktif
+$kkm-blue-light:  #E8F1FB;   // Permukaan biru lembut
+$kkm-teal:        #00A6A6;   // Aksen sekunder
+$kkm-teal-light:  #E0F7F7;   // Permukaan firus lembut
 
-$radius-12:       12px;
-$radius-16:       16px;
-$radius-24:       24px;
-$radius-30:       30px;
-$radius-pill:     999px;
+// --- Warna Semantik ---
+$color-success:   #2E7D32;
+$color-success-bg:#E8F5E9;
+$color-warning:   #F9A825;
+$color-warning-bg:#FFF8E1;
+$color-danger:    #D32F2F;
+$color-danger-bg: #FFEBEE;
 
-$font-14:         14px;
-$font-18:         18px;
-$font-20:         20px;
-$font-24:         24px;
+// --- Warna Neutral ---
+$color-bg:        #F7F9FC;   // Latar belakang halaman
+$color-surface:   #FFFFFF;   // Kad/permukaan
+$color-border:    #E2E8F0;   // Garis pemisah
+$color-text-dark: #0D1B2A;   // Tajuk
+$color-text-body: #2D3748;   // Teks kandungan
+$color-text-muted:#6B7A8F;   // Teks sekunder
+$color-text-hint: #A0AEC0;   // Teks pembayang
 
-$shadow-soft:     0 1px 4px rgba(0,0,0,0.1);
-$shadow-card:     0 2px 4px rgba(0,0,0,0.1);
+// --- Bayang-bayang ---
+$shadow-xs:  0 1px 3px rgba(0,0,0,0.06), 0 1px 2px rgba(0,0,0,0.04);
+$shadow-sm:  0 2px 8px rgba(0,91,172,0.08), 0 1px 3px rgba(0,0,0,0.06);
+$shadow-md:  0 4px 16px rgba(0,91,172,0.12), 0 2px 6px rgba(0,0,0,0.06);
+$shadow-lg:  0 8px 32px rgba(0,91,172,0.16), 0 4px 12px rgba(0,0,0,0.08);
+$shadow-xl:  0 16px 48px rgba(0,91,172,0.18), 0 8px 24px rgba(0,0,0,0.10);
 
-@mixin surface-outline($bg: $color-bg, $border: $color-main, $radius: $radius-16) {
-  background-color: $bg;
-  border: 2px solid $border;
+// --- Jejari Bucu ---
+$radius-sm:   8px;
+$radius-md:   12px;
+$radius-lg:   16px;
+$radius-xl:   20px;
+$radius-2xl:  24px;
+$radius-pill: 999px;
+
+// --- Tipografi ---
+$font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+$font-xs:     12px;
+$font-sm:     13px;
+$font-base:   14px;
+$font-md:     15px;
+$font-lg:     16px;
+$font-xl:     18px;
+$font-2xl:    20px;
+$font-3xl:    24px;
+$font-4xl:    28px;
+
+// --- Jarak Ruang ---
+$space-xs:  4px;
+$space-sm:  8px;
+$space-md:  12px;
+$space-lg:  16px;
+$space-xl:  20px;
+$space-2xl: 24px;
+$space-3xl: 32px;
+$space-4xl: 40px;
+
+// --- Peralihan ---
+$transition-fast:   150ms cubic-bezier(0.4, 0, 0.2, 1);
+$transition-normal: 250ms cubic-bezier(0.4, 0, 0.2, 1);
+$transition-slow:   400ms cubic-bezier(0.4, 0, 0.2, 1);
+
+// ============================================================
+//  Mixins
+// ============================================================
+
+@mixin card($padding: $space-2xl, $radius: $radius-lg) {
+  background: $color-surface;
   border-radius: $radius;
+  padding: $padding;
+  box-shadow: $shadow-sm;
+  border: 1px solid $color-border;
 }
 
-@mixin btn-variant($bg, $ink: $color-main, $radius: $radius-12, $pad-y: 16px) {
-  --background: #{$bg};
-  --color: #{$ink};
+@mixin card-elevated($padding: $space-2xl, $radius: $radius-lg) {
+  background: $color-surface;
+  border-radius: $radius;
+  padding: $padding;
+  box-shadow: $shadow-md;
+}
+
+@mixin btn-primary($radius: $radius-md) {
+  --background: #{$kkm-blue};
+  --background-hover: #{$kkm-blue-dark};
+  --background-activated: #{$kkm-blue-dark};
+  --color: #ffffff;
   --border-radius: #{$radius};
-  --padding-top: #{$pad-y};
-  --padding-bottom: #{$pad-y};
-  --box-shadow: none;
-  font-weight: bold;
-  ion-icon { margin-right: 8px; }
+  --padding-top: 14px;
+  --padding-bottom: 14px;
+  --box-shadow: #{$shadow-sm};
+  font-weight: 600;
+  font-size: $font-base;
+  letter-spacing: 0.3px;
 }
 
+@mixin btn-secondary($radius: $radius-md) {
+  --background: #{$kkm-blue-light};
+  --background-hover: #{color.adjust($kkm-blue-light, $lightness: -4%)};
+  --color: #{$kkm-blue};
+  --border-radius: #{$radius};
+  --padding-top: 14px;
+  --padding-bottom: 14px;
+  --box-shadow: none;
+  font-weight: 600;
+  font-size: $font-base;
+}
+
+@mixin btn-teal($radius: $radius-md) {
+  --background: #{$kkm-teal};
+  --color: #ffffff;
+  --border-radius: #{$radius};
+  --padding-top: 14px;
+  --padding-bottom: 14px;
+  --box-shadow: #{$shadow-sm};
+  font-weight: 600;
+}
+
+// ============================================================
+//  Pembolehubah CSS
+// ============================================================
 :root {
-  --tb-color-main: #{$color-main};
-  --tb-bg: #{$color-bg};
-  --tb-text: #{$font-14};
+  --kkm-blue:       #{$kkm-blue};
+  --kkm-teal:       #{$kkm-teal};
+  --color-bg:       #{$color-bg};
+  --color-surface:  #{$color-surface};
+  --color-border:   #{$color-border};
+  --color-text:     #{$color-text-body};
+  --shadow-md:      #{$shadow-md};
+  --ion-font-family: #{$font-family};
+  --ion-background-color: #{$color-bg};
+  --ion-text-color: #{$color-text-body};
+  --ion-color-primary: #{$kkm-blue};
+  --ion-color-primary-rgb: 0,91,172;
+  --ion-color-primary-contrast: #ffffff;
+  --ion-color-primary-shade: #{$kkm-blue-dark};
+  --ion-color-primary-tint: #{color.adjust($kkm-blue, $lightness: 10%)};
+  --ion-color-secondary: #{$kkm-teal};
+  --ion-color-secondary-rgb: 0,166,166;
+  --ion-color-secondary-contrast: #ffffff;
 }

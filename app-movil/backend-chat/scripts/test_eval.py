@@ -1,84 +1,76 @@
-
 import sys
 import os
 import matplotlib.pyplot as plt
 import pandas as pd
+
 sys.path.append(os.path.abspath(".."))
 from server import evaluate_question
 
-# Lista de preguntas a evaluar
-preguntas = [
-    "¿Qué síntomas presenta la tuberculosis pulmonar?",
-    "¿Cómo se contagia la tuberculosis?",
-    "¿Cuánto dura el tratamiento contra la tuberculosis?",
+# Senarai soalan untuk penilaian / Questions to evaluate
+questions = [
+    "Apakah simptom tuberkulosis pulmonari?",
+    "Bagaimana tuberkulosis berjangkit?",
+    "Berapa lama rawatan tuberkulosis?",
 ]
 
-# Valores de k a probar
-valores_k = range(1, 6)
+# Nilai k untuk diuji / Values of k to test
+k_values = range(1, 6)
 
-# Crear dataframe para registrar resultados
-datos = []
+# DataFrame untuk merekod keputusan / DataFrame to record results
+data = []
 
-print("Iniciando evaluación de múltiples preguntas...\n")
+print("Memulakan penilaian pelbagai soalan...\n")
 
-for pregunta in preguntas:
-    print(f"\nPregunta: {pregunta}\n")
+for question in questions:
+    print(f"\nSoalan: {question}\n")
 
     ks = []
-    tiempos_total = []
-    tiempos_modelo = []
-    tokens_prompt = []
+    masa_total = []
+    masa_model = []
+    token_prompt = []
 
-    for k in valores_k:
+    for k in k_values:
         print(f"k = {k}")
-        resultado = evaluate_question(pregunta, k=k)
+        result = evaluate_question(question, k=k)
 
-        print(f"    Tiempo total: {resultado['time_total']} s | Modelo: {resultado['time_model']} s | Tokens: {resultado['tokens']} |")
+        print(
+            f"    Masa keseluruhan: {result['time_total']} s | "
+            f"Model: {result['time_model']} s | "
+            f"Token: {result['tokens']}"
+        )
 
-        datos.append({
-            "Pregunta": pregunta,
+        data.append({
+            "Soalan": question,
             "k": k,
-            "Tiempo Total (ms)": round(resultado['time_total'] * 1000, 2),
-            "Tiempo Modelo (ms)": round(resultado['time_model'] * 1000, 2),
-            "Tokens Prompt Estimados": resultado['tokens'],
+            "Masa Keseluruhan (ms)": round(result['time_total'] * 1000, 2),
+            "Masa Model (ms)": round(result['time_model'] * 1000, 2),
+            "Token Prompt Dianggarkan": result['tokens'],
         })
 
         ks.append(k)
-        tiempos_total.append(resultado['time_total'])
-        tiempos_modelo.append(resultado['time_model'])
-        tokens_prompt.append(resultado['tokens'])
+        masa_total.append(result['time_total'])
+        masa_model.append(result['time_model'])
+        token_prompt.append(result['tokens'])
 
-    # Gráfica de Tiempo Total
-    plt.figure(figsize=(7, 4))
-    plt.plot(ks, [t * 1000 for t in tiempos_total], marker='o')
-    plt.title(f"{pregunta} - Tiempo Total (ms)")
-    plt.xlabel("Número de Chunks (k)")
-    plt.ylabel("Tiempo Total (ms)")
-    plt.grid(True)
+    # Graf Masa Keseluruhan / Total Time Chart
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 4))
+
+    ax1.plot(ks, [t * 1000 for t in masa_total], marker='o')
+    ax1.set_title(f"Masa Keseluruhan (ms)\n{question[:50]}")
+    ax1.set_xlabel("Bilangan Chunks (k)")
+    ax1.set_ylabel("Masa (ms)")
+    ax1.grid(True)
+
+    ax2.plot(ks, token_prompt, marker='o', color='orange')
+    ax2.set_title(f"Token Prompt Dianggarkan\n{question[:50]}")
+    ax2.set_xlabel("Bilangan Chunks (k)")
+    ax2.set_ylabel("Token")
+    ax2.grid(True)
+
     plt.tight_layout()
     plt.show()
 
-    # Gráfica de Tiempo del Modelo
-    plt.figure(figsize=(7, 4))
-    plt.plot(ks, [t * 1000 for t in tiempos_modelo], marker='o')
-    plt.title(f"{pregunta} - Tiempo del Modelo (ms)")
-    plt.xlabel("Número de Chunks (k)")
-    plt.ylabel("Tiempo del Modelo (ms)")
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-
-    # Gráfica de Tokens Estimados
-    plt.figure(figsize=(7, 4))
-    plt.plot(ks, tokens_prompt, marker='o')
-    plt.title(f"{pregunta} - Tokens Estimados del Prompt")
-    plt.xlabel("Número de Chunks (k)")
-    plt.ylabel("Tokens Estimados")
-    plt.grid(True)
-    plt.tight_layout()
-    plt.show()
-
-# Guardar resultados en CSV
-df_resultados = pd.DataFrame(datos)
-df_resultados.to_csv("evaluation.csv", index=False)
-print("\nSaved in evaluation.csv")
+# Simpan keputusan dalam CSV / Save results to CSV
+df_results = pd.DataFrame(data)
+df_results.to_csv("evaluation.csv", index=False)
+print("\nKeputusan disimpan dalam evaluation.csv")

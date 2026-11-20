@@ -1,61 +1,42 @@
-# X-Ray Image Validator using OpenAI CLIP
+# Perkhidmatan Pengesahan Imej X-Ray (OpenAI CLIP) — SPECTRA AI-TB
 
-> ⚙️ This microservice uses OpenAI’s CLIP model to verify whether a given image is a chest X-ray or not. It runs on Flask and supports base64 image input for easy integration with mobile or web apps.
-
----
-
-## Descripción (Español)
-
-Este microservicio utiliza el modelo CLIP de OpenAI para verificar si una imagen dada corresponde a una radiografía de tórax. Recibe imágenes en base64, compara semánticamente contra distintas clases (como “selfie”, “paisaje”, etc.) y devuelve la probabilidad de que sea una radiografía.
+> Mikroservis REST API berasaskan Flask yang menggunakan model **OpenAI CLIP (`ViT-B/32`)** untuk mengesahkan sama ada imej yang dimuat naik oleh pengguna adalah imej radiografi dada (*Chest X-Ray*) yang sah sebelum dianalisis oleh model CNN.
 
 ---
 
-## Tecnologías utilizadas
+## Ciri-Ciri Utama
 
-- `CLIP` (OpenAI): modelo preentrenado para visión y lenguaje
-- `Flask`: servidor ligero en Python
-- `torch`: backend para deep learning
-- `Pillow`: procesamiento de imágenes
-- `base64`: manejo de imágenes codificadas
+- **Pengesahan Semantik CLIP**: Membandingkan imej yang dimuat naik dengan pelbagai kelas imej (X-Ray dada, imej perubatan lain, foto manusia, objek umum) untuk menolak imej yang tidak berkaitan.
+- **Sokongan DICOM & Imej Standard**: Menyokong input Base64 bagi imej PNG/JPG dan fail DICOM (`.dcm`).
 
 ---
 
-## Instalación
+## Cara Menjalankan Perkhidmatan
 
-1. **Instalar dependencias**
-```bash
-pip install flask flask-cors torch Pillow
-pip install git+https://github.com/openai/CLIP.git
-```
+1. **Pasang pakej keperluan**
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-2. **Ejecutar el servidor**
-```bash
-python server.py
-```
+2. **Mulakan pelayan**
+   ```bash
+   python server.py
+   ```
+   Pelayan akan berjalan pada `http://0.0.0.0:5002`.
 
 ---
 
-## Endpoints
+## Endpoint API
 
-### ✅ `POST /validate-xray`
-
-**Entrada:**
-```json
-{
-  "image": "<base64 string>"
-}
-```
-
-**Salida:**
-```json
-{
-  "is_xray": true,
-  "score": 0.8635,
-  "all_probs": {
-    "a chest X-ray image": 0.86,
-    "a dog photo": 0.04,
-    "a selfie": 0.01,
-    ...
-  }
-}
-```
+- `GET /ping`: Semakan status kesihatan pelayan.
+- `POST /validate-xray`:
+  - **Input**: `{"image": "<rentetan base64>"}`
+  - **Output**:
+    ```json
+    {
+      "is_xray": true,
+      "score": 0.9124,
+      "top_label": "a chest X-ray radiograph showing lungs and ribs",
+      "all_probs": { ... }
+    }
+    ```

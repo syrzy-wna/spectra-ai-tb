@@ -1,11 +1,10 @@
-// src/app/services/typewriter.service.ts
 import { Injectable, NgZone } from '@angular/core';
 
 @Injectable({ providedIn: 'root' })
 export class TypewriterService {
   constructor(private zone: NgZone) {}
 
-  // Versión original (para objetos {contentFull, contentRendered})
+  // Animasi penaipan untuk objek berbentuk {contentFull, contentRendered}
   animate(
     target: { contentFull: string; contentRendered: string; isTyping?: boolean },
     opts: { typingSpeedMs?: number; smartPauses?: boolean; onTick?: () => void } = {}
@@ -27,7 +26,7 @@ export class TypewriterService {
         return;
       }
 
-      const chunkSize = 1 + Math.floor(Math.random() * 2); // 1–2 chars
+      const chunkSize = 1 + Math.floor(Math.random() * 2); // 1–2 aksara
       const next = target.contentFull.slice(i, i + chunkSize);
       target.contentRendered += next;
       i += chunkSize;
@@ -50,12 +49,11 @@ export class TypewriterService {
     return () => { cancelled = true; target.isTyping = false; };
   }
 
-  // NUEVO: versión para tu ChatMsg {text, renderedText}
+  // Pembalut kemudahan untuk animasi objek ChatMsg berbentuk {text, renderedText}
   animateMsg(
     msg: { text: string; renderedText: string; isTyping?: boolean },
     opts: { typingSpeedMs?: number; smartPauses?: boolean; onTick?: () => void } = {}
   ) {
-    // Proxy que mapea a las claves que usa animate()
     const proxy = {
       get contentFull() { return msg.text; },
       set contentFull(v: string) { msg.text = v; },

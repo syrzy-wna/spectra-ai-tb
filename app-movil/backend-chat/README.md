@@ -1,120 +1,53 @@
-# Chat-Service: RAG-based Medical Recommendation System using DeepSeek via OpenRouter
+# Perkhidmatan Pembantu Klinikal AI (RAG + DeepSeek-R1) — SPECTRA AI-TB
 
-> 🔍 This microservice provides tuberculosis-related recommendations based on semantic search and natural language processing, using FAISS, Sentence Transformers, and DeepSeek via OpenRouter API.
-
----
-
-## Descripción (Español)
-
-Este servicio web está diseñado como parte de una aplicación de diagnóstico médico, enfocada en la tuberculosis. Utiliza Recuperación aumentada por generación (RAG) para buscar información relevante en un PDF médico preprocesado y genera respuestas usando el modelo DeepSeek a través de OpenRouter.
+> Mikroservis REST API berasaskan Flask untuk menjana cadangan pengurusan klinikal Tuberkulosis menggunakan carian semantik **FAISS**, **SentenceTransformers**, dan model **DeepSeek-R1** melalui OpenRouter API, lengkap dengan mod sandaran (*fallback*) Garis Panduan Amalan Klinikal (CPG) KKM.
 
 ---
 
-## Features / Funcionalidades
+## Ciri-Ciri Utama
 
-- Recuperación semántica con FAISS
-- Respuestas generadas por IA (DeepSeek)
-- Multilenguaje (modelo de embeddings multilingüe)
-- Endpoint REST listo para producción
-- Compatible con Render, Replit o despliegue local
+- **Carian Semantik (RAG)**: Mencari petikan garis panduan klinikal yang paling relevan menggunakan indeks vektor FAISS (`faiss_index.bin` & `faiss_chunks.pkl`).
+- **Integrasi LLM & Mod Sandaran KKM**: Menggunakan model `deepseek/deepseek-r1` melalui OpenRouter dan beralih secara automatik kepada cadangan klinikal CPG KKM sekiranya kunci API tiada atau sambungan internet terputus.
+- **Kesedaran Konteks Diagnosis**: Menerima status diagnosis dan peratus kebarangkalian TB daripada analisis CNN untuk memberikan jawapan yang tepat.
 
 ---
 
-## Estructura del proyecto / Project structure
+## Struktur Direktori
+
 ```
-chat-service/
-│
-├── server.py               # Código principal del servidor Flask
-├── requirements.txt        # Dependencias del proyecto
-├── .env                    # Variables de entorno (API keys)
-├── render.yaml             # Configuración de despliegue para Render
-├── resources/
-│   ├── faiss_index.bin     # Índice vectorial de FAISS
-│   └── faiss_chunks.pkl    # Fragmentos de texto embebidos
+backend-chat/
+├── server.py               # Kod utama pelayan Flask (Port 5001)
+├── requirements.txt        # Senarai pakej Python
+├── .env                    # Pemboleh ubah persekitaran (OPENROUTER_API_KEY)
+├── render.yaml             # Konfigurasi deployment Render
+└── resources/
+    ├── faiss_index.bin     # Indeks vektor FAISS
+    └── faiss_chunks.pkl    # Petikan teks garis panduan perubatan
 ```
 
 ---
 
-## ⚙️ Instalación rápida / Quick Setup
+## Cara Menjalankan Perkhidmatan
 
-1. **Clona el repositorio**
-```bash
-git clone https://github.com/tu_usuario/chat-service.git
-cd chat-service
-```
+1. **Pasang pakej keperluan**
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-2. **Instala dependencias**
-```bash
-pip install -r requirements.txt
-```
+2. **Tetapkan fail `.env` (Pilihan)**
+   ```env
+   OPENROUTER_API_KEY=sk-or-v1-xxxxxx
+   ```
 
-3. **Crea un archivo `.env` con tu API Key**
-```env
-OPENROUTER_API_KEY=sk-xxxxxx
-```
-
-4. **Ejecuta el servidor**
-```bash
-python server.py
-```
+3. **Mulakan pelayan**
+   ```bash
+   python server.py
+   ```
+   Pelayan akan berjalan pada `http://0.0.0.0:5001`.
 
 ---
 
-## Endpoints
+## Endpoint API
 
-### ✅ `GET /ping`
-- Verifica que el servicio esté activo.
-- Respuesta:
-```json
-{
-  "message": "Chat backend (DeepSeek via OpenRouter) activo ✅"
-}
-```
-
-### 💬 `POST /recommendation`
-- Genera una recomendación médica basada en la pregunta enviada.
-
-**Body JSON:**
-```json
-{
-  "question": "¿Cuáles son los síntomas de la tuberculosis?",
-  "custom_prompt": "Opcional: sobrescribir el prompt base"
-}
-```
-
-**Respuesta:**
-```json
-{
-  "answer": "La tuberculosis puede presentar tos persistente, fiebre, sudores nocturnos y pérdida de peso."
-}
-```
-
----
-
-## Requisitos técnicos / Requirements
-
-- Python 3.10
-- OpenRouter API Key
-- FAISS y Sentence Transformers
-
----
-
-## Despliegue en Render (opcional)
-
-Este proyecto incluye un archivo `render.yaml` para ser desplegado fácilmente en [Render](https://render.com/).
-
----
-
-## Licencia
-
-MIT License.  
-Este microservicio puede reutilizarse con fines académicos o clínicos no comerciales.
-
----
-
-## Autor
-
-**Nombre del autor:** Camily Bravo Flores
-**Tesis:** *Desarrollo de Aplicación Móvil para el Diagnóstico Temprano de Tuberculosis Integrando CNN y PLN*  
-**Institución:** Universidad Técnica de Machala
-**Correo electrónico:** [camilybravo@gmail.com]
+- `GET /ping`: Semakan status kesihatan pelayan.
+- `POST /recommendation` (juga menyokong `POST /chat`): Menerima JSON `{"question": "...", "context": {"diagnosis": "...", "probability": 85.0}}` dan memulangkan `{"ok": true, "answer": "...", "content": "..."}`.

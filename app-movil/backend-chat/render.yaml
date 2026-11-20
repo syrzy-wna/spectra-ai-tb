@@ -1,9 +1,9 @@
 services:
   - type: web
-    name: chat-backend
+    name: spectra-ai-tb-chat
     env: python
     buildCommand: pip install -r requirements.txt
-    startCommand: python server.py
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
     envVars:
       - key: OPENROUTER_API_KEY
         sync: false

@@ -9,6 +9,7 @@ from sklearn.metrics import confusion_matrix, precision_score, recall_score, f1_
 # 1. Configuración
 # ---------------------------
 TFLITE_MODEL_PATH = "final_model.tflite"   
+val_dir = "../../dataset/val"
 test_dir = "../../dataset/test"
 img_size = (224, 224)
 batch_size = 32   # tamaño del generador
@@ -39,9 +40,18 @@ input_shape = input_details[0]['shape']
 print("Input shape TFLite:", input_shape) 
 
 # ---------------------------
-# 3. Generador de test
+# 3. Generadores de Validación y Test (Sin fugas de umbral sobre Test)
 # ---------------------------
+val_datagen = ImageDataGenerator(rescale=1./255)
 test_datagen = ImageDataGenerator(rescale=1./255)
+
+val_generator = val_datagen.flow_from_directory(
+    val_dir,
+    target_size=img_size,
+    batch_size=batch_size,
+    class_mode='binary',
+    shuffle=False
+)
 
 test_generator = test_datagen.flow_from_directory(
     test_dir,
@@ -55,36 +65,40 @@ num_samples = len(test_generator.filenames)
 y_true = test_generator.classes
 filenames = test_generator.filenames
 
-# ---------------------------
-# 4. Predicción con TFLite (una imagen a la vez)
-# ---------------------------
-y_pred_probs = np.zeros(num_samples, dtype=np.float32)
 
-test_generator.reset()
-i = 0
-
-for batch_x, _ in test_generator:
-    current_batch_size = batch_x.shape[0]
-
-    for j in range(current_batch_size):
-        if i >= num_samples:
+def _predict_tflite(generator):
+    total = len(generator.filenames)
+    probs = np.zeros(total, dtype=np.float32)
+    generator.reset()
+    idx = 0
+    for batch_x, _ in generator:
+        cur_bs = batch_x.shape[0]
+        for j in range(cur_bs):
+            if idx >= total:
+                break
+            img = batch_x[j:j+1, ...].astype(input_details[0]['dtype'])
+            interpreter.set_tensor(input_index, img)
+            interpreter.invoke()
+            out = interpreter.get_tensor(output_index)
+            probs[idx] = float(out.ravel()[0])
+            idx += 1
+        if idx >= total:
             break
+    return probs
 
-        img = batch_x[j:j+1, ...].astype(input_details[0]['dtype'])
-        interpreter.set_tensor(input_index, img)
-        interpreter.invoke()
-        output = interpreter.get_tensor(output_index)  # (1, 1) o (1,)
-        y_pred_probs[i] = float(output.ravel()[0])
-        i += 1
 
-    if i >= num_samples:
-        break
+# ---------------------------
+# 4. Predicción con TFLite (Validación para umbral; Test para métricas finales)
+# ---------------------------
+y_val_true = val_generator.classes
+y_val_probs = _predict_tflite(val_generator)
+y_pred_probs = _predict_tflite(test_generator)
 
 print("\nPredicciones TFLite completadas.")
-print(f"Total muestras: {num_samples}")
+print(f"Total muestras val: {len(y_val_true)} | test: {num_samples}")
 
 # ---------------------------
-# 5. Búsqueda del mejor umbral
+# 5. Búsqueda del mejor umbral ESTRICTAMENTE EN VALIDACIÓN
 # ---------------------------
 if FORCED_THRESHOLD is None:
     thresholds = np.arange(0.10, 0.90, 0.01)
@@ -97,24 +111,24 @@ if FORCED_THRESHOLD is None:
     f1_values = []
 
     for thr in thresholds:
-        y_pred_temp = (y_pred_probs > thr).astype(int)
-        recall = recall_score(y_true, y_pred_temp)
-        f1 = f1_score(y_true, y_pred_temp)
+        y_pred_temp = (y_val_probs > thr).astype(int)
+        recall = recall_score(y_val_true, y_pred_temp)
+        f1 = f1_score(y_val_true, y_pred_temp)
         recall_values.append(recall)
         f1_values.append(f1)
 
-        # condición: recall >= 0.90 y mejor F1
+        # condición: recall >= 0.90 y mejor F1 (en VALIDACIÓN, nunca en TEST)
         if recall >= 0.90 and f1 > best_f1:
             best_f1 = f1
             best_threshold = thr
             best_recall = recall
-            best_precision = precision_score(y_true, y_pred_temp)
+            best_precision = precision_score(y_val_true, y_pred_temp)
 
-    print("\n=== Búsqueda de umbral ===")
+    print("\n=== Búsqueda de umbral (en VAL) ===")
     print(f"Mejor umbral (con recall >= 0.90): {best_threshold:.2f}")
-    print(f"Precision: {best_precision:.4f}")
-    print(f"Recall:    {best_recall:.4f}")
-    print(f"F1-Score:  {best_f1:.4f}")
+    print(f"Val Precision: {best_precision:.4f}")
+    print(f"Val Recall:    {best_recall:.4f}")
+    print(f"Val F1-Score:  {best_f1:.4f}")
     THRESHOLD = best_threshold
 else:
     THRESHOLD = FORCED_THRESHOLD

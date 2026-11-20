@@ -1,163 +1,1203 @@
-<ion-header>
-  <ion-toolbar>
-    <div class="logo-abs">
-      <img src="assets/logo.gif" alt="TB diagnosis" />
+<!-- ============================================================
+  SPECTRA AI-TB | Halaman Utama Mesra Pengguna (Consumer-Ready)
+  Clinical Decision Support System (CDSS) — Unit Tibi/Kusta
+  Pejabat Kesihatan Daerah Kuala Nerus · KKM
+============================================================ -->
+
+<!-- ── Pengepala Rasmi (3 Logo + Penunjuk Langkah + Tindakan Pantas) ── -->
+<ion-header class="ion-no-border">
+  <div class="sp-header">
+    <div class="sp-header__inner">
+      <!-- Kiri: 3 Logo & Nama Sistem -->
+      <div class="sp-header__brand">
+        <div class="sp-header__logos">
+          <img
+            src="assets/logo-kkm.png"
+            (error)="onLogoError($event, logoKkmUrl)"
+            referrerpolicy="no-referrer"
+            alt="Logo KKM"
+            class="sp-header__logo sp-header__logo--kkm"
+          />
+          <img
+            src="assets/logo-pkdkn.png"
+            (error)="onLogoError($event, logoPkdknUrl)"
+            referrerpolicy="no-referrer"
+            alt="Logo PKD Kuala Nerus"
+            class="sp-header__logo sp-header__logo--pkdkn"
+          />
+          <img
+            src="assets/logo-spectra.png"
+            (error)="onLogoError($event, logoSpectraUrl)"
+            referrerpolicy="no-referrer"
+            alt="Logo SPECTRA AI-TB"
+            class="sp-header__logo sp-header__logo--spectra"
+          />
+        </div>
+        <div class="sp-header__divider"></div>
+        <div class="sp-header__info">
+          <span class="sp-header__title">SPECTRA AI-TB</span>
+          <span class="sp-header__subtitle">{{ t('Unit Tibi & Kusta · PKD Kuala Nerus', 'TB & Leprosy Control Unit · Kuala Nerus DHO') }}</span>
+        </div>
+      </div>
+
+      <!-- Tengah: Penunjuk 3 Langkah Interaktif -->
+      <nav class="sp-stepper" [attr.aria-label]="t('Langkah saringan', 'Workflow steps')">
+        <button
+          type="button"
+          class="sp-step"
+          [class.active]="getActiveStep() === 1"
+          [class.done]="getActiveStep() > 1"
+          [class.clickable]="canNavigateToStep(1)"
+          [disabled]="!canNavigateToStep(1)"
+          (click)="goToStep(1)"
+        >
+          <span class="sp-step__num">
+            <ion-icon *ngIf="getActiveStep() > 1" name="checkmark-outline"></ion-icon>
+            <ng-container *ngIf="getActiveStep() === 1">1</ng-container>
+          </span>
+          <span class="sp-step__label">{{ t('Pilih X-Ray', 'Select CXR') }}</span>
+        </button>
+        <div class="sp-step__line" [class.done]="getActiveStep() > 1"></div>
+        <button
+          type="button"
+          class="sp-step"
+          [class.active]="getActiveStep() === 2"
+          [class.done]="getActiveStep() > 2"
+          [class.clickable]="canNavigateToStep(2)"
+          [disabled]="!canNavigateToStep(2)"
+          (click)="goToStep(2)"
+        >
+          <span class="sp-step__num">
+            <ion-icon *ngIf="getActiveStep() > 2" name="checkmark-outline"></ion-icon>
+            <ng-container *ngIf="getActiveStep() <= 2">2</ng-container>
+          </span>
+          <span class="sp-step__label">{{ t('Analisis AI', 'AI Triage') }}</span>
+        </button>
+        <div class="sp-step__line" [class.done]="getActiveStep() > 2"></div>
+        <button
+          type="button"
+          class="sp-step"
+          [class.active]="getActiveStep() === 3"
+          [class.clickable]="canNavigateToStep(3)"
+          [disabled]="!canNavigateToStep(3)"
+          (click)="goToStep(3)"
+        >
+          <span class="sp-step__num">3</span>
+          <span class="sp-step__label">{{ t('Keputusan', 'Diagnostic Review') }}</span>
+        </button>
+      </nav>
+
+      <!-- Kanan: Penukar Bahasa Dwibahasa, Akaun Pengguna & Butang Kes Baharu -->
+      <div class="sp-header__actions" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+        <div class="sp-lang-switch" role="group" [attr.aria-label]="t('Pilih Bahasa Paparan', 'Display Language')">
+          <button
+            type="button"
+            class="sp-lang-btn"
+            [class.is-active]="currentLang === 'ms'"
+            (click)="setLanguage('ms')"
+          >
+            BM (KKM)
+          </button>
+          <button
+            type="button"
+            class="sp-lang-btn"
+            [class.is-active]="currentLang === 'en'"
+            (click)="setLanguage('en')"
+          >
+            EN (Med)
+          </button>
+        </div>
+
+        <button
+          type="button"
+          class="sp-dev-btn"
+          *ngIf="currentUser?.is_admin"
+          (click)="openAdminPanel()"
+          [title]="t('Buka Panel Pembangun (Senarai Pengguna & Arkib GCS)', 'Open Developer Console (Users & GCS Archive)')"
+        >
+          <ion-icon name="terminal-outline"></ion-icon>
+          <span>{{ t('Panel Dev', 'Dev Panel') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="sp-auth-btn"
+          *ngIf="!currentUser"
+          (click)="openAuthModal()"
+          [attr.aria-label]="t('Log masuk atau daftar akaun pengguna', 'Sign in or create user account')"
+        >
+          <ion-icon name="person-circle-outline"></ion-icon>
+          <span>{{ t('Log Masuk', 'Sign In') }}</span>
+        </button>
+
+        <button
+          type="button"
+          class="sp-user-badge"
+          *ngIf="currentUser"
+          (click)="openAccountMenu()"
+          [title]="(currentUser.full_name || currentUser.email) + (currentUser.facility ? ' · ' + currentUser.facility : '')"
+        >
+          <img
+            *ngIf="currentUser.avatar_url"
+            [src]="currentUser.avatar_url"
+            referrerpolicy="no-referrer"
+            alt="Avatar"
+            class="sp-user-badge__avatar"
+          />
+          <span *ngIf="!currentUser.avatar_url" class="sp-user-badge__initials">{{ getUserInitials() }}</span>
+          <span class="sp-user-badge__name">{{ getUserShortName() }}</span>
+          <ion-icon name="chevron-down-outline" style="font-size:0.75rem;flex-shrink:0;"></ion-icon>
+        </button>
+
+        <button type="button" class="sp-header-reset-btn" *ngIf="hasSelectedImage || showResults" (click)="resetPage()">
+          <ion-icon name="refresh-outline"></ion-icon>
+          <span>{{ t('Kes Baharu', 'New Case') }}</span>
+        </button>
+      </div>
     </div>
-  </ion-toolbar>
+
+    <div class="sp-header__motto">
+      “Satu Hati, Satu Tekad: Memacu Kecemerlangan Kesihatan Kuala Nerus”
+    </div>
+    <div class="sp-header__stripe"></div>
+  </div>
 </ion-header>
 
+<!-- ── Kandungan Utama ── -->
+<ion-content class="sp-content">
+  <div class="sp-container">
 
-<!-- PÁGINA PRINCIPAL -->
-<ion-content class="ion-padding content-flex">
-  <div class="page-wrapper">
-    <div class="content-container">
-      <!-- ====================== Sección de carga ====================== -->
-      <ng-container *ngIf="!showResults">
-        <h1 class="page-title">Sube una foto de la radiografía</h1>
+    <!-- =====================================================================
+      LANGKAH 1: MUAT NAIK IMEJ CHEST X-RAY (Tiada imej dipilih)
+    ===================================================================== -->
+    <div class="sp-upload-stage" *ngIf="!showResults && !hasSelectedImage">
 
-        <ng-container *ngIf="!hasSelectedImage">
-          <div class="upload-container">
-            <div class="file-upload-area">
+      <div class="sp-hero">
+        <span class="sp-hero__pill">
+          <ion-icon name="sparkles-outline"></ion-icon>
+          {{ t('Saringan X-Ray Dada AI Bersepadu · CPG KKM & LHI 2025–2030', 'Integrated CXR AI Triage · MOH CPG & LHI 2025–2030') }}
+        </span>
+        <h1 class="sp-hero__title">{{ t('Saringan X-Ray Dada (CXR) Pelbagai Penyakit Paru-paru', 'Multi-Condition Chest Radiograph (CXR) AI Triage') }}</h1>
+        <p class="sp-hero__subtitle">
+          <ng-container *ngIf="currentLang !== 'en'; else heroSubEn">
+            Bukan sekadar <strong>Tibi (TB)</strong> — muat naik imej X-Ray dada untuk saringan awal bersepadu penyakit paru-paru utama selaras <strong>LHI Malaysia 2025–2030</strong>, termasuk tanda pleura, pneumotoraks dan ukuran saiz jantung (CTR) automatik.
+          </ng-container>
+          <ng-template #heroSubEn>
+            Beyond <strong>Tuberculosis (TB)</strong> — upload a chest radiograph for integrated AI triage aligned with <strong>Malaysia's LHI 2025–2030</strong>, covering priority lung diseases, pleural findings, critical pneumothorax, and automated cardiothoracic ratio (CTR).
+          </ng-template>
+        </p>
+
+        <div class="sp-scope-wrap" role="region" [attr.aria-label]="t('Skop Saringan AI', 'AI Triage Scope')">
+          <span class="sp-scope-label">{{ t('Skop Saringan AI Disokong:', 'Supported AI Triage Scope:') }}</span>
+          <div class="sp-scope-chips">
+            <span class="sp-scope-chip sp-scope-chip--tb">{{ t('Tibi Paru-paru (PTB)', 'Pulmonary TB (PTB)') }}</span>
+            <span class="sp-scope-chip sp-scope-chip--ca">{{ t('Kanser Paru-paru (Nodul / Massa)', 'Lung Cancer (Nodule / Mass)') }}</span>
+            <span class="sp-scope-chip sp-scope-chip--copd">{{ t('COPD & Asma (Hiperinflasi / Spirometri)', 'COPD & Asthma (Hyperinflation / Spirometry)') }}</span>
+            <span class="sp-scope-chip sp-scope-chip--eff">{{ t('Efusi Pleura', 'Pleural Effusion') }}</span>
+            <span class="sp-scope-chip sp-scope-chip--ptx">{{ t('Pneumotoraks Kritikal', 'Critical Pneumothorax') }}</span>
+            <span class="sp-scope-chip sp-scope-chip--ctr">{{ t('Saiz Jantung / Kardiomegali (CTR)', 'Cardiomegaly (Automated CTR)') }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Kad Muat Naik Utama -->
+      <div class="sp-card sp-upload-card">
+        <label
+          class="sp-drop-zone"
+          [class.sp-drop-zone--dragging]="isDraggingOver"
+          for="file-input-hidden"
+          (dragover)="onDragOver($event)"
+          (dragleave)="onDragLeave($event)"
+          (drop)="onDrop($event)"
+        >
+          <div class="sp-drop-zone__inner">
+            <div class="sp-drop-zone__icon-ring">
+              <ion-icon name="cloud-upload-outline"></ion-icon>
+            </div>
+            <h2 class="sp-drop-zone__primary">
+              {{ isDraggingOver ? t('Lepaskan Fail X-Ray di Sini', 'Drop CXR File Here') : t('Klik untuk Pilih Imej X-Ray Dada', 'Click to Select Chest X-Ray Image') }}
+            </h2>
+            <p class="sp-drop-zone__secondary">
+              {{ t('atau seret & lepaskan fail X-Ray anda ke dalam ruangan ini (maksimum 50 MB)', 'or drag & drop your chest radiograph into this area (maximum 50 MB)') }}
+            </p>
+            <span class="sp-drop-zone__cta-btn">
               <ion-icon name="image-outline"></ion-icon>
-              <p style="font-size: 14px;">Selecciona un archivo</p>
-              <input type="file" class="file-input" (change)="onFileChange($event)"
-                accept=".dcm,.dicom,application/dicom,application/dicom+json,application/dicom+xml,image/*">
-            </div>
-
-            <!-- FORMATOS ACEPTADOS -->
-            <div class="accepted" *ngIf="!hasSelectedImage" aria-live="polite">
-              <div class="accepted-head">
-                <span class="accepted-label">Formatos aceptados:</span>
-
-                <!-- Botón de consejos -->
-                <div class="tooltip" (mouseenter)="placeTip($event)" (mouseleave)="hideTip()"
-                  (focusin)="placeTip($event)" (focusout)="hideTip()">
-
-                  <ion-button fill="clear" size="small" class="tips-btn" aria-label="Consejos para la foto">
-                    <ion-icon name="help-circle-outline"></ion-icon>
-                  </ion-button>
-
-                  <span #tip class="tip-bubble" [class.show]="tipVisible" [class.below]="tipBelow">
-                    Evita <strong>fotos borrosas</strong> y utiliza únicamente
-                    <strong>radiografías de tórax</strong>.
-                  </span>
-                </div>
-
-
-              </div>
-
-              <div class="chips">
-                <ion-badge>JPG</ion-badge>
-                <ion-badge>JPEG</ion-badge>
-                <ion-badge>PNG</ion-badge>
-                <ion-badge>WEBP</ion-badge>
-                <ion-badge>DICOM</ion-badge>
-              </div>
-            </div>
-
-
-            <div class="divider">
-              <span>y</span>
-            </div>
+              {{ t('Pilih Fail Daripada Peranti', 'Browse File from Device') }}
+            </span>
           </div>
-        </ng-container>
+          <input
+            id="file-input-hidden"
+            type="file"
+            class="sp-drop-zone__input"
+            (change)="onFileChange($event)"
+            accept=".dcm,.dicom,application/dicom,application/dicom+json,application/dicom+xml,image/*"
+          />
+        </label>
 
-        <ng-container *ngIf="hasSelectedImage">
-          <div class="preview-container">
-            <div class="image-preview">
-              <img *ngIf="imageDataUrl; else noPreview" [src]="imageDataUrl" alt="X-ray preview"
-                style="max-width:100%; height:auto;" />
-              <ng-template #noPreview>
-                <div class="no-preview">
-                  Preview no disponible
-                  <div *ngIf="isDicomSelected && dicomSelectedName" class="dicom-name">
-                    Archivo DICOM: <strong>{{ dicomSelectedName }}</strong>
-                  </div>
-                </div>
+        <!-- Bar Format Disokong -->
+        <div class="sp-formats">
+          <span class="sp-formats__label">
+            <ion-icon name="checkmark-circle-outline"></ion-icon>
+            {{ t('Format disokong:', 'Supported formats:') }}
+          </span>
+          <div class="sp-chips">
+            <span class="sp-chip">JPG / JPEG</span>
+            <span class="sp-chip">PNG</span>
+            <span class="sp-chip">WEBP</span>
+            <span class="sp-chip sp-chip--dicom">DICOM (.dcm)</span>
+          </div>
+        </div>
+
+        <!-- Bar Kes Ujian Pantas (Demo KKM 1-Klik) -->
+        <div class="sp-demo-cases">
+          <div class="sp-demo-cases__header">
+            <ion-icon name="flash-outline"></ion-icon>
+            <span>{{ t('Contoh Kes Ujian (Demo 1-Klik):', 'Quick Clinical Test Cases (1-Click Demo):') }}</span>
+          </div>
+          <div class="sp-demo-cases__grid">
+            <button
+              type="button"
+              class="sp-demo-btn sp-demo-btn--normal"
+              [disabled]="isDemoLoading"
+              (click)="loadQuickDemoCase('normal')"
+            >
+              <span class="sp-demo-btn__title">{{ t('Demo 1: CXR Normal (Saringan NHSI)', 'Demo 1: Normal Control Thorax (NHSI)') }}</span>
+              <span class="sp-demo-btn__meta">{{ t('Fail DICOM sebenar · Tiada gejala', 'True DICOM radiograph · Asymptomatic') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sp-demo-btn sp-demo-btn--tb"
+              [disabled]="isDemoLoading"
+              (click)="loadQuickDemoCase('tb_apical')"
+            >
+              <span class="sp-demo-btn__title">{{ t('Demo 2: Suspek PTB Aktif (Zon Atas)', 'Demo 2: Suspected Active Apical PTB') }}</span>
+              <span class="sp-demo-btn__meta">{{ t('Batuk ≥2 minggu · Kes bergejala', 'Cough ≥2 weeks · ACD profile') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sp-demo-btn sp-demo-btn--eff"
+              [disabled]="isDemoLoading"
+              (click)="loadQuickDemoCase('pleural_effusion')"
+            >
+              <span class="sp-demo-btn__title">{{ t('Demo 3: Efusi Pleura (Cecair Pleura)', 'Demo 3: Basal Pleural Effusion') }}</span>
+              <span class="sp-demo-btn__meta">{{ t('Sesak nafas · Warga emas / komorbid', 'Dyspnoea · Vulnerable / comorbid') }}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Jalur Ringkas Inisiatif LHI 2025–2030 (Boleh Dikembangkan Jika Perlu) -->
+      <div class="sp-lhi-compact">
+        <button
+          type="button"
+          class="sp-lhi-compact__bar"
+          (click)="showLhiInfo = !showLhiInfo"
+        >
+          <div class="sp-lhi-compact__left">
+            <span class="sp-lhi-compact__badge">LHI 2025–2030 · WHA78.5</span>
+            <span class="sp-lhi-compact__text">
+              <ng-container *ngIf="currentLang !== 'en'; else lhiBarEn">
+                Bukan Tibi sahaja — menyokong <strong>Lung Health Initiative (LHI) Malaysia 2025–2030</strong> (4 Penyakit Paru-paru + Pleura &amp; Jantung)
+              </ng-container>
+              <ng-template #lhiBarEn>
+                Beyond TB — aligned with <strong>Lung Health Initiative (LHI) Malaysia 2025–2030</strong> (4 Lung Priorities + Pleura &amp; CTR)
               </ng-template>
-            </div>
-
-            <ion-button expand="block" class="change-image-button" (click)="resetImage()">
-              <ion-icon name="refresh-outline" slot="start"></ion-icon>
-              CAMBIAR ARCHIVO
-            </ion-button>
+            </span>
           </div>
-        </ng-container>
+          <span class="sp-lhi-compact__toggle">
+            {{ showLhiInfo ? t('Tutup Maklumat', 'Hide Details') : t('Lihat Skop Penuh', 'View Full Scope') }}
+            <ion-icon [name]="showLhiInfo ? 'chevron-up-outline' : 'chevron-down-outline'"></ion-icon>
+          </span>
+        </button>
 
-        <ion-button expand="block" class="continue-button" [disabled]="!hasSelectedImage || isValidating"
-          (click)="analyzeImage()">
-          CONTINUAR
-        </ion-button>
-      </ng-container>
+        <div class="sp-lhi-compact__body" *ngIf="showLhiInfo">
+          <p *ngIf="currentLang !== 'en'; else lhiBodyEn">
+            Selaras dengan Pelan Strategik Kebangsaan KKM <strong>MOH/K/EPI/88.26(BP)-e</strong>, sistem ini bukan menyokong Tibi (TB) sahaja, malah membantu saringan bersepadu bagi <strong>4 penyakit paru-paru utama</strong> serta penemuan kritikal pleura dan jantung:
+          </p>
+          <ng-template #lhiBodyEn>
+            <p>
+              Aligned with Malaysia's National Strategic Plan <strong>MOH/K/EPI/88.26(BP)-e</strong> (<em>“Breathing Life into the Future”</em>), this system extends beyond TB to support integrated CXR triage across <strong>4 priority lung conditions</strong> plus critical pleural and cardiac indicators:
+            </p>
+          </ng-template>
 
-      <!-- ====================== Sección de resultados ====================== -->
-      <ng-container *ngIf="showResults">
-        <h1 class="page-title">Resultados</h1>
+          <p class="sp-lhi-group-title">{{ t('4 Penyakit Keutamaan LHI Malaysia 2025–2030:', '4 LHI Malaysia 2025–2030 Priority Conditions:') }}</p>
+          <div class="sp-lhi-banner__pillars">
+            <span class="sp-lhi-pill sp-lhi-pill--tb">{{ t('Tibi Paru-paru (TB) · Infiltrat, Kavitas, ACD, LTBI & DOT/VOT', 'Tuberculosis (TB) · Infiltrate, Cavitation, ACD, LTBI & DOT/VOT') }}</span>
+            <span class="sp-lhi-pill sp-lhi-pill--ca">{{ t('Kanser Paru-paru · Nodul (SPN), Massa & Rujukan LDCT', 'Lung Cancer · SPN Nodule, Mass & LDCT Stage-Shift') }}</span>
+            <span class="sp-lhi-pill sp-lhi-pill--copd">{{ t('COPD · Hiperinflasi Paru-paru & 100% Spirometri (Tier 1)', 'COPD · Pulmonary Hyperinflation & 100% Spirometry (Tier 1)') }}</span>
+            <span class="sp-lhi-pill sp-lhi-pill--asthma">{{ t('Asma · Penilaian Pernafasan & Elak Penggunaan SABA Tunggal', 'Asthma · Airway Triage & Zero SABA Monotherapy') }}</span>
+          </div>
 
-        <div class="result-container">
-          <div class="image-container">
-            <img *ngIf="imageDataUrl; else noPreview" [src]="imageDataUrl" alt="X-ray preview"
-              style="max-width:100%; height:auto;" />
-            <ng-template #noPreview>
-              <div class="no-preview">
-                Preview no disponible
-                <div *ngIf="isDicomSelected && dicomSelectedName" class="dicom-name">
-                  Archivo DICOM: <strong>{{ dicomSelectedName }}</strong>
+          <p class="sp-lhi-group-title">{{ t('Saringan Tambahan Pleura, Kecemasan & Biometrik Jantung (AI v2):', 'Additional Pleural, Critical & Cardiac Biometrics (AI v2):') }}</p>
+          <div class="sp-lhi-banner__pillars">
+            <span class="sp-lhi-pill sp-lhi-pill--eff">{{ t('Efusi Pleura · Cecair Pleura & Sudut Kostofrenik', 'Pleural Effusion · Fluid & Costophrenic Blunting') }}</span>
+            <span class="sp-lhi-pill sp-lhi-pill--ptx">{{ t('Pneumotoraks Kritikal · Amaran Semakan Segera MO', 'Critical Pneumothorax · Urgent Clinician Alert') }}</span>
+            <span class="sp-lhi-pill sp-lhi-pill--ctr">{{ t('Saiz Jantung / Kardiomegali · Nisbah CTR Automatik (> 0.50)', 'Heart Size / Cardiomegaly · Automated CTR (> 0.50)') }}</span>
+          </div>
+
+          <div class="sp-lhi-compact__meta">
+            <span><strong>{{ t('3 Faktor Risiko Bersama:', '3 Shared Risk Factors:') }}</strong> {{ t('Merokok/Vape (Akta 852), Pendedahan Pekerjaan & Pencemaran Alam Sekitar', 'Tobacco/Vaping (Act 852), Occupational & Environmental Exposure') }}</span>
+            <span><strong>{{ t('3 Lokasi Saringan:', '3 Care Settings:') }}</strong> {{ t('Klinik Kesihatan / Hospital (NHSI), Tempat Kerja Berisiko & Komuniti', 'Health Facility (KK / Hospital / NHSI), High-Risk Workplace & Community Outreach') }}</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Penafian Ringkas -->
+      <div class="sp-disclaimer" role="note">
+        <ion-icon name="shield-checkmark-outline"></ion-icon>
+        <span>
+          <strong>{{ t('Nota Klinikal:', 'Clinical Note:') }}</strong>
+          {{ t('Sistem sokongan keputusan (CDSS) ini membantu saringan awal sahaja dan tidak menggantikan keputusan atau diagnosis rasmi Pegawai Perubatan (MO).', 'This AI Clinical Decision Support System (CDSS) assists rapid triage only and does not replace formal diagnosis by a Medical Officer.') }}
+        </span>
+      </div>
+
+    </div>
+
+    <!-- =====================================================================
+      LANGKAH 2: PRATONTON IMEJ & ANALISIS (Susun Atur 2-Lajur Bersih)
+    ===================================================================== -->
+    <div class="sp-workspace-grid" *ngIf="!showResults && hasSelectedImage">
+
+      <!-- LAJUR KIRI: Pratonton CXR & Butang Analisis Segera -->
+      <div class="sp-card sp-preview-card">
+        <div class="sp-preview-card__top">
+          <span class="sp-preview-card__badge">
+            <ion-icon name="checkmark-circle-outline"></ion-icon>
+            {{ t('Imej X-Ray Sedia Dianalisis', 'Radiograph Ready for Inference') }}
+          </span>
+          <button type="button" class="sp-btn-text" (click)="resetImage()">
+            <ion-icon name="refresh-outline"></ion-icon>
+            {{ t('Tukar Imej', 'Change Radiograph') }}
+          </button>
+        </div>
+
+        <div class="sp-preview-card__image-wrap" [class.is-scanning]="isValidating">
+          <img
+            *ngIf="imageDataUrl; else noPreview"
+            [src]="imageDataUrl"
+            [alt]="t('Pratonton X-Ray Dada', 'Chest X-Ray Preview')"
+            class="sp-preview-card__image"
+          />
+          <ng-template #noPreview>
+            <div class="sp-preview-card__no-preview">
+              <ion-icon name="document-outline"></ion-icon>
+              <span>{{ t('Fail DICOM sedia dianalisis', 'DICOM radiograph ready for triage') }}</span>
+              <div *ngIf="isDicomSelected && dicomSelectedName" class="sp-preview-card__dicom-name">
+                <strong>{{ dicomSelectedName }}</strong>
+              </div>
+            </div>
+          </ng-template>
+
+          <!-- Overlay Imbasan Non-Blocking 2-Fasa -->
+          <div class="sp-scan-overlay" *ngIf="isValidating" role="status" aria-live="polite">
+            <div class="sp-scan-overlay__beam"></div>
+            <div class="sp-scan-overlay__card">
+              <ion-spinner name="crescent"></ion-spinner>
+              <div class="sp-scan-overlay__text">
+                <strong>
+                  {{
+                    analysisPhase === 1
+                      ? t('Langkah 1/2: Menyemak Imej X-Ray Dada (CXR)', 'Phase 1/2: Thoracic Modality Verification (CLIP)')
+                      : t('Langkah 2/2: Menganalisis Paru-paru & Saiz Jantung (CTR)', 'Phase 2/2: SPECTRA-LHI v2 Inference & Spatial Grad-CAM')
+                  }}
+                </strong>
+                <span>
+                  {{
+                    analysisPhase === 1
+                      ? t('Memastikan gambar yang dimuat naik adalah X-Ray dada yang sah...', 'Verifying thoracic anatomy and radiograph modality integrity...')
+                      : t('Mengesan tanda Tibi, nodul/massa, hiperinflasi, efusi pleura, pneumotoraks & nisbah CTR...', 'Evaluating TB, nodules/masses, hyperinflation, effusion, pneumothorax, U-Net CTR & Bayesian PPV...')
+                  }}
+                </span>
+              </div>
+              <div class="sp-scan-overlay__steps">
+                <span [class.active]="analysisPhase >= 1" [class.done]="analysisPhase > 1">{{ t('1. Semakan Imej', '1. CXR QA Check') }}</span>
+                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. Diagnosis v2') }}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Butang Utama: Terus kelihatan tanpa perlu tatal ke bawah -->
+        <button
+          type="button"
+          class="sp-btn-primary sp-btn-analyze"
+          [class.sp-btn-primary--disabled]="!hasSelectedImage || isValidating"
+          [disabled]="!hasSelectedImage || isValidating"
+          (click)="analyzeImage()"
+        >
+          <ion-icon name="pulse-outline"></ion-icon>
+          {{ t('Mula Analisis X-Ray', 'Run AI Diagnostic Triage') }}
+        </button>
+        <p class="sp-preview-card__hint">
+          {{ t('Klik butang di atas untuk terus menganalisis, atau lengkapkan maklumat pesakit di sebelah.', 'Click above to start triage immediately, or complete patient details on the right.') }}
+        </p>
+      </div>
+
+      <!-- LAJUR KANAN: Maklumat Pesakit (Ringkas & Pilihan) -->
+      <div class="sp-card sp-patient-card">
+        <div class="sp-patient-card__header">
+          <div class="sp-patient-card__title-group">
+            <ion-icon name="person-outline"></ion-icon>
+            <div>
+              <h3>{{ t('Maklumat Pesakit', 'Patient Demographics & Clinical Context') }}</h3>
+              <p>{{ t('Dipaparkan pada Laporan Klinikal Rasmi PDF', 'Populated in the Official MOH Clinical PDF Report') }}</p>
+            </div>
+          </div>
+          <span class="sp-optional-tag">{{ t('Pilihan', 'Optional') }}</span>
+        </div>
+
+        <div class="sp-patient-grid">
+          <div class="sp-field sp-field--full">
+            <label for="pt-name">{{ t('Nama Penuh Pesakit', 'Patient Full Name') }}</label>
+            <input id="pt-name" type="text" [(ngModel)]="patientName" [placeholder]="t('Contoh: Ahmad bin Ali', 'e.g., Ahmad bin Ali')" />
+          </div>
+          <div class="sp-field">
+            <label for="pt-age">{{ t('Umur', 'Age') }}</label>
+            <input id="pt-age" type="text" [(ngModel)]="patientAge" [placeholder]="t('Contoh: 45 Tahun', 'e.g., 45 Years')" />
+          </div>
+          <div class="sp-field">
+            <label for="pt-gender">{{ t('Jantina', 'Sex') }}</label>
+            <select id="pt-gender" [(ngModel)]="patientGender">
+              <option value="—">{{ t('Tidak Dinyatakan', 'Not Specified') }}</option>
+              <option value="Lelaki">{{ t('Lelaki', 'Male') }}</option>
+              <option value="Perempuan">{{ t('Perempuan', 'Female') }}</option>
+            </select>
+          </div>
+          <div class="sp-field sp-field--full">
+            <label for="pt-cat">{{ t('Kategori Saringan', 'Screening Indication') }}</label>
+            <select id="pt-cat" [(ngModel)]="patientCategory">
+              <option value="Contact Tracing">{{ t('Saringan Kontak Rapat TB (Contact Tracing)', 'TB Contact Tracing') }}</option>
+              <option value="Active Case Detection (ACD) / Symptomatic">{{ t('Kes Bergejala / Pengesanan Kes Aktif (ACD)', 'Active Case Detection (ACD) / Symptomatic') }}</option>
+              <option value="NHSI (National Health Screening Initiative)">{{ t('Saringan Kesihatan Kebangsaan (NHSI)', 'NHSI Health Screening') }}</option>
+              <option value="LTBI / High-Risk Screening">{{ t('Saringan Tibi Laten (LTBI) / Berisiko Tinggi', 'LTBI / High-Risk Screening') }}</option>
+              <option value="Occupational / Smoker Lung Screening">{{ t('Saringan Pekerja Berisiko / Perokok', 'Occupational / Smoker Lung Screening') }}</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Akordion Pilihan: Saringan Lanjutan LHI 2025–2030 (Disembunyikan Secara Lalai Supaya Kemas) -->
+        <div class="sp-advanced-lhi">
+          <button
+            type="button"
+            class="sp-advanced-lhi__trigger"
+            (click)="showAdvancedLhiForm = !showAdvancedLhiForm"
+          >
+            <div class="sp-advanced-lhi__trigger-left">
+              <ion-icon name="analytics-outline"></ion-icon>
+              <span>{{ t('Faktor Risiko & Gejala Pesakit (LHI 2025–2030)', 'LHI 2025–2030 Risk Profile & Symptoms') }}</span>
+              <span class="sp-count-badge" *ngIf="selectedRiskFactors.length + selectedSymptoms.length > 0">
+                {{ selectedRiskFactors.length + selectedSymptoms.length }} {{ t('dipilih', 'selected') }}
+              </span>
+            </div>
+            <ion-icon [name]="showAdvancedLhiForm ? 'chevron-up-outline' : 'chevron-down-outline'"></ion-icon>
+          </button>
+
+          <div class="sp-advanced-lhi__content" *ngIf="showAdvancedLhiForm">
+            <div class="sp-patient-grid">
+              <div class="sp-field">
+                <label for="pt-setting">{{ t('Lokasi Saringan LHI', 'LHI Care Setting') }}</label>
+                <select id="pt-setting" [(ngModel)]="lhiSetting">
+                  <option value="Health Facility (Klinik Kesihatan / Hospital / NHSI)">
+                    {{ t('Klinik Kesihatan / Hospital / NHSI', 'Health Facility (KK / Hospital / NHSI)') }}
+                  </option>
+                  <option value="High-Risk Workplace (Sektor Swasta / Industri)">
+                    {{ t('Tempat Kerja Berisiko (Industri)', 'High-Risk Workplace (Industrial)') }}
+                  </option>
+                  <option value="Outreach Activity (Komuniti / Warga Emas / Luar Bandar / B40)">
+                    {{ t('Saringan Komuniti / Luar Bandar', 'Community / Rural Outreach') }}
+                  </option>
+                </select>
+              </div>
+              <div class="sp-field">
+                <label for="pt-spiro">{{ t('Status Ujian Spirometri', 'Baseline Spirometry (Tier 1)') }}</label>
+                <select id="pt-spiro" [(ngModel)]="spirometryStatus">
+                  <option value="Belum Dilakukan (Saringan Disyorkan)">{{ t('Belum Dilakukan', 'Not Performed') }}</option>
+                  <option value="Normal (FEV1/FVC >= 0.70)">{{ t('Normal (FEV1/FVC ≥ 0.70)', 'Normal (FEV1/FVC ≥ 0.70)') }}</option>
+                  <option value="Obstruktif (COPD / Asthma)">{{ t('Obstruktif (COPD / Asma)', 'Obstructive Pattern (COPD / Asthma)') }}</option>
+                  <option value="Restriktif / Lain-lain">{{ t('Restriktif / Lain-lain', 'Restrictive / Other') }}</option>
+                </select>
+              </div>
+
+              <div class="sp-field sp-field--full">
+                <label>{{ t('Faktor Risiko Pesakit (Klik untuk pilih)', 'Shared Risk Factors (Click to select)') }}</label>
+                <div class="sp-toggle-chips">
+                  <button
+                    type="button"
+                    class="sp-toggle-chip"
+                    *ngFor="let rf of availableRiskFactors"
+                    [class.active]="isRiskFactorSelected(rf)"
+                    (click)="toggleRiskFactor(rf)"
+                  >
+                    {{ displayRiskFactor(rf) }}
+                  </button>
                 </div>
+              </div>
+
+              <div class="sp-field sp-field--full">
+                <label>{{ t('Gejala Pernafasan / Tibi (Klik untuk pilih)', 'Presenting Respiratory Symptoms (Click to select)') }}</label>
+                <div class="sp-toggle-chips">
+                  <button
+                    type="button"
+                    class="sp-toggle-chip"
+                    *ngFor="let sym of availableSymptoms"
+                    [class.active]="isSymptomSelected(sym)"
+                    (click)="toggleSymptom(sym)"
+                  >
+                    {{ displaySymptom(sym) }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- =====================================================================
+      LANGKAH 3: PAPAN PEMUKA KEPUTUSAN (Susun Atur 2-Lajur Kemas & Mudah)
+    ===================================================================== -->
+    <div class="sp-results-stage" *ngIf="showResults">
+
+      <!-- Bar Atas Keputusan (Seimbang, Bermaklumat & PACS-Ready) -->
+      <div class="sp-results-bar">
+        <div class="sp-results-bar__left">
+          <h1 class="sp-results-title">{{ t('Keputusan Saringan X-Ray Dada', 'CXR AI Triage Assessment') }}</h1>
+          <span class="sp-results-badge">
+            <ion-icon name="shield-checkmark-outline"></ion-icon>
+            {{ t('Telah Dianalisis AI', 'AI CAD Analysed') }}
+          </span>
+          <span class="sp-telemetry-pill" *ngIf="modelVersion">
+            <ion-icon name="hardware-chip-outline"></ion-icon>
+            {{ modelVersion }}
+          </span>
+          <span
+            class="sp-telemetry-pill"
+            *ngIf="spectraV2?.ctr != null"
+            [ngClass]="getCtrStatus().cssClass"
+          >
+            <ion-icon name="heart-outline"></ion-icon>
+            CTR {{ getCtrDisplay() }}
+          </span>
+          <span class="sp-telemetry-pill sp-telemetry-pill--bayes" *ngIf="calibrationBayes">
+            {{ t('Anggaran PPV', 'Bayes PPV') }} {{ calibrationBayes.posterior_ppv_pct.toFixed(1) }}%
+          </span>
+        </div>
+        <div class="sp-results-bar__right">
+          <button
+            type="button"
+            class="sp-btn-outline-sm"
+            (click)="backToPatientForm()"
+            [title]="t('Kemas kini maklumat pesakit tanpa memuat naik semula imej', 'Update patient details without re-uploading the radiograph')"
+          >
+            <ion-icon name="create-outline"></ion-icon>
+            <span>{{ t('Kemas Kini Maklumat Pesakit', 'Edit Patient Details') }}</span>
+          </button>
+          <span
+            class="sp-quality-badge"
+            [ngClass]="qualityAssessment?.has_artifact ? 'sp-quality-badge--warn' : 'sp-quality-badge--ok'"
+          >
+            <ion-icon [name]="qualityAssessment?.has_artifact ? 'alert-circle-outline' : 'checkmark-circle-outline'"></ion-icon>
+            {{ qualityAssessment?.status || t('Kualiti Imej Memuaskan', 'Adequate Diagnostic Quality') }}
+          </span>
+        </div>
+      </div>
+
+      <!-- Amaran Kualiti Imej / Artifak Wayar ECG (Jika Dikesan) -->
+      <div class="sp-artifact-banner" *ngIf="qualityAssessment?.has_artifact" role="alert">
+        <div class="sp-artifact-banner__icon">
+          <ion-icon name="alert-circle-outline"></ion-icon>
+        </div>
+        <div class="sp-artifact-banner__body">
+          <h4>{{ qualityAssessment?.warning_title }}</h4>
+          <p>{{ qualityAssessment?.warning_message }}</p>
+        </div>
+      </div>
+
+      <!-- Amaran Semakan Keselamatan Klinikal -->
+      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="failSafeDiscrepancyReason" role="alert">
+        <div class="sp-artifact-banner__icon">
+          <ion-icon name="warning-outline"></ion-icon>
+        </div>
+        <div class="sp-artifact-banner__body">
+          <h4>{{ t('Amaran Semakan Keselamatan (Perlu Semakan Pegawai Perubatan)', 'Clinical Safety Alert (Medical Officer Review Required)') }}</h4>
+          <p>{{ failSafeDiscrepancyReason }}</p>
+        </div>
+      </div>
+
+      <!-- Susun Atur 2-Lajur: Kiri = Stesen Kerja PACS CXR, Kanan = Skor + Tindakan + Tab Perincian -->
+      <div class="sp-results-grid">
+
+        <!-- LAJUR KIRI: Stesen Kerja Visual Chest X-Ray (PACS Viewer) -->
+        <div class="sp-card sp-xray-card">
+          <div class="sp-xray-card__top">
+            <div class="sp-xray-card__label">
+              <ion-icon name="scan-outline"></ion-icon>
+              <span>{{ t('Paparan X-Ray Dada (CXR)', 'Chest Radiograph (CXR) Viewer') }}</span>
+            </div>
+            <div class="sp-xray-toggle" *ngIf="annotatedImageDataUrl">
+              <button
+                type="button"
+                class="sp-xray-toggle__btn"
+                [class.active]="xrayViewMode === 'ai'"
+                (click)="setXrayViewMode('ai')"
+              >
+                <ion-icon name="layers-outline"></ion-icon>
+                <span>{{ tbProbability > 30 ? t('Saringan AI (CAD)', 'AI CAD Overlay') : t('Paparan AI', 'AI CAD View') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sp-xray-toggle__btn"
+                [class.active]="xrayViewMode === 'original'"
+                (click)="setXrayViewMode('original')"
+              >
+                <ion-icon name="eye-outline"></ion-icon>
+                <span>{{ t('Imej Asal', 'Native CXR') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sp-xray-toggle__btn"
+                [class.active]="xrayViewMode === 'split'"
+                (click)="setXrayViewMode('split')"
+              >
+                <ion-icon name="git-compare-outline"></ion-icon>
+                <span>{{ t('Bersebelahan', 'Side-by-Side') }}</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Bar Optik Radiologi PACS -->
+          <div class="sp-pacs-toolbar" role="toolbar" [attr.aria-label]="t('Kawalan paparan X-Ray', 'PACS display controls')">
+            <button
+              type="button"
+              class="sp-pacs-btn"
+              [class.active]="isXrayInverted"
+              (click)="toggleXrayInvert()"
+              [title]="t('Tukar paparan negatif/positif (Kekunci I)', 'Invert radiographic polarity (Key I)')"
+            >
+              <ion-icon name="contrast-outline"></ion-icon>
+              <span>{{ t('Negatif (I)', 'Invert LUT (I)') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sp-pacs-btn"
+              [class.active]="isHighContrast"
+              (click)="toggleHighContrast()"
+              [title]="t('Tingkatkan kontras imej paru-paru (Kekunci H)', 'Enhance lung window contrast (Key H)')"
+            >
+              <ion-icon name="sparkles-outline"></ion-icon>
+              <span>{{ t('Kontras (H)', 'Contrast (H)') }}</span>
+            </button>
+            <button
+              type="button"
+              class="sp-pacs-btn"
+              [class.active]="xrayZoomLevel > 1"
+              (click)="cycleXrayZoom()"
+              [title]="t('Tukar tahap zum 1x / 1.5x / 2.2x (Kekunci Z)', 'Cycle magnification 1x / 1.5x / 2.2x (Key Z)')"
+            >
+              <ion-icon name="search-outline"></ion-icon>
+              <span>{{ t('Zum', 'Zoom') }} {{ xrayZoomLevel }}× (Z)</span>
+            </button>
+            <button
+              type="button"
+              class="sp-pacs-btn sp-pacs-btn--reset"
+              *ngIf="isXrayInverted || isHighContrast || xrayZoomLevel > 1"
+              (click)="resetXrayOptics()"
+              [title]="t('Kembali ke paparan asal (Kekunci R)', 'Reset display optics (Key R)')"
+            >
+              <ion-icon name="refresh-outline"></ion-icon>
+              <span>{{ t('Asal', 'Reset') }}</span>
+            </button>
+          </div>
+
+          <!-- Paparan Tunggal (AI CAD atau Imej Asal) -->
+          <div class="sp-xray-card__image-wrap" *ngIf="xrayViewMode !== 'split'">
+            <img
+              *ngIf="annotatedImageDataUrl || cleanOriginalImageUrl || imageDataUrl; else noPreviewResult"
+              [src]="xrayViewMode === 'ai' ? (annotatedImageDataUrl || imageDataUrl) : (cleanOriginalImageUrl || imageDataUrl)"
+              [alt]="t('Imej X-Ray Dada', 'Chest X-Ray Radiograph')"
+              class="sp-xray-card__image"
+              [ngStyle]="getXrayImageStyle()"
+            />
+            <ng-template #noPreviewResult>
+              <div class="sp-preview-card__no-preview">
+                <ion-icon name="document-outline"></ion-icon>
+                <span>{{ t('Pratonton imej tidak tersedia', 'Preview unavailable') }}</span>
               </div>
             </ng-template>
           </div>
 
-
-          <div class="diagnosis-result" [ngClass]="getRiskClass(tbProbability)">
-            <circle-progress *ngIf="circleKey" [percent]="getFixedProbability()"
-              [outerStrokeColor]="getRiskColor(tbProbability)" [innerStrokeColor]="getRiskColor(tbProbability)"
-              [title]="getDisplayedProbability()" [showTitle]="true"></circle-progress>
-
-            <div class="text-container">
-              <h2 class="result-title">Probabilidad de TB</h2>
-              <p class="result-description">{{ getProbabilityDescription() }}</p>
+          <!-- Paparan Split-View Bersebelahan (AI CAD vs Asal) -->
+          <div class="sp-xray-split-grid" *ngIf="xrayViewMode === 'split'">
+            <div class="sp-xray-split-pane">
+              <span class="sp-xray-split-pane__tag">{{ t('Saringan AI / Grad-CAM', 'AI CAD / Grad-CAM') }}</span>
+              <img
+                [src]="annotatedImageDataUrl || imageDataUrl"
+                [alt]="t('Paparan AI CAD', 'AI CAD View')"
+                class="sp-xray-card__image"
+                [ngStyle]="getXrayImageStyle()"
+              />
+            </div>
+            <div class="sp-xray-split-pane">
+              <span class="sp-xray-split-pane__tag sp-xray-split-pane__tag--raw">{{ t('X-Ray Asal', 'Native Radiograph') }}</span>
+              <img
+                [src]="cleanOriginalImageUrl || imageDataUrl"
+                [alt]="t('X-Ray Asal', 'Native Radiograph')"
+                class="sp-xray-card__image"
+                [ngStyle]="getXrayImageStyle()"
+              />
             </div>
           </div>
 
-          <div class="recommendation-section">
-            <h3 class="section-title">Recomendaciones</h3>
-            <p class="recommendation-text">
-              <ng-container *ngIf="isLoadingRecommendation; else recommendationReady">
-                <span class="dot-loader">
-                  <span>.</span><span>.</span><span>.</span>
+          <div class="sp-xray-card__footer" *ngIf="annotatedImageDataUrl">
+            <div class="sp-xray-zones" *ngIf="detectedZones.length > 0">
+              <span class="sp-xray-zones__title">
+                {{ (tbProbability > 30 || failSafeDiscrepancyReason || isEffusionDominant()) ? t('Zon Dikesan AI:', 'AI Flagged Zones:') : t('Status Medan Paru-paru:', 'Lung Field Status:') }}
+              </span>
+              <ng-container *ngIf="(tbProbability > 30 || failSafeDiscrepancyReason) && detectedZones.length > 0; else clearZonesTpl">
+                <span
+                  class="sp-xray-zone-pill"
+                  *ngFor="let z of detectedZones"
+                  [ngClass]="getRiskClass(tbProbability)"
+                >
+                  {{ z.zone }} · {{ t('Skor:', 'Score:') }} {{ z.confidence.toFixed(1) }}%
                 </span>
               </ng-container>
-              <ng-template #recommendationReady>
-                {{ generatedRecommendation }}
+              <ng-template #clearZonesTpl>
+                <span class="sp-xray-zone-pill" [ngClass]="(failSafeDiscrepancyReason || isEffusionDominant()) ? 'moderate-risk' : 'low-risk'">
+                  {{
+                    failSafeDiscrepancyReason
+                      ? t('Amaran Keselamatan: Perlu Semakan Manual MO · Skor TB: ', 'Safety Review Alert: MO Verification Required · TB Score: ') + getDisplayedProbability() + '%'
+                      : isEffusionDominant()
+                        ? t('Tanda Cecair / Efusi Pleura Ketara · Skor TB: ', 'Significant Pleural Effusion · TB Score: ') + getDisplayedProbability() + '%'
+                        : t('Tiada Tompokan Paru-paru Aktif (Skop AI) · Skor TB: ', 'No Active Parenchymal Lesion (AI Scope) · TB Score: ') + getDisplayedProbability() + '%'
+                  }}
+                </span>
               </ng-template>
+            </div>
+            <p class="sp-xray-card__caption">
+              <ion-icon name="information-circle-outline"></ion-icon>
+              <span *ngIf="xrayViewMode === 'split'">
+                {{ t('Paparan bersebelahan membandingkan penandaan AI terus bersama imej X-Ray asal dengan kawalan zum & negatif serentak.', 'Side-by-side comparison pairs AI CAD saliency directly next to the native radiograph with synchronised zoom & LUT controls.') }}
+              </span>
+              <span *ngIf="xrayViewMode === 'ai' && tbProbability > 30">
+                {{ t('Kawasan berwarna (peta haba) & kotak penanda menunjukkan bahagian paru-paru yang mencurigakan.', 'Saliency heatmap and ROI brackets highlight areas of suspected parenchymal or pleural abnormality.') }}
+              </span>
+              <span *ngIf="xrayViewMode === 'ai' && tbProbability <= 30">
+                {{ t('Saringan AI tidak mengesan tanda Tibi aktif pada paru-paru (saiz jantung/CTR, pneumotoraks kecil & tulang dada perlu disemak oleh doktor).', 'AI CAD detected no active parenchymal TB infiltrate within scope (heart/CTR, subtle pneumothorax & bony thorax still require clinician review).') }}
+              </span>
+              <span *ngIf="xrayViewMode === 'original'">
+                {{ t('Paparan imej X-Ray asal tanpa sebarang penandaan AI.', 'Unannotated native radiograph without AI overlays.') }}
+              </span>
             </p>
-
-            <ion-button expand="block" class="chat-button" (click)="openChatRecommendation()"
-              [disabled]="isDicomSelected && !imageDataUrl">
-              <ion-icon name="chatbubbles-outline" slot="start"></ion-icon>
-              CONSULTAR MÁS RECOMENDACIONES
-            </ion-button>
-
+            <div class="sp-kbd-strip" [attr.aria-label]="t('Pintasan papan kekunci', 'PACS keyboard shortcuts')">
+              <span><strong>T</strong> {{ t('AI / Asal', 'AI / Native') }}</span>
+              <span><strong>S</strong> {{ t('Bersebelahan', 'Split-View') }}</span>
+              <span><strong>I</strong> {{ t('Negatif', 'Invert') }}</span>
+              <span><strong>H</strong> {{ t('Kontras', 'Contrast') }}</span>
+              <span><strong>Z</strong> {{ t('Zum', 'Zoom') }}</span>
+              <span><strong>C</strong> {{ t('Salin SBAR', 'Copy SBAR') }}</span>
+              <span><strong>P</strong> {{ t('Cetak', 'Print') }}</span>
+            </div>
           </div>
         </div>
-      </ng-container>
-      <!-- DISCLAIMER -->
-      <div class="disclaimer-wrap" *ngIf="!hasSelectedImage" role="note" aria-live="polite">
-        <div class="disclaimer-box">
-          <ion-icon name="information-circle-outline"></ion-icon>
-          <span><strong>Advertencia:</strong> Esta aplicación no reemplaza el criterio médico.</span>
+
+        <!-- LAJUR KANAN: Kad Ringkasan Utama + Kad Perincian Bertab -->
+        <div class="sp-results-side">
+
+          <!-- KAD 1: Skor Kebarangkalian TB + Cadangan Klinikal + Butang Tindakan -->
+          <div class="sp-card sp-summary-card" [ngClass]="getRiskClass(tbProbability)">
+            <div class="sp-summary-card__top">
+              <div>
+                <span class="sp-summary-card__eyebrow">{{ t('KEPUTUSAN SARINGAN AI', 'AI TRIAGE IMPRESSION') }}</span>
+                <h2 class="sp-summary-card__heading">
+                  {{
+                    failSafeDiscrepancyReason
+                      ? t('Amaran Semakan Keselamatan (Semakan MO Diperlukan)', 'Discrepancy Alert (MO Review Mandatory)')
+                      : isEffusionDominant()
+                        ? t('Tanda Cecair Pleura / Efusi Pleura Ketara (Semakan MO)', 'Significant Pleural Effusion / Basal Opacity (MO Review)')
+                        : tbProbability > 70
+                          ? t('Risiko Tinggi Tibi Paru-paru (PTB) Aktif', 'High Probability of Active Pulmonary TB')
+                          : tbProbability > 30
+                            ? t('Risiko Sederhana Kelainan X-Ray Dada', 'Indeterminate / Moderate Probability CXR Finding')
+                            : t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB')
+                  }}
+                </h2>
+              </div>
+              <span class="sp-risk-tag" [ngClass]="getRiskClass(tbProbability)">
+                {{ tbProbability > 70 ? t('Risiko Tinggi', 'High Risk') : tbProbability > 30 ? t('Risiko Sederhana', 'Moderate Risk') : t('Risiko Rendah / Normal', 'Low Risk / Normal') }}
+              </span>
+            </div>
+
+            <div class="sp-summary-card__score-row">
+              <div class="sp-summary-card__circle">
+                <circle-progress
+                  *ngIf="circleKey"
+                  [percent]="getFixedProbability()"
+                  [outerStrokeColor]="getRiskColor(tbProbability)"
+                  [innerStrokeColor]="'#e2e8f0'"
+                  [title]="getDisplayedProbability()"
+                  [showTitle]="true"
+                ></circle-progress>
+              </div>
+              <div class="sp-summary-card__desc">
+                <p>{{ getProbabilityDescription() }}</p>
+              </div>
+            </div>
+
+            <!-- Strip Biometrik & Bayes Ringkas (Kardiotoraks + PPV) -->
+            <div class="sp-bio-strip">
+              <div class="sp-bio-chip" [ngClass]="getCtrStatus().cssClass">
+                <span class="sp-bio-chip__label">{{ t('Nisbah Jantung (CTR)', 'Cardiothoracic Ratio (CTR)') }}</span>
+                <strong class="sp-bio-chip__val">{{ getCtrDisplay() }}</strong>
+                <span class="sp-bio-chip__sub">{{ getCtrStatus().label }}</span>
+              </div>
+              <div class="sp-bio-chip sp-bio-chip--bayes">
+                <span class="sp-bio-chip__label">{{ t('Anggaran Positif (PPV)', 'Bayes Post-Test PPV') }}</span>
+                <strong class="sp-bio-chip__val">{{ getBayesianSummary().ppv }}</strong>
+                <span class="sp-bio-chip__sub">{{ t('Prevalens', 'Prior') }} {{ getBayesianSummary().prevalence }}</span>
+              </div>
+              <div class="sp-bio-chip sp-bio-chip--engine">
+                <span class="sp-bio-chip__label">{{ t('Versi Model AI', 'AI Engine & Scope') }}</span>
+                <strong class="sp-bio-chip__val">{{ modelVersion ? (modelVersion.includes('v2') || modelVersion.includes('ConvNeXt') ? 'LHI v2' : 'Legacy v1') : 'AI Ready' }}</strong>
+                <span class="sp-bio-chip__sub">{{ detectedZones.length }} {{ t('Zon / Rekod', 'Zones / Items') }}</span>
+              </div>
+            </div>
+
+            <!-- Kotak Cadangan Klinikal Bersepadu -->
+            <div class="sp-summary-card__rec-box">
+              <div class="sp-summary-card__rec-title">
+                <ion-icon name="medical-outline"></ion-icon>
+                <span>{{ t('Cadangan Tindakan Klinikal (CPG KKM)', 'Clinical Management Recommendation (MOH CPG)') }}</span>
+              </div>
+              <ng-container *ngIf="isLoadingRecommendation; else recommendationReady">
+                <div class="sp-typing-loader">
+                  <span></span><span></span><span></span>
+                </div>
+                <p class="sp-typing-text">{{ t('Menyusun cadangan tindakan klinikal...', 'Generating clinical recommendation...') }}</p>
+              </ng-container>
+              <ng-template #recommendationReady>
+                <p class="sp-summary-card__rec-text">{{ generatedRecommendation }}</p>
+              </ng-template>
+            </div>
+
+            <!-- 2 Butang Tindakan Utama -->
+            <div class="sp-summary-card__actions">
+              <button
+                type="button"
+                class="sp-btn-primary"
+                *ngIf="hasReportAvailable"
+                (click)="viewReport()"
+              >
+                <ion-icon name="document-text-outline"></ion-icon>
+                <span>{{ t('Buka & Cetak Laporan Rasmi (PDF)', 'View & Print Official Clinical Report (PDF)') }}</span>
+                <ion-icon class="sp-btn-lock-tag" *ngIf="!currentUser || isReportLocked" name="lock-closed-outline"></ion-icon>
+              </button>
+              <button
+                type="button"
+                class="sp-btn-secondary"
+                (click)="openChatRecommendation()"
+                [disabled]="isDicomSelected && !imageDataUrl"
+              >
+                <ion-icon name="chatbubbles-outline"></ion-icon>
+                {{ t('Tanya Pembantu Klinikal AI', 'Consult AI Clinical Decision Assistant') }}
+              </button>
+            </div>
+
+            <div
+              class="sp-action-note"
+              *ngIf="hasReportAvailable && (failSafeDiscrepancyReason || qualityAssessment?.has_artifact)"
+            >
+              <ion-icon name="information-circle-outline"></ion-icon>
+              <span>{{
+                t(
+                  'Laporan X-Ray tetap boleh dibuka & dimuat turun berserta amaran artifak / semakan MO terbenam.',
+                  'CXR report remains accessible for download/printing with embedded QA artifact & MO review notices.'
+                )
+              }}</span>
+            </div>
+
+            <!-- Bar Kongsi & Eksport Pantas KKM (Web Share / SBAR / Muat Turun HTML) -->
+            <div class="sp-share-grid" *ngIf="hasReportAvailable">
+              <button type="button" class="sp-share-btn sp-share-btn--primary" (click)="shareReport()">
+                <ion-icon name="share-social-outline"></ion-icon>
+                <span>{{ t('Kongsi Ringkasan / Fail', 'Share Handover / Report') }}</span>
+              </button>
+              <button type="button" class="sp-share-btn" (click)="copyClinicalSummary()">
+                <ion-icon name="copy-outline"></ion-icon>
+                <span>{{ t('Salin Nota SBAR', 'Copy SBAR Note') }}</span>
+              </button>
+              <button type="button" class="sp-share-btn" (click)="downloadReportHtml()">
+                <ion-icon name="download-outline"></ion-icon>
+                <span>{{ t('Muat Turun HTML', 'Download HTML') }}</span>
+              </button>
+            </div>
+
+            <div
+              class="sp-auth-hint"
+              [class.sp-auth-hint--verified]="!!currentUser && !isReportLocked"
+              *ngIf="hasReportAvailable"
+            >
+              <ion-icon [name]="currentUser ? 'checkmark-circle-outline' : 'lock-closed-outline'"></ion-icon>
+              <span *ngIf="!currentUser">
+                <ng-container *ngIf="currentLang !== 'en'; else authHintEn">
+                  <strong>Akses Laporan:</strong> Log masuk pantas (Google atau E-mel) diperlukan untuk membuka PDF, memuat turun atau berkongsi laporan analisa.
+                </ng-container>
+                <ng-template #authHintEn>
+                  <strong>Report Access:</strong> Quick sign-in (Google or Email) is required to view PDF, download, or share the clinical report.
+                </ng-template>
+              </span>
+              <span *ngIf="currentUser">
+                <ng-container *ngIf="currentLang !== 'en'; else authVerifiedEn">
+                  Sesi aktif: <strong>{{ currentUser.full_name || currentUser.email }}</strong>{{ currentUser.facility ? ' · ' + currentUser.facility : '' }} — sedia untuk cetak &amp; kongsi laporan.
+                </ng-container>
+                <ng-template #authVerifiedEn>
+                  Signed in as <strong>{{ currentUser.full_name || currentUser.email }}</strong>{{ currentUser.facility ? ' · ' + currentUser.facility : '' }} — ready to print &amp; share reports.
+                </ng-template>
+              </span>
+            </div>
+          </div>
+
+          <!-- KAD 2: Tab Perincian (5 Tanda Utama X-Ray vs Pelan LHI 2025–2030 vs Perincian AI & CTR) -->
+          <div class="sp-card sp-detail-card">
+            <div class="sp-detail-tabs">
+              <button
+                type="button"
+                class="sp-detail-tab"
+                [class.active]="activeResultTab === 'metrics'"
+                (click)="activeResultTab = 'metrics'"
+              >
+                <ion-icon name="analytics-outline"></ion-icon>
+                <span>{{ t('5 Tanda Utama X-Ray', '5 Core Indicators') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sp-detail-tab"
+                [class.active]="activeResultTab === 'lhi'"
+                (click)="activeResultTab = 'lhi'"
+              >
+                <ion-icon name="shield-checkmark-outline"></ion-icon>
+                <span>{{ t('Pelan LHI 2025–2030', 'LHI 2025–2030 Pathway') }}</span>
+              </button>
+              <button
+                type="button"
+                class="sp-detail-tab"
+                [class.active]="activeResultTab === 'telemetry'"
+                (click)="activeResultTab = 'telemetry'"
+              >
+                <ion-icon name="stats-chart-outline"></ion-icon>
+                <span>{{ t('Perincian AI & CTR', 'v2 Telemetry & Bayes') }}</span>
+              </button>
+            </div>
+
+            <!-- TAB 1: 5 Tanda Utama X-Ray -->
+            <div class="sp-detail-body" *ngIf="activeResultTab === 'metrics'">
+              <p class="sp-detail-sub">
+                {{ t('Anggaran kebarangkalian 5 tanda radiologi pada paru-paru:', 'Estimated probability of key thoracic radiographic findings:') }}
+              </p>
+              <div class="sp-metric-bars">
+                <div class="sp-metric-row">
+                  <div class="sp-metric-row__top">
+                    <span class="sp-metric-row__name">{{ t('Tompokan / Konsolidasi Paru-paru', 'Airspace Consolidation') }}</span>
+                    <div class="sp-metric-row__right">
+                      <span class="sp-metric-status" [ngClass]="getMetricStatusClass('consolidation')">{{ getMetricStatusLabel('consolidation') }}</span>
+                      <span class="sp-metric-row__val">{{ getMetricScore('consolidation') }}</span>
+                    </div>
+                  </div>
+                  <div class="sp-metric-row__track">
+                    <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('consolidation')" [style.width.%]="getMetricNumeric('consolidation')"></div>
+                  </div>
+                </div>
+
+                <div class="sp-metric-row">
+                  <div class="sp-metric-row__top">
+                    <span class="sp-metric-row__name">{{ t('Bintik / Nodul Paru-paru', 'Pulmonary Nodules / Micronodules') }}</span>
+                    <div class="sp-metric-row__right">
+                      <span class="sp-metric-status" [ngClass]="getMetricStatusClass('nodules')">{{ getMetricStatusLabel('nodules') }}</span>
+                      <span class="sp-metric-row__val">{{ getMetricScore('nodules') }}</span>
+                    </div>
+                  </div>
+                  <div class="sp-metric-row__track">
+                    <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('nodules')" [style.width.%]="getMetricNumeric('nodules')"></div>
+                  </div>
+                </div>
+
+                <div class="sp-metric-row">
+                  <div class="sp-metric-row__top">
+                    <span class="sp-metric-row__name">{{ t('Rongga Paru-paru / Kavitas', 'Cavitary Lesion (Cavitation)') }}</span>
+                    <div class="sp-metric-row__right">
+                      <span class="sp-metric-status" [ngClass]="getMetricStatusClass('cavitation')">{{ getMetricStatusLabel('cavitation') }}</span>
+                      <span class="sp-metric-row__val">{{ getMetricScore('cavitation') }}</span>
+                    </div>
+                  </div>
+                  <div class="sp-metric-row__track">
+                    <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('cavitation')" [style.width.%]="getMetricNumeric('cavitation')"></div>
+                  </div>
+                </div>
+
+                <div class="sp-metric-row">
+                  <div class="sp-metric-row__top">
+                    <span class="sp-metric-row__name">{{ t('Parut Lama Paru-paru (Fibrosis)', 'Fibrotic Scarring / Volume Loss') }}</span>
+                    <div class="sp-metric-row__right">
+                      <span class="sp-metric-status" [ngClass]="getMetricStatusClass('fibrosis')">{{ getMetricStatusLabel('fibrosis') }}</span>
+                      <span class="sp-metric-row__val">{{ getMetricScore('fibrosis') }}</span>
+                    </div>
+                  </div>
+                  <div class="sp-metric-row__track">
+                    <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('fibrosis')" [style.width.%]="getMetricNumeric('fibrosis')"></div>
+                  </div>
+                </div>
+
+                <div class="sp-metric-row">
+                  <div class="sp-metric-row__top">
+                    <span class="sp-metric-row__name">{{ t('Cecair Pleura / Efusi Pleura', 'Pleural Effusion / Costophrenic Blunting') }}</span>
+                    <div class="sp-metric-row__right">
+                      <span class="sp-metric-status" [ngClass]="getMetricStatusClass('effusion')">{{ getMetricStatusLabel('effusion') }}</span>
+                      <span class="sp-metric-row__val">{{ getMetricScore('effusion') }}</span>
+                    </div>
+                  </div>
+                  <div class="sp-metric-row__track">
+                    <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('effusion')" [style.width.%]="getMetricNumeric('effusion')"></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 2: Laluan Bersepadu LHI Malaysia 2025–2030 (Stage 1-3) -->
+            <div class="sp-detail-body" *ngIf="activeResultTab === 'lhi'">
+              <div class="sp-lhi-alerts">
+                <span class="sp-lhi-alert-pill" [class.recommended]="isSpirometryRecommended()">
+                  <strong>{{ t('Spirometri (Tier 1):', 'Spirometry (Tier 1):') }}</strong>
+                  {{ isSpirometryRecommended() ? t('Ujian Disyorkan', 'Baseline Advised') : t('Pantau Rutin', 'Routine Monitoring') }}
+                </span>
+                <span class="sp-lhi-alert-pill" [class.recommended]="isLdctRecommended()">
+                  <strong>Low-Dose CT / LDCT (Tier 2):</strong>
+                  {{ isLdctRecommended() ? t('Pertimbangkan Rujukan', 'Consider Escalation') : t('Tiada Indikasi Segera', 'Not Immediately Indicated') }}
+                </span>
+              </div>
+
+              <div class="sp-lhi-stages">
+                <div class="sp-lhi-stage">
+                  <div class="sp-lhi-stage__num">1</div>
+                  <div class="sp-lhi-stage__content">
+                    <h4>{{ t('Fasa 1: Saringan Awal & Pencegahan', 'Tier 1: Screening & Primary Prevention') }}</h4>
+                    <p>{{ getLhiStage1Text() }}</p>
+                  </div>
+                </div>
+                <div class="sp-lhi-stage">
+                  <div class="sp-lhi-stage__num">2</div>
+                  <div class="sp-lhi-stage__content">
+                    <h4>{{ t('Fasa 2: Ujian Pengesahan & Pendaftaran Kes', 'Tier 2–3: Molecular Triage & Registry') }}</h4>
+                    <p>{{ getLhiStage2Text() }}</p>
+                  </div>
+                </div>
+                <div class="sp-lhi-stage">
+                  <div class="sp-lhi-stage__num">3</div>
+                  <div class="sp-lhi-stage__content">
+                    <h4>{{ t('Fasa 3: Rawatan DOT/VOT & Program OTA', 'Management: DOT/VOT & OTA Program') }}</h4>
+                    <p>{{ getLhiStage3Text() }}</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 3: Telemetri SPECTRA-LHI v2 (Segmentasi U-Net, CTR, 8 Kelas & Kalibrasi Bayes) -->
+            <div class="sp-detail-body sp-telemetry-panel" *ngIf="activeResultTab === 'telemetry'">
+              <!-- Kad Kalibrasi Bayes -->
+              <div class="sp-tel-card">
+                <div class="sp-tel-card__head">
+                  <h4>{{ t('Anggaran Nilai Positif Sebenar (Bayes PPV)', 'Bayesian Epidemiological Calibration (Post-Test PPV)') }}</h4>
+                  <span class="sp-tel-badge">{{ schemaVersion || 'spectra.v2' }}</span>
+                </div>
+                <p class="sp-tel-sub">
+                  {{ t('Lokasi Saringan:', 'Care Profile:') }} <strong>{{ getBayesianSummary().profile }}</strong> · {{ t('Model:', 'Engine:') }} <strong>{{ modelVersion || 'SPECTRA-LHI' }}</strong>
+                </p>
+                <div class="sp-tel-kv-grid">
+                  <div class="sp-tel-kv">
+                    <span>{{ t('Kadar Prevalens', 'Setting Prevalence') }}</span>
+                    <strong>{{ getBayesianSummary().prevalence }}</strong>
+                  </div>
+                  <div class="sp-tel-kv">
+                    <span>{{ t('Skor Dikalibrasi (Platt)', 'Platt Score (Balanced)') }}</span>
+                    <strong>{{ getBayesianSummary().platt }}</strong>
+                  </div>
+                  <div class="sp-tel-kv sp-tel-kv--accent">
+                    <span>{{ t('Anggaran Positif (PPV)', 'Bayesian Post-Test PPV') }}</span>
+                    <strong>{{ getBayesianSummary().ppv }}</strong>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Kad Biometrik CTR & Segmentasi Anatomi U-Net -->
+              <div class="sp-tel-card">
+                <div class="sp-tel-card__head">
+                  <h4>{{ t('Pengesanan Bahagian Paru-paru & Saiz Jantung (CTR)', 'Anatomical Segmentation & Cardiothoracic Ratio (CTR)') }}</h4>
+                  <span class="sp-tel-ctr-pill" [ngClass]="getCtrStatus().cssClass">
+                    CTR {{ getCtrDisplay() }} · {{ getCtrStatus().label }}
+                  </span>
+                </div>
+                <p class="sp-tel-sub">{{ getCtrStatus().note }}</p>
+                <div class="sp-seg-bars" *ngIf="spectraV2?.seg_coverage; else noSegTpl">
+                  <div class="sp-seg-row">
+                    <span>{{ t('Liputan Paru-paru Kanan', 'Right Lung Coverage') }}</span>
+                    <div class="sp-seg-track">
+                      <div class="sp-seg-fill sp-seg-fill--lung" [style.width.%]="getSegCoveragePct('right_lung')"></div>
+                    </div>
+                    <strong>{{ getSegCoveragePct('right_lung') }}%</strong>
+                  </div>
+                  <div class="sp-seg-row">
+                    <span>{{ t('Liputan Paru-paru Kiri', 'Left Lung Coverage') }}</span>
+                    <div class="sp-seg-track">
+                      <div class="sp-seg-fill sp-seg-fill--lung" [style.width.%]="getSegCoveragePct('left_lung')"></div>
+                    </div>
+                    <strong>{{ getSegCoveragePct('left_lung') }}%</strong>
+                  </div>
+                  <div class="sp-seg-row">
+                    <span>{{ t('Liputan Bahagian Jantung', 'Cardiac Silhouette Coverage') }}</span>
+                    <div class="sp-seg-track">
+                      <div class="sp-seg-fill sp-seg-fill--heart" [style.width.%]="getSegCoveragePct('heart')"></div>
+                    </div>
+                    <strong>{{ getSegCoveragePct('heart') }}%</strong>
+                  </div>
+                </div>
+                <ng-template #noSegTpl>
+                  <p class="sp-tel-empty">{{ t('Data segmentasi U-Net terperinci tidak disertakan bagi mod model asas.', 'Detailed U-Net segmentation telemetry is unavailable in legacy TFLite mode.') }}</p>
+                </ng-template>
+                <p class="sp-tel-qa" *ngIf="spectraV2?.qa_portable_ap_low_insp_pct != null">
+                  {{ t('Kebarangkalian imej X-Ray AP mudah alih / kurang tarik nafas:', 'Estimated portable AP / suboptimal inspiration probability:') }} <strong>{{ spectraV2!.qa_portable_ap_low_insp_pct!.toFixed(1) }}%</strong>
+                </p>
+              </div>
+
+              <!-- Grid 8 Kelas SPECTRA-LHI v2 Terkalibrasi -->
+              <div class="sp-tel-card" *ngIf="getSupportedPathologyList().length > 0">
+                <div class="sp-tel-card__head">
+                  <h4>{{ t('Saringan 8 Keadaan Paru-paru & Dada', '8-Class Thoracic Pathology Matrix') }}</h4>
+                  <span class="sp-tel-badge">{{ t('Disokong ≥ 15 Kes Latihan', '≥ 15 Positive Support') }}</span>
+                </div>
+                <div class="sp-lhi8-grid">
+                  <div class="sp-lhi8-chip" *ngFor="let item of getSupportedPathologyList()" [ngClass]="item.statusClass">
+                    <span class="sp-lhi8-chip__name">{{ item.label }}</span>
+                    <strong class="sp-lhi8-chip__pct">{{ item.pct.toFixed(1) }}%</strong>
+                  </div>
+                </div>
+                <p class="sp-tel-footnote" *ngIf="spectraV2?.untrained_classes_excluded?.length">
+                  {{ t('Keadaan tidak dipaparkan (sampel latihan tidak mencukupi untuk elak andaian):', 'Classes withheld (training support < 15 cases to prevent hallucination):') }} {{ spectraV2!.untrained_classes_excluded!.join(', ') }}.
+                </p>
+              </div>
+            </div>
+          </div>
+
         </div>
       </div>
+
     </div>
 
   </div>
 </ion-content>
 
-
-<div *ngIf="showResults" class="fab-floating">
-  <ion-fab-button (click)="resetPage()">
-    <ion-icon name="refresh-outline"></ion-icon>
-  </ion-fab-button>
-  <span class="fab-label">NUEVO</span>
-</div>
+<!-- ── Pengaki ── -->
+<ion-footer class="sp-footer">
+  <div class="sp-footer__inner">
+    <span>{{ t('SPECTRA AI-TB · Saringan Bersepadu LHI Malaysia 2025–2030 · Unit Tibi & Kusta, PKD Kuala Nerus (KKM)', 'SPECTRA AI-TB · Integrated LHI Malaysia 2025–2030 · TB & Leprosy Control Unit, Kuala Nerus DHO (MOH)') }}</span>
+  </div>
+</ion-footer>

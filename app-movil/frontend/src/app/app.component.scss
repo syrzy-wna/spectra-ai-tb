@@ -1,0 +1,320 @@
+// ═══════════════════════════════════════════════════════════════════════════
+// SPECTRA AI-TB — Splash Screen Rasmi (KKM / PKD Kuala Nerus)
+// ═══════════════════════════════════════════════════════════════════════════
+
+.sp-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 99999;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 20%, #0b3866 0%, #051c38 60%, #020e1f 100%);
+  color: #ffffff;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 0.45s cubic-bezier(0.4, 0, 0.2, 1),
+              transform 0.45s cubic-bezier(0.4, 0, 0.2, 1);
+
+  &--fade-out {
+    opacity: 0;
+    transform: scale(1.03);
+    pointer-events: none;
+  }
+
+  &__bg-glow {
+    position: absolute;
+    border-radius: 50%;
+    filter: blur(80px);
+    pointer-events: none;
+
+    &--1 {
+      width: 360px;
+      height: 360px;
+      background: rgba(0, 166, 166, 0.22);
+      top: -80px;
+      right: -60px;
+    }
+
+    &--2 {
+      width: 380px;
+      height: 380px;
+      background: rgba(0, 91, 172, 0.28);
+      bottom: -100px;
+      left: -80px;
+    }
+  }
+
+  &__card {
+    position: relative;
+    z-index: 2;
+    width: 100%;
+    max-width: 440px;
+    background: rgba(255, 255, 255, 0.06);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    border-radius: 24px;
+    padding: 26px 24px 22px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    animation: spCardIn 0.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+
+  // Baris Logo KKM & PKDKN di atas latar putih bersih supaya jelas
+  &__agency-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    background: #ffffff;
+    padding: 8px 18px;
+    border-radius: 999px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    margin-bottom: 20px;
+  }
+
+  &__logo-kkm {
+    height: 40px;
+    width: auto;
+    object-fit: contain;
+    display: block;
+  }
+
+  &__agency-divider {
+    width: 1.5px;
+    height: 28px;
+    background: #cbd5e1;
+  }
+
+  &__logo-pkdkn {
+    height: 36px;
+    width: auto;
+    max-width: 140px;
+    object-fit: contain;
+    display: block;
+  }
+
+  // Emblem Utama SPECTRA AI-TB
+  &__emblem-wrap {
+    position: relative;
+    width: 126px;
+    height: 126px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin-bottom: 16px;
+  }
+
+  &__emblem-ring {
+    position: absolute;
+    inset: -6px;
+    border-radius: 30px;
+    border: 2px solid rgba(0, 212, 212, 0.45);
+    animation: spPulseRing 2.2s infinite ease-in-out;
+  }
+
+  &__logo-spectra {
+    width: 120px;
+    height: 120px;
+    object-fit: contain;
+    border-radius: 24px;
+    box-shadow: 0 10px 30px rgba(0, 212, 212, 0.3);
+  }
+
+  &__badge {
+    font-size: 0.65rem;
+    font-weight: 700;
+    letter-spacing: 1.4px;
+    text-transform: uppercase;
+    color: #5eead4;
+    background: rgba(0, 166, 166, 0.18);
+    border: 1px solid rgba(94, 234, 212, 0.3);
+    padding: 4px 12px;
+    border-radius: 999px;
+    margin-bottom: 10px;
+  }
+
+  &__title {
+    margin: 0;
+    font-size: 1.85rem;
+    font-weight: 800;
+    letter-spacing: -0.5px;
+    color: #ffffff;
+
+    span {
+      color: #38bdf8;
+    }
+  }
+
+  &__acronym {
+    margin: 6px 0 12px;
+    font-size: 0.74rem;
+    line-height: 1.45;
+    color: rgba(255, 255, 255, 0.78);
+    max-width: 340px;
+  }
+
+  &__unit {
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.6px;
+    color: #bae6fd;
+    margin-bottom: 10px;
+  }
+
+  &__lhi-pill {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    width: 100%;
+    background: rgba(0, 166, 166, 0.14);
+    border: 1px solid rgba(94, 234, 212, 0.28);
+    border-radius: 12px;
+    padding: 7px 12px;
+    margin-bottom: 12px;
+  }
+
+  &__lhi-tag {
+    font-size: 0.62rem;
+    font-weight: 800;
+    letter-spacing: 1px;
+    color: #5eead4;
+    text-transform: uppercase;
+  }
+
+  &__lhi-sub {
+    font-size: 0.7rem;
+    color: rgba(255, 255, 255, 0.88);
+    line-height: 1.35;
+
+    strong {
+      color: #ffffff;
+      font-weight: 700;
+    }
+  }
+
+  // Kotak Moto PKDKN
+  &__motto-box {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    background: linear-gradient(135deg, rgba(0, 91, 172, 0.38) 0%, rgba(0, 166, 166, 0.28) 100%);
+    border: 1px solid rgba(125, 211, 252, 0.3);
+    border-radius: 14px;
+    padding: 10px 14px;
+    margin-bottom: 18px;
+  }
+
+  &__motto-quote {
+    font-size: 1.35rem;
+    font-weight: 800;
+    color: #38bdf8;
+    line-height: 1;
+  }
+
+  &__motto-text {
+    margin: 0;
+    font-size: 0.78rem;
+    font-weight: 600;
+    font-style: italic;
+    color: #f8fafc;
+    line-height: 1.4;
+  }
+
+  // Bar Memuatkan
+  &__loader {
+    width: 100%;
+    margin-bottom: 14px;
+  }
+
+  &__loader-bar {
+    width: 100%;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-bottom: 6px;
+  }
+
+  &__loader-fill {
+    height: 100%;
+    width: 100%;
+    background: linear-gradient(90deg, #005BAC, #00A6A6, #38bdf8);
+    border-radius: 999px;
+    transform-origin: left;
+    animation: spProgress 2.5s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  }
+
+  &__loader-text {
+    font-size: 0.7rem;
+    color: rgba(255, 255, 255, 0.68);
+  }
+
+  &__enter-btn {
+    background: rgba(255, 255, 255, 0.12);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 999px;
+    padding: 7px 20px;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.2s ease, transform 0.15s ease;
+
+    &:hover {
+      background: rgba(255, 255, 255, 0.22);
+      transform: translateY(-1px);
+    }
+  }
+
+  &__footer {
+    position: relative;
+    z-index: 2;
+    margin-top: 16px;
+    font-size: 0.72rem;
+    color: rgba(255, 255, 255, 0.55);
+    letter-spacing: 0.3px;
+  }
+}
+
+@keyframes spCardIn {
+  from {
+    opacity: 0;
+    transform: translateY(16px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes spPulseRing {
+  0%, 100% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+}
+
+@keyframes spProgress {
+  from {
+    transform: scaleX(0.08);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+

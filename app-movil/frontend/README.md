@@ -1,86 +1,54 @@
-# 📱 Tuberculosis Diagnostic App - Frontend (Ionic + XP)
+# SPECTRA AI-TB — Antara Muka Pengguna (Frontend Ionic + Angular)
 
-> 🚀 This mobile application frontend is built using Ionic Framework and follows the agile methodology Extreme Programming (XP). It serves as the user interface for uploading chest X-rays, performing tuberculosis diagnosis, and receiving medical recommendations via AI models.
-
----
-
-## 📌 Descripción (Español)
-
-Este frontend fue desarrollado con el framework **Ionic** por su capacidad multiplataforma, permitiendo a los usuarios cargar radiografías, recibir diagnósticos automáticos de tuberculosis y obtener recomendaciones médicas desde un chatbot. Se aplicó la metodología **Extreme Programming (XP)**, priorizando simplicidad, retroalimentación continua y adaptabilidad.
+> Antara muka web dan mudah alih rasmi bagi **SPECTRA AI-TB** (Unit Tibi/Kusta, Pejabat Kesihatan Daerah Kuala Nerus, Kementerian Kesihatan Malaysia). Dibina menggunakan **Ionic 8** dan **Angular 18** untuk memuat naik imej X-Ray dada (PNG/JPG/DICOM), memaparkan keputusan analisis kebarangkalian TB, menjana laporan saringan rasmi, serta berinteraksi dengan Pembantu Klinikal AI.
 
 ---
 
-## 🌟 Funcionalidades / Features
+## Ciri-Ciri Utama
 
-- 📸 Carga de imágenes desde galería
-- 🤖 Validación de imagen como radiografía usando CLIP (OpenAI)
-- 🧠 Conexión con modelo CNN en formato TFLite para diagnóstico automático
-- 💬 Chatbot con procesamiento de lenguaje natural (NLP)
-- 🔁 Arquitectura modular y extensible
-- ⚡ Rápida, fluida y responsiva
+- **Muat Naik Pelbagai Format**: Menyokong fail imej standard (`PNG`, `JPG`, `JPEG`) dan fail perubatan **DICOM (`.dcm`)**.
+- **Pengesahan Imej Pintar**: Menghubungi perkhidmatan CLIP untuk memastikan hanya imej X-Ray dada yang sah dianalisis.
+- **Maklumat Pesakit & Laporan Rasmi**: Borang maklumat pesakit (Nama, No. KP/Rujukan, Umur, Jantina, Kategori Saringan) yang dimasukkan terus ke dalam **Laporan Saringan Radiologi AI** berformat A4 KKM.
+- **Klasifikasi Risiko Klinikal**: Penunjuk visual automatik bagi Risiko Rendah (`<= 30%`), Risiko Sederhana (`31% - 70%`), dan Risiko Tinggi (`> 70%`).
+- **Pembantu Klinikal AI (RAG)**: Sembang interaktif berasaskan konteks diagnosis untuk rujukan pengurusan kes TB.
 
 ---
 
-## 🧱 Estructura del proyecto / Project Structure
+## Struktur Direktori
 
 ```
-tuberculosis-app/
-│
+frontend/
 ├── src/
-│   ├── app/                  # Lógica principal de la aplicación
-│   ├── assets/               # Recursos gráficos y estáticos
-│   ├── environments/         # Configuraciones de entorno
-│   └── index.html            # Entrada principal
-├── package.json              # Dependencias y scripts
-├── ionic.config.json         # Configuración de Ionic
-└── README.md                 # Documentación del frontend
+│   ├── app/
+│   │   ├── home/                  # Halaman utama saringan X-Ray & laporan
+│   │   ├── chat-recommendation/   # Halaman Pembantu Klinikal AI
+│   │   ├── services/              # Servis integrasi API & pengurusan keadaan
+│   │   └── shared/                # Utiliti pemprosesan fail & DICOM
+│   ├── assets/                    # Logo rasmi KKM, PKDKN & SPECTRA AI-TB
+│   ├── environments/              # Konfigurasi URL API ( pembangunan & produksi )
+│   └── index.html                 # Dokumen HTML utama
+├── capacitor.config.ts            # Konfigurasi aplikasi mudah alih Capacitor
+├── angular.json                   # Konfigurasi binaan Angular
+└── package.json                   # Pakej keperluan & skrip binaan
 ```
 
 ---
 
-## ⚙️ Instalación rápida / Quick Setup
+## Pemasangan & Penggunaan
 
-1. **Clona el repositorio**
-```bash
-git clone https://github.com/cambrv/app-tb-frontend
-cd app-tb-frontend
-```
+1. **Pasang pakej keperluan**
+   ```bash
+   npm install
+   ```
 
-2. **Instala dependencias**
-```bash
-npm install
-```
+2. **Jalankan pelayan pembangunan**
+   ```bash
+   npm start
+   ```
+   Aplikasi boleh diakses di `http://localhost:8100`.
 
-3. **Levanta la app en modo desarrollo**
-```bash
-ionic serve
-```
-
----
-
-## 🔧 Requisitos técnicos / Requirements
-
-- Node.js 18+
-- Ionic CLI 7+
-- Capacitor
-- Framework: Angular / Ionic
-- IDE recomendado: VS Code
-
----
-
-## Related GitHub Repositories
-
-- Diagnosis Service: https://github.com/cambrv/tb-app-server
-- Chat Service: https://github.com/cambrv/ai-chat-tb
-- X-Ray Image Validator: https://github.com/cambrv/validate_xrays
-- PDF Preprocessing: https://github.com/cambrv/preprocess_pdfs
-- Dataset training: https://github.com/cambrv/tuberculosis-detection
-
----
-
-## 🧬 Autor
-
-**Nombre del autor:** Camily Bravo Flores, Derik Aranda Neira
-**Tema:** Mobile App for Tuberculosis Detection Using Deep Learning and NLP-Based Recommendations 
-**Universidad:** Universidad Técnica de Machala  
-**Correo electrónico:** [camilybravo@gmail.com](mailto:camilybravo@gmail.com)
+3. **Bina untuk produksi (Deployment Web / APK)**
+   ```bash
+   npm run build:prod
+   ```
+   Fail binaan produksi akan dijana di dalam folder `www/`.

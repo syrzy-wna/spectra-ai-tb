@@ -1,4 +1,3 @@
-// upload.service.ts
 import { Injectable } from '@angular/core';
 import { HttpClient } from '@angular/common/http';
 import { Observable, from } from 'rxjs';
@@ -10,25 +9,25 @@ import {
   readAsDataURL,
   ValidateXrayResponse,
 } from '../shared/resources/files-utils';
+import { environment } from 'src/environments/environment';
 
 @Injectable({ providedIn: 'root' })
 export class UploadService {
-  
-  private readonly API_URL = 'http://localhost:5002/validate-xray';
+  private readonly API_URL = `${environment.validateApiUrl}/validate-xray`;
 
   constructor(private http: HttpClient) {}
 
   /**
-   * Prepara el payload { image: <base64> } a partir de un File.
-   * - DICOM => lee como ArrayBuffer, convierte a base64 CRUDO (sin dataURL)
-   * - Imagen => lee como DataURL y extrae el payload (después de la coma)
+   * Menyediakan muatan { image: <base64> } daripada fail yang dipilih:
+   * - DICOM => membaca tatasusunan mentah sebagai ArrayBuffer dan menukarnya kepada base64
+   * - Imej => membaca sebagai DataURL dan mengekstrak kandungan base64
    */
   buildPayload(file: File): Promise<{ image: string; previewDataUrl?: string; isDicom: boolean }> {
     if (isDicomFile(file)) {
       return readAsArrayBuffer(file).then(ab => ({
         image: arrayBufferToBase64(ab),
         isDicom: true,
-        previewDataUrl: undefined, // no hay preview para DICOM
+        previewDataUrl: undefined,
       }));
     } else if ((file.type || '').startsWith('image/')) {
       return readAsDataURL(file).then(dataUrl => {
@@ -36,19 +35,19 @@ export class UploadService {
         return { image: base64, isDicom: false, previewDataUrl: dataUrl };
       });
     } else {
-      return Promise.reject(new Error('Formato no soportado. Sube una imagen o un DICOM (.dcm).'));
+      return Promise.reject(new Error('Format tidak disokong. Sila muat naik fail imej atau DICOM (.dcm).'));
     }
   }
 
   /**
-   * Envía el payload al endpoint /validate-xray
+   * Menghantar muatan imej ke titik akhir /validate-xray.
    */
   validateXray(payload: { image: string }): Observable<ValidateXrayResponse> {
     return this.http.post<ValidateXrayResponse>(this.API_URL, payload);
   }
 
   /**
-   * Flujo completo: de File -> request -> response
+   * Aliran penuh: Fail -> bina muatan -> hantar permintaan pengesahan -> kembalikan respons.
    */
   analyzeFile(file: File): Observable<ValidateXrayResponse> {
     return from(this.buildPayload(file)).pipe(

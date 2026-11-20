@@ -1,83 +1,479 @@
-ion-title{
-  color: #050a30;
-}
-.chat-header {
-  text-align: center;
-  margin-bottom: 16px;
+// ============================================================
+//  SPECTRA AI-TB — Gaya Halaman Pembantu Klinikal AI
+//  Sistem Reka Bentuk Kesihatan KKM
+// ============================================================
 
-  .image-preview {
-    max-width: 200px;
-    margin: auto;
-    img {
-      width: 100%;
-      border-radius: 12px;
-    }
-  }
+@use 'sass:color';
+@use '../../theme/variables' as *;
 
-  .prob-summary {
-    margin-top: 8px;
-    font-size: 16px;
-    color: #444;
-  }
-}
-.chat-bubble em {
-  font-style: italic;
-  opacity: 0.6;
-}
-
-.chat-messages {
+:host {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  margin-bottom: 80px;
-  padding: 16px;
-  padding-bottom: 100px;
-  overflow-y: auto;
+  height: 100%;
+  background: $color-bg;
+}
 
-  .chat-bubble {
-    max-width: 80%;
-    padding: 12px;
-    border-radius: 16px;
-    font-size: 14px;
-  }
+// ── Toolbar ──────────────────────────────────────────────────
+.sp-chat-toolbar {
+  --background: #{$color-surface};
+  --border-width: 0;
+  padding: 0 $space-sm;
+  border-bottom: 1px solid $color-border;
+}
 
-  .user-msg {
-    align-self: flex-end;
-    background-color: #050a30;
-    color: white;
-    border-radius: 16px 16px 0 16px;
-  }
+.sp-chat-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  color: $color-text-muted;
+  cursor: pointer;
+  transition: all $transition-fast;
 
-  .ai-msg {
-    align-self: flex-start;
-    background-color: #e9e9e9;
-    border-radius: 16px 16px 16px 0;
+  ion-icon { font-size: 22px; }
+
+  &:hover {
+    background: $color-bg;
+    color: $color-text-dark;
   }
 }
 
-.chat-input {
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  padding: 8px;
-  background: white;
-  box-shadow: 0 -2px 6px rgba(0, 0, 0, 0.05);
+.sp-chat-header-info {
+  display: flex;
+  align-items: center;
+  gap: $space-sm;
+  padding: $space-md 0;
 }
-.chat-messages {
-  .chat-bubble {
-    position: relative;
 
-    .caret {
-      display: inline-block;
-      width: 8px;
-      height: 1.2em;
-      border-right: 2px solid currentColor;
-      margin-left: 2px;
-      animation: blink 1s steps(1) infinite;
-      vertical-align: bottom;
-    }
+.sp-chat-header-title {
+  display: flex;
+  align-items: center;
+  gap: $space-xs;
+  font-size: $font-md;
+  font-weight: 700;
+  color: $color-text-dark;
+  font-family: $font-family;
+
+  ion-icon {
+    font-size: 16px;
+    color: $kkm-blue;
   }
 }
 
-@keyframes blink { 50% { opacity: 0; } }
+.sp-chat-header-prob {
+  padding: 3px 10px;
+  border-radius: $radius-pill;
+  font-size: $font-xs;
+  font-weight: 700;
+  font-family: $font-family;
+
+  &.sp-prob--high {
+    background: $color-danger-bg;
+    color: $color-danger;
+  }
+  &.sp-prob--medium {
+    background: $color-warning-bg;
+    color: color.adjust($color-warning, $lightness: -25%);
+  }
+  &.sp-prob--low {
+    background: $color-success-bg;
+    color: $color-success;
+  }
+}
+
+// ── Preview Strip ─────────────────────────────────────────────
+.sp-chat-preview-strip {
+  display: flex;
+  align-items: center;
+  gap: $space-md;
+  padding: $space-md $space-lg;
+  background: $color-surface;
+  border-bottom: 1px solid $color-border;
+}
+
+.sp-chat-preview-thumb {
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  border-radius: $radius-sm;
+  background: #0a0a0a;
+  flex-shrink: 0;
+  border: 2px solid $color-border;
+}
+
+.sp-chat-preview-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sp-chat-preview-label {
+  font-size: $font-xs;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.8px;
+  color: $color-text-muted;
+}
+
+.sp-chat-preview-prob {
+  font-size: $font-sm;
+  font-weight: 500;
+  color: $color-text-body;
+
+  &.high strong { color: $color-danger; }
+  &.medium strong { color: #805000; }
+  &.low strong { color: $color-success; }
+}
+
+.sp-chat-no-preview {
+  display: flex;
+  align-items: center;
+  gap: $space-sm;
+  padding: $space-md $space-lg;
+  background: $color-bg;
+  border-bottom: 1px solid $color-border;
+  font-size: $font-sm;
+  color: $color-text-muted;
+
+  ion-icon { font-size: 18px; }
+}
+
+// ── Chat Content ──────────────────────────────────────────────
+.sp-chat-content {
+  --background: #{$color-bg};
+  flex: 1;
+  min-height: 0;
+}
+
+.sp-chat-messages {
+  display: flex;
+  flex-direction: column;
+  gap: $space-md;
+  padding: $space-xl $space-lg 24px;
+  min-height: 100%;
+}
+
+// ── Bubbles ───────────────────────────────────────────────────
+.sp-bubble-wrap {
+  display: flex;
+  align-items: flex-end;
+  gap: $space-sm;
+  animation: bubbleIn 0.2s ease both;
+
+  &--user {
+    flex-direction: row-reverse;
+  }
+
+  &--ai {
+    flex-direction: row;
+  }
+}
+
+.sp-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  background: $kkm-blue-light;
+  flex-shrink: 0;
+  margin-bottom: 2px;
+
+  ion-icon {
+    font-size: 16px;
+    color: $kkm-blue;
+  }
+}
+
+.sp-bubble {
+  max-width: 78%;
+  padding: $space-md $space-lg;
+  border-radius: $radius-lg;
+  font-size: $font-base;
+  line-height: 1.6;
+  font-family: $font-family;
+  position: relative;
+
+  // Kandungan Markdown
+  p { margin: 0 0 $space-sm; &:last-child { margin-bottom: 0; } }
+  strong { font-weight: 700; }
+  em { font-style: italic; opacity: 0.8; }
+  ul, ol { margin: $space-sm 0; padding-left: $space-xl; }
+  li { margin-bottom: 3px; }
+  code {
+    background: rgba(0,0,0,0.08);
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: $font-sm;
+  }
+
+  &--user {
+    background: $kkm-blue;
+    color: #ffffff;
+    border-radius: $radius-lg $radius-lg 4px $radius-lg;
+    box-shadow: $shadow-sm;
+
+    strong { color: #fff; }
+    code { background: rgba(255,255,255,0.15); }
+  }
+
+  &--ai {
+    background: $color-surface;
+    color: $color-text-body;
+    border-radius: $radius-lg $radius-lg $radius-lg 4px;
+    box-shadow: $shadow-xs;
+    border: 1px solid $color-border;
+    border-left: 3px solid $kkm-teal;
+  }
+}
+
+// ── Typing Caret ──────────────────────────────────────────────
+.sp-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1em;
+  background: currentColor;
+  margin-left: 3px;
+  border-radius: 1px;
+  vertical-align: bottom;
+  animation: caretBlink 0.9s steps(1) infinite;
+  opacity: 0.7;
+}
+
+@keyframes caretBlink {
+  50% { opacity: 0; }
+}
+
+// ── Input Bar (Flex Bottom — Tiada Tindih Mesej) ─────────────
+.sp-chat-input-bar {
+  position: relative;
+  flex-shrink: 0;
+  padding: $space-sm $space-lg $space-sm;
+  background: $color-surface;
+  border-top: 1px solid $color-border;
+  box-shadow: 0 -4px 20px rgba(0, 0, 0, 0.06);
+  z-index: 20;
+}
+
+.sp-chat-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 8px;
+}
+
+.sp-chat-quick-chip {
+  flex-shrink: 0;
+  border: 1px solid rgba($kkm-blue, 0.25);
+  background: $kkm-blue-light;
+  color: $kkm-blue;
+  font-family: $font-family;
+  font-size: 0.72rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: $radius-pill;
+  cursor: pointer;
+  transition: all $transition-fast;
+
+  &:hover {
+    background: $kkm-blue;
+    color: #ffffff;
+  }
+}
+
+.sp-chat-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: $space-sm;
+  background: $color-bg;
+  border: 1.5px solid $color-border;
+  border-radius: $radius-xl;
+  padding: 4px 4px 4px $space-lg;
+  transition: border-color $transition-fast;
+
+  &:focus-within {
+    border-color: $kkm-blue;
+    box-shadow: 0 0 0 3px rgba($kkm-blue, 0.1);
+  }
+}
+
+.sp-chat-input {
+  flex: 1;
+  --background: transparent;
+  --color: #{$color-text-dark};
+  --placeholder-color: #{$color-text-hint};
+  --padding-start: 0;
+  --padding-end: 0;
+  --padding-top: 6px;
+  --padding-bottom: 6px;
+  font-size: $font-base;
+  font-family: $font-family;
+}
+
+.sp-send-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  border: none;
+  background: $color-border;
+  color: $color-text-hint;
+  cursor: pointer;
+  transition: all $transition-fast;
+  flex-shrink: 0;
+
+  ion-icon { font-size: 18px; }
+
+  &--active, &:not(:disabled):hover {
+    background: $kkm-blue;
+    color: #fff;
+    box-shadow: $shadow-sm;
+  }
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.5;
+  }
+}
+
+.sp-chat-disclaimer {
+  font-size: $font-xs;
+  color: $color-text-hint;
+  text-align: center;
+  margin: $space-xs 0 0;
+  font-style: italic;
+}
+
+// ── Animations & Kawalan Tambahan ────────────────────────────
+@keyframes bubbleIn {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.sp-chat-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 5px 11px;
+  border-radius: $radius-pill;
+  border: 1px solid $color-border;
+  background: $color-bg;
+  color: $color-text-body;
+  font-family: $font-family;
+  font-size: 0.72rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all $transition-fast;
+
+  ion-icon { font-size: 14px; color: $kkm-blue; }
+
+  &:hover {
+    background: $kkm-blue-light;
+    border-color: rgba($kkm-blue, 0.35);
+    color: $kkm-blue-dark;
+  }
+
+  &:focus-visible {
+    outline: 2px solid $kkm-blue;
+    outline-offset: 2px;
+  }
+}
+
+.sp-chat-preview-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.sp-chat-tel-badge {
+  font-size: 0.66rem;
+  font-weight: 800;
+  padding: 2px 8px;
+  border-radius: $radius-pill;
+  background: $kkm-blue-light;
+  color: $kkm-blue-dark;
+}
+
+.sp-chat-preview-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.sp-chat-tel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: $radius-pill;
+  background: $color-success-bg;
+  color: $color-success;
+
+  ion-icon { font-size: 12px; }
+
+  &.elevated {
+    background: $color-danger-bg;
+    color: $color-danger;
+  }
+
+  &.bayes {
+    background: #eef2ff;
+    color: #3730a3;
+  }
+}
+
+.sp-bubble-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba($color-border, 0.9);
+}
+
+.sp-chat-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 3px 10px;
+  border-radius: $radius-pill;
+  border: 1px solid $color-border;
+  background: $color-bg;
+  color: $color-text-muted;
+  font-family: $font-family;
+  font-size: 0.7rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all $transition-fast;
+
+  ion-icon { font-size: 13px; color: $kkm-blue; }
+
+  &:hover {
+    background: $kkm-blue-light;
+    color: $kkm-blue-dark;
+    border-color: rgba($kkm-blue, 0.3);
+  }
+
+  &:focus-visible {
+    outline: 2px solid $kkm-blue;
+    outline-offset: 2px;
+  }
+}

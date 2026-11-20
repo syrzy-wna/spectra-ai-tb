@@ -1,8 +1,6 @@
 import { Injectable } from '@angular/core';
 import { ChatMsg } from 'src/models/chat.model';
 
-
-
 @Injectable({ providedIn: 'root' })
 export class ChatStateService {
   private messages: ChatMsg[] = [];
@@ -12,7 +10,7 @@ export class ChatStateService {
   }
 
   setAll(msgs: ChatMsg[]) {
-    // clonar para evitar referencias raras
+    // Salin tatasusunan untuk mengelakkan mutasi rujukan yang dikongsi
     this.messages = [...msgs];
   }
 

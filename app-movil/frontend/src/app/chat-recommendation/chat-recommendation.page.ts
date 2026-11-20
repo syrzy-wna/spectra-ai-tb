@@ -1,55 +1,48 @@
 /**
  * ChatRecommendationPage
  *
- * Componente que permite la interacción del usuario con un chatbot basado en IA,
- * el cual ofrece recomendaciones clínicas según la probabilidad de tuberculosis estimada.
+ * Komponen yang membenarkan interaksi pengguna dengan pembantu klinikal berasaskan AI,
+ * yang menawarkan cadangan klinikal berdasarkan kebarangkalian anggaran tuberkulosis (tibi).
  *
- * Funcionalidades principales:
- * - Recupera el contexto (probabilidad + imagen) desde `ChatContextService`.
- * - Muestra un mensaje inicial basado en la probabilidad de tuberculosis.
- * - Permite enviar preguntas al backend usando `ChatService` y mostrar las respuestas del modelo.
- * - Aplica un prompt dinámico ajustado al nivel de riesgo para mejorar la calidad de respuesta.
- * - Las respuestas del chatbot están estructuradas con Markdown y formateadas en el frontend.
- * - Opción de cerrar el modal que contiene la conversación.
+ * Fungsi utama:
+ * - Mengambil konteks diagnosis (kebarangkalian + imej) daripada `ChatContextService`.
+ * - Memaparkan mesej permulaan berdasarkan tahap risiko tuberkulosis.
+ * - Menghantar soalan pengguna ke pelayan menggunakan `ChatService` dan memaparkan respons model.
+ * - Respons pembantu AI diformat menggunakan Markdown di halaman ini.
+ * - Menyediakan butang untuk menutup tetingkap modal perbualan.
  */
 
-/**
- * ChatRecommendationPage
- *
- * Component for user interaction with an AI-powered chatbot that provides
- * clinical recommendations based on the estimated probability of tuberculosis.
- *
- * Main functionalities:
- * - Retrieves diagnosis context (probability + image) from `ChatContextService`.
- * - Displays an initial system message based on the TB risk level.
- * - Sends user input to the backend using `ChatService` and displays the model's response.
- * - Uses a dynamic prompt adjusted to the risk level to optimize AI output.
- * - Responses are expected in Markdown and rendered using a custom pipe.
- * - Modal can be closed via a dedicated action.
- */
-
-import { Component, inject, OnInit, ViewChild } from '@angular/core';
+import { Component, OnDestroy, OnInit, ViewChild } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { FormsModule } from '@angular/forms';
+import { Subscription } from 'rxjs';
 import {
   IonContent,
-  IonTitle,
   IonToolbar,
   IonButtons,
-  IonItem,
   IonInput,
-  IonButton,
   IonIcon,
   ModalController,
+  ToastController,
 } from '@ionic/angular/standalone';
+import { addIcons } from 'ionicons';
+import {
+  closeOutline,
+  send,
+  sparklesOutline,
+  hardwareChipOutline,
+  documentOutline,
+  shieldCheckmarkOutline,
+  copyOutline,
+  refreshOutline,
+  heartOutline,
+} from 'ionicons/icons';
 import { ChatService } from '../services/chat.service';
 import { ChatContextService } from '../services/chat-context.service';
+import { AppLang, LanguageService } from '../services/language.service';
 import { MarkdownFormatPipe } from 'src/app/pipes/markdown-format.pipe';
-import { lastValueFrom } from 'rxjs';
 import { TypewriterService } from '../services/typewriter.service';
-import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
-import { ChatMessage, ChatMsg } from 'src/models/chat.model';
-import { marked } from 'marked';
+import { ChatMsg } from 'src/models/chat.model';
 import { ChatStateService } from '../services/chat-state.service';
 
 @Component({
@@ -62,80 +55,199 @@ import { ChatStateService } from '../services/chat-state.service';
     FormsModule,
     IonContent,
     IonToolbar,
-    IonTitle,
     IonButtons,
-    IonItem,
     IonInput,
-    IonButton,
     IonIcon,
     MarkdownFormatPipe,
   ],
 })
-export class ChatRecommendationPage implements OnInit {
+export class ChatRecommendationPage implements OnInit, OnDestroy {
   tbProbability: number = 0;
   imagePreview: string | null = null;
   isDicom = false;
   fileName?: string;
+  ctrDisplay = '';
+  ctrElevated = false;
+  bayesPpvDisplay = '';
+  modelVersionLabel = '';
+  currentLang: AppLang = 'ms';
 
-chatMessages: ChatMsg[] = [];
+  chatMessages: ChatMsg[] = [];
   currentMessage = '';
 
-  //Typewritting
+  private readonly quickPromptsMs: string[] = [
+    'Apakah laluan saringan LHI 2025–2030?',
+    'Ujian GeneXpert, TB-LAMP & LDCT',
+    'Program On-Time Access (OTA) & DOT/VOT',
+    'Akta 852, Spirometri & Vaksinasi LHI',
+  ];
+
+  private readonly quickPromptsEn: string[] = [
+    'Explain the LHI 2025–2030 care pathway',
+    'GeneXpert, TB-LAMP & LDCT indications',
+    'On-Time Access (OTA), PFET & DOT/VOT',
+    'Act 852 cessation, Spirometry & vaccines',
+  ];
+
+  get quickPrompts(): string[] {
+    return this.currentLang === 'en' ? this.quickPromptsEn : this.quickPromptsMs;
+  }
+
   @ViewChild(IonContent) content!: IonContent;
   private cancelTyping?: () => void;
-
-  private typewriter = inject(TypewriterService);
-  private sanitizer = inject(DomSanitizer);
-  private chatSvc = inject(ChatService);
-  private ctx = inject(ChatContextService);
-
-  messages: ChatMessage[] = [];
+  private langSub?: Subscription;
 
   constructor(
     private chatService: ChatService,
     private chatContext: ChatContextService,
     private modalController: ModalController,
-    private chatState: ChatStateService
-  ) {}
+    private toastController: ToastController,
+    private typewriter: TypewriterService,
+    private chatState: ChatStateService,
+    public langSvc: LanguageService
+  ) {
+    addIcons({
+      closeOutline,
+      send,
+      sparklesOutline,
+      hardwareChipOutline,
+      documentOutline,
+      shieldCheckmarkOutline,
+      copyOutline,
+      refreshOutline,
+      heartOutline,
+    });
+  }
 
   ngOnInit() {
-    // Si ya tienes estos datos en ChatContextService, podrías recuperarlos aquí
-    // y mostrarlos arriba (preview + probabilidad)
+    this.currentLang = this.langSvc.getLang();
+    this.langSub = this.langSvc.lang$.subscribe((lang) => {
+      if (lang !== this.currentLang) {
+        this.currentLang = lang;
+      }
+    });
+
+    // Ambil konteks diagnosis semasa (kebarangkalian + pratonton imej + telemetri v2)
     const ctx = this.chatContext.getDiagnosisContext?.();
     if (ctx?.probability != null) {
-      this.tbProbability = Math.round((ctx.probability || 0) * 100);
+      this.tbProbability = +((ctx.probability || 0) * 100).toFixed(1);
     }
-    this.imagePreview = (ctx as any)?.imageUrl ?? this.imagePreview;
+    this.imagePreview = ctx?.imageUrl ?? null;
+    this.modelVersionLabel = ctx?.modelVersion || '';
+    if (ctx?.spectraV2?.ctr != null) {
+      this.ctrDisplay = ctx.spectraV2.ctr.toFixed(2);
+      this.ctrElevated = Boolean(ctx.spectraV2.ctr_valid !== false && ctx.spectraV2.ctr > 0.5);
+    } else {
+      this.ctrDisplay = '';
+      this.ctrElevated = false;
+    }
+    if (ctx?.calibrationBayes?.posterior_ppv_pct != null) {
+      this.bayesPpvDisplay = `${ctx.calibrationBayes.posterior_ppv_pct.toFixed(1)}%`;
+    } else {
+      this.bayesPpvDisplay = '';
+    }
 
-    // Recupera mensajes guardados si existen
-  const cached = this.chatState.getAll();
+    // Muatkan mesej yang disimpan jika ada; jika tiada, mulakan dengan mesej alu-aluan
+    const cached = this.chatState.getAll();
 
-  if (cached.length > 0) {
-    this.chatMessages = [...cached];
-  } else {
-    // Si no hay historial, creamos el intro
+    if (cached.length > 0) {
+      this.chatMessages = [...cached];
+    } else {
+      const intro: ChatMsg = {
+        isUser: false,
+        text: this.chatContext.buildIntroMessage(this.currentLang),
+        renderedText: '',
+        isTyping: true,
+      };
+      this.chatMessages.push(intro);
+
+      this.cancelTyping = this.typewriter.animateMsg(intro, {
+        typingSpeedMs: 14,
+        smartPauses: true,
+        onTick: () => this.scrollToBottom(),
+      });
+    }
+    this.chatState.setAll(this.chatMessages);
+  }
+
+  ngOnDestroy(): void {
+    this.langSub?.unsubscribe();
+    this.cancelTyping?.();
+  }
+
+  t(ms: string, en: string): string {
+    return this.currentLang === 'en' ? en : ms;
+  }
+
+  setLanguage(lang: AppLang): void {
+    if (lang === this.currentLang) return;
+    this.currentLang = lang;
+    this.langSvc.setLang(lang);
+    const hasOnlyIntro = this.chatMessages.length <= 1 && !this.chatMessages[0]?.isUser;
+    if (hasOnlyIntro) {
+      this.resetChatConversation();
+    }
+  }
+
+  async copyMessage(text: string): Promise<void> {
+    if (!text) return;
+    const clean = text.replace(/\*\*/g, '').trim();
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(clean);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = clean;
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      const toast = await this.toastController.create({
+        message: this.t(
+          'Nota klinikal berjaya disalin.',
+          'Clinical note copied to clipboard.'
+        ),
+        duration: 2200,
+        position: 'bottom',
+        cssClass: 'toast-white',
+      });
+      await toast.present();
+    } catch (err) {
+      console.warn('Gagal menyalin nota:', err);
+    }
+  }
+
+  resetChatConversation(): void {
+    this.cancelTyping?.();
+    this.chatState.clear();
     const intro: ChatMsg = {
       isUser: false,
-      text: this.chatContext.buildIntroMessage(),
+      text: this.chatContext.buildIntroMessage(this.currentLang),
       renderedText: '',
       isTyping: true,
     };
-    this.chatMessages.push(intro);
-
+    this.chatMessages = [intro];
     this.cancelTyping = this.typewriter.animateMsg(intro, {
       typingSpeedMs: 14,
       smartPauses: true,
       onTick: () => this.scrollToBottom(),
     });
+    this.chatState.setAll(this.chatMessages);
   }
-  this.chatState.setAll(this.chatMessages);
+
+  askQuickPrompt(promptText: string) {
+    this.currentMessage = promptText;
+    this.sendMessage();
   }
 
   async sendMessage() {
     const q = (this.currentMessage || '').trim();
     if (!q) return;
 
-    // 1) Mensaje del usuario (sin animación)
+    // 1) Tambah mesej pengguna (tanpa animasi)
     this.chatMessages.push({
       isUser: true,
       text: q,
@@ -145,7 +257,7 @@ chatMessages: ChatMsg[] = [];
     this.currentMessage = '';
     this.scrollToBottom();
 
-    // 2) Placeholder del bot con tipeo
+    // 2) Ruang letak mesej pembantu AI dengan animasi penaipan
     const bot: ChatMsg = {
       isUser: false,
       text: '',
@@ -157,15 +269,15 @@ chatMessages: ChatMsg[] = [];
     this.scrollToBottom();
 
     try {
-      // 3) Llamada al backend
+      // 3) Hantar soalan ke pelayan
       const ctx = this.chatContext.getDiagnosisContext();
-      const markdown = await this.chatService.askRecommendation(q, ctx);
+      const markdown = await this.chatService.askRecommendation(q, ctx, this.currentLang);
 
-      // Si hay una animación previa corriendo, cancelarla
+      // Hentikan animasi sebelumnya jika masih berjalan
       this.cancelTyping?.();
 
-      // 4) Asignar texto completo y animar renderedText
-      bot.text = markdown || '(sin respuesta)';
+      // 4) Tetapkan teks penuh dan animasikan paparan
+      bot.text = markdown || this.t('(Tiada jawapan diterima)', '(No response received)');
       this.cancelTyping = this.typewriter.animateMsg(bot, {
         typingSpeedMs: 12,
         smartPauses: true,
@@ -174,13 +286,14 @@ chatMessages: ChatMsg[] = [];
       this.chatState.setAll(this.chatMessages);
 
     } catch (e) {
-      // Error: mostramos un mensaje estático
       this.cancelTyping?.();
       bot.isTyping = false;
-      bot.text = '**Error:** no pude obtener respuesta. Intenta de nuevo.';
+      bot.text = this.t(
+        '**Ralat:** Tidak dapat memperoleh jawapan buat masa ini. Sila cuba lagi.',
+        '**Error:** Unable to retrieve a clinical response right now. Please try again.'
+      );
       bot.renderedText = bot.text;
       this.chatState.setAll(this.chatMessages);
-
     }
   }
 

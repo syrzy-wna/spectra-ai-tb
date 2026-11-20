@@ -1,74 +1,109 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Observable } from 'rxjs';
+import { environment } from 'src/environments/environment';
+
+/** Data muatan yang dihantar ke titik akhir /analyze-image. */
+export interface AnalyzePayload {
+  image: string;               // Kandungan X-Ray Base64 (mentah atau Data URL)
+  xray_image_b64?: string;     // Data URL penuh untuk dipaparkan dalam laporan HTML
+  patient_name?: string;
+  patient_age?: string;
+  patient_gender?: string;
+  patient_category?: string;
+  lhi_setting?: string;        // Lokasi Saringan LHI 2025-2030 (Klinik, Tempat Kerja, NHSI)
+  risk_factors?: string[];     // Faktor Risiko Pesakit (Merokok/Akta 852, Pekerjaan, Alam Sekitar, Komorbid)
+  symptoms?: string[];         // Gejala Klinikal
+  spirometry_status?: string;  // Status Ujian Fungsi Paru-paru (Spirometri Tier 1)
+  lang?: 'ms' | 'en';          // Bahasa laporan & keputusan saringan ('ms' | 'en')
+}
+
+export interface DetectedZone {
+  zone: string;
+  confidence: number;
+}
+
+export interface QualityAssessment {
+  has_artifact: boolean;
+  status: string;
+  artifact_type: string;
+  warning_title: string;
+  warning_message: string;
+}
+
+export interface LhiTriage {
+  stage1: string;
+  stage2: string;
+  stage3: string;
+  ldct_recommended: boolean;
+  spirometry_recommended: boolean;
+  molecular_tests: string[];
+  ota_eligible_note: string;
+}
+
+export interface CalibrationBayes {
+  calibration_method: string;
+  setting_profile: string;
+  assumed_prevalence_pct: number;
+  platt_balanced_pct: number;
+  posterior_ppv_pct: number;
+}
+
+export interface SpectraV2SegCoverage {
+  right_lung: number;
+  left_lung: number;
+  heart: number;
+}
+
+export interface SpectraV2Telemetry {
+  ctr: number | null;
+  ctr_valid: boolean;
+  seg_coverage: SpectraV2SegCoverage;
+  qa_portable_ap_low_insp_pct: number;
+  supported_classes_pct: { [key: string]: number };
+  untrained_classes_excluded?: string[];
+}
+
+/** Respons yang dikembalikan oleh titik akhir /analyze-image. */
+export interface AnalyzeResponse {
+  schema_version?: string;
+  lang?: 'ms' | 'en';
+  model_version?: string;
+  probability: number;         // Nilai peratusan 0–100 (1 titik perpuluhan)
+  raw_probability?: number;    // Kebarangkalian sigmoid mentah [0..1]
+  diagnosis: string;
+  report: string | null;       // Rentetan HTML laporan penuh (atau null jika dikunci sebelum log masuk)
+  report_locked?: boolean;     // True jika laporan ditahan di pelayan sehingga pengguna log masuk
+  report_token?: string | null; // Token sekali guna untuk menuntut laporan selepas log masuk
+  annotated_image?: string;    // Data URL imej CXR dengan penandaan AI CAD (Heatmap + ROI)
+  original_image?: string;     // Data URL imej radiograf CXR bersih (dikupas dari sempadan/PACS)
+  detected_zones?: DetectedZone[];
+  detail_scores?: Record<string, number>;
+  calibration_bayes?: CalibrationBayes;
+  spectra_v2?: SpectraV2Telemetry | null;
+  quality_assessment?: QualityAssessment;
+  lhi_triage?: LhiTriage;
+}
 
 /**
  * ImageService
  *
- * 🇪🇸 Servicio encargado de manejar la imagen seleccionada o capturada por el usuario
- * y enviarla al backend para su análisis mediante un modelo de IA.
- *
- * 🇺🇸 Service responsible for handling the user-selected or captured image
- * and sending it to the backend for analysis using an AI model.
+ * Perkhidmatan yang bertanggungjawab mengurus imej yang dipilih atau dimuat naik oleh pengguna
+ * dan menghantarnya ke pelayan CNN untuk analisis menggunakan model kecerdasan buatan.
  */
 @Injectable({
   providedIn: 'root'
 })
 export class ImageService {
-  // URL del backend para el análisis de imágenes
-  // Backend URL for image analysis
-  private apiUrl = 'http://localhost:10000/analyze-image';
-
-  private imageData: string | null = null;
+  private readonly apiUrl = `${environment.cnnApiUrl}/analyze-image`;
 
   constructor(private http: HttpClient) {}
 
   /**
-   * sendImage
-   *
-   * 🇪🇸 Envía la imagen en base64 al backend para su análisis.
-   * 🇺🇸 Sends the base64 image to the backend for analysis.
-   *
-   * @param base64Image - 🇪🇸 Imagen codificada en base64 | 🇺🇸 Base64-encoded image
-   * @returns Observable con la respuesta del backend | Observable with backend response
+   * Menghantar imej dan maklumat pilihan pesakit ke pelayan untuk analisis Tibi.
    */
-  sendImage(base64Image: string): Observable<any> {
+  sendImage(payload: AnalyzePayload): Observable<AnalyzeResponse> {
     const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
-    const body = JSON.stringify({ image: base64Image });
-    return this.http.post(this.apiUrl, body, { headers });
-  }
-
-  /**
-   * setImage
-   *
-   * 🇪🇸 Guarda temporalmente la imagen seleccionada o capturada.
-   * 🇺🇸 Temporarily stores the selected or captured image.
-   *
-   * @param data - Imagen en formato base64 | Base64 image
-   */
-  setImage(data: string) {
-    this.imageData = data;
-  }
-
-  /**
-   * getImage
-   *
-   * 🇪🇸 Obtiene la imagen almacenada.
-   * 🇺🇸 Retrieves the stored image.
-   *
-   * @returns string | null
-   */
-  getImage(): string | null {
-    return this.imageData;
-  }
-
-  /**
-   * clearImage
-   *
-   * 🇪🇸 Elimina la imagen almacenada del servicio.
-   * 🇺🇸 Clears the stored image from the service.
-   */
-  clearImage() {
-    this.imageData = null;
+    return this.http.post<AnalyzeResponse>(this.apiUrl, payload, { headers });
   }
 }

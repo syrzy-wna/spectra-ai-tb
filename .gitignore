@@ -1,6 +1,19 @@
-# Modelos grandes
+# Model kecerdasan buatan bersaiz besar
 *.h5
-*.tflite
 *.onnx
 *.pt
 *.pth
+
+# SPECTRA-LHI v2 heavy datasets, checkpoints & Colab bundles
+deep-learning/spectra-lhi-v2/raw_datasets/
+deep-learning/spectra-lhi-v2/data_curated/
+deep-learning/spectra-lhi-v2/artifacts_v2/
+deep-learning/spectra-lhi-v2/artifacts_v2_*/
+deep-learning/spectra-lhi-v2/colab_bundle/
+*.onnx.data
+*.npz
+*.ts
+*.tflite
+*.zip
+app-movil/.local_auth_data/
+app-movil/backend-chat/.env

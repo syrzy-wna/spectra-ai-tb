@@ -1,112 +1,48 @@
-# Diagnosis-Service: Tuberculosis Detection API (TFLite + Flask)
+# Perkhidmatan Analisis CNN & Penjanaan Laporan (TFLite) — SPECTRA AI-TB
 
-> ⚙️ This lightweight Flask API takes a chest X-ray (base64 encoded), processes it, and returns a probability score indicating potential tuberculosis, using a TensorFlow Lite model.
-
----
-
-## Descripción (Español)
-
-Este microservicio permite analizar radiografías de tórax codificadas en base64 y devolver la probabilidad de tuberculosis, utilizando un modelo ligero de TensorFlow Lite. Es ideal para integrarse en aplicaciones móviles o sistemas web de diagnóstico.
+> Mikroservis REST API berasaskan Flask yang menerima imej X-Ray dada (dalam format Base64 atau fail DICOM `.dcm`), menjalankan inferens menggunakan model **DenseNet121 TensorFlow Lite (`.tflite`)**, dan menjana **Laporan Saringan Radiologi AI** berformat rasmi KKM.
 
 ---
 
-## Features / Funcionalidades
+## Ciri-Ciri Utama
 
-- Recibe imágenes codificadas en base64
-- Preprocesamiento automático con OpenCV
-- Inferencia con modelo `.tflite`
-- Rápido, ligero y portable
-- Compatible con Render, Replit o local
+- **Sokongan Imej & DICOM**: Menerima imej PNG/JPG (Base64) serta fail DICOM (`.dcm`) dengan pemprosesan VOI LUT automatik.
+- **Prapemprosesan CLAHE**: Meningkatkan kontras kawasan paru-paru pada imej X-Ray bersaiz `224x224` sebelum inferens.
+- **Inferens Pantas TFLite**: Menggunakan `ai-edge-litert` (serasi Python 3.10–3.14) atau `tensorflow.lite`.
+- **Penjanaan Laporan HTML Rasmi**: Menghasilkan laporan lengkap dengan skor peratusan TB, anggaran parameter radiologi (Peronggaan, Konsolidasi, Fibrosis, Efusi Pleura, Nodul), dan cadangan tindakan klinikal.
 
 ---
 
-## Estructura del proyecto / Project structure
+## Struktur Direktori
 
 ```
-diagnosis-service/
-│
-├── server.py              # Código del backend Flask
+backend-cnn/
+├── server.py              # Kod utama pelayan Flask (Port 10000)
 ├── model/
-│   └── model.tflite       # Modelo TFLite entrenado
-├── .env                   # Variables de entorno
-├── requirements.txt       # Dependencias del proyecto
-├── render.yaml            # Configuración de despliegue para Render
+│   └── model.tflite       # Model CNN DenseNet121 terlatih
+├── requirements.txt       # Senarai pakej Python
+└── render.yaml            # Konfigurasi deployment Render
 ```
 
 ---
 
-## ⚙️ Instalación rápida / Quick Setup
+## Cara Menjalankan Perkhidmatan
 
-1. **Clona el repositorio**
-```bash
-git clone https://github.com/tuusuario/diagnosis-service.git
-cd diagnosis-service
-```
+1. **Pasang pakej keperluan**
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-2. **Instala dependencias**
-```bash
-pip install -r requirements.txt
-```
-
-3. **Ejecuta el servidor**
-```bash
-python server.py
-```
+2. **Mulakan pelayan**
+   ```bash
+   python server.py
+   ```
+   Pelayan akan berjalan pada `http://0.0.0.0:10000`.
 
 ---
 
-## Endpoints
+## Endpoint API
 
-### ✅ `GET /ping`
-- Prueba rápida para verificar si el servidor está activo.
-
-**Respuesta:**
-```json
-{
-  "message": "Servidor Flask activo ✅"
-}
-```
-
-### 📤 `POST /analyze-image`
-- Procesa una imagen y devuelve el diagnóstico de tuberculosis.
-
-**Body JSON:**
-```json
-{
-  "image": "<base64-encoded image>"
-}
-```
-
-**Respuesta:**
-```json
-{
-  "probability": 86.24,
-  "diagnosis": "Alta probabilidad de Tuberculosis"
-}
-```
-
----
-
-## Requisitos técnicos / Requirements
-
-- Python 3.10
-- TensorFlow Lite Runtime
-- OpenCV
-- Flask + CORS
-
----
-
-## Despliegue en Render
-
-Este proyecto incluye un `render.yaml` para desplegar fácilmente en [Render](https://render.com/).
-
----
-
-## Autor
-
-**Nombre del autor:** Camily Bravo Flores
-**Tema:** *Desarrollo de Aplicación Móvil para el Diagnóstico Temprano de Tuberculosis Integrando CNN y PLN*  
-**Universidad:** Universidad Técnica de Machala
-**Correo electrónico:** [camilybravo@gmail.com]
-
----
+- `GET /ping`: Semakan status kesihatan pelayan.
+- `POST /analyze-image`: Menerima imej Base64 serta maklumat pesakit dan memulangkan `probability`, `diagnosis`, dan `report` (HTML).
+- `POST /convert-dicom`: Menukarkan fail `.dcm` yang dimuat naik kepada imej PNG Base64.

@@ -1,69 +1,46 @@
 import { HttpClient, HttpHeaders } from '@angular/common/http';
 import { Injectable } from '@angular/core';
-import { map, Observable } from 'rxjs';
+import { lastValueFrom, map, Observable } from 'rxjs';
+import { environment } from 'src/environments/environment';
 
 /**
  * ValidateImageService
  *
- * 🇪🇸 Servicio encargado de verificar si la imagen enviada por el usuario corresponde
- * a una radiografía de tórax válida, utilizando un modelo de validación (e.g. CLIP).
- *
- * 🇺🇸 Service responsible for verifying whether the submitted image is a valid chest X-ray,
- * using a validation model (e.g., CLIP).
+ * Perkhidmatan yang bertanggungjawab mengesahkan sama ada imej yang dihantar
+ * ialah radiograf dada (X-Ray dada) yang sah menggunakan model pengesahan CLIP.
  */
 @Injectable({
   providedIn: 'root',
 })
 export class ValidateImageService {
-  // URL del endpoint de validación por modelo CLIP
-  private readonly apiUrl = 'http://localhost:5002/validate-xray';
-  private readonly previewUrl = 'http://localhost:5002/preview-image';
+  private readonly apiUrl = `${environment.validateApiUrl}/validate-xray`;
+  private readonly previewUrl = `${environment.validateApiUrl}/preview-image`;
 
-  constructor( private http: HttpClient) {}
+  constructor(private http: HttpClient) {}
 
   /**
-   * validateImage
-   *
-   * 🇪🇸 Valida si una imagen codificada en base64 es una radiografía de tórax,
-   * enviándola a un backend que utiliza un modelo CLIP.
-   *
-   * 🇺🇸 Validates whether a base64-encoded image is a chest X-ray,
-   * by sending it to a backend using a CLIP model.
-   *
-   * @param base64Image - 🇪🇸 Imagen en base64 a validar | 🇺🇸 Base64 image to validate
-   * @returns Promise<boolean> - 🇪🇸 `true` si es una radiografía válida | 🇺🇸 `true` if it is a valid X-ray
-   * @throws Error - En caso de error en la conexión o respuesta del backend
+   * Mengesahkan sama ada imej base64 ialah radiograf dada yang sah.
    */
   async validateImage(base64Image: string): Promise<boolean> {
+    const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
     try {
-      const response = await fetch(this.apiUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ image: base64Image }),
-      });
-
-      if (!response.ok) {
-        const error = await response.text();
-        console.error('Error en respuesta CLIP:', error);
-        throw new Error('Respuesta no válida del validador CLIP');
-      }
-
-      const result = await response.json();
-      console.log('Respuesta CLIP:', result);
-
+      const result = await lastValueFrom(
+        this.http.post<{ is_xray: boolean }>(
+          this.apiUrl,
+          { image: base64Image },
+          { headers }
+        )
+      );
       return result?.is_xray === true;
     } catch (err) {
-      console.error('Error en validación CLIP:', err);
+      console.error('Ralat semasa pengesahan imej X-Ray:', err);
       throw err;
     }
   }
 
   /**
-   * Genera una vista previa PNG (dataURL) desde el backend.
-   * Sirve para DICOM (y también funciona con imágenes normales).
-   *
-   * @param base64Image base64 CRUDO (sin data URL)
-   * @returns Observable<string> con un dataURL: "data:image/png;base64,..."
+   * Menjana paparan pratonton PNG (Data URL) daripada pelayan.
+   * Digunakan khususnya untuk fail format DICOM.
    */
   getPreview(base64Image: string): Observable<string> {
     const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
@@ -71,5 +48,4 @@ export class ValidateImageService {
       .post<{ data_url: string }>(this.previewUrl, { image: base64Image }, { headers })
       .pipe(map((res) => res.data_url));
   }
-
 }

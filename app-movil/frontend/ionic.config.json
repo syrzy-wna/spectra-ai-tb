@@ -1,7 +1,7 @@
 {
-  "name": "ionic_app_tb",
+  "name": "spectra-ai-tb",
   "integrations": {
     "capacitor": {}
   },
-  "type": "angular-standalone"
+  "type": "angular"
 }

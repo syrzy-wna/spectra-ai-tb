@@ -1,3 +1,83 @@
 <ion-app>
+  <!-- ═══ SPLASH SCREEN RASMI SPECTRA AI-TB (KKM / PKD KUALA NERUS) ═══ -->
+  <div
+    *ngIf="showSplash"
+    class="sp-splash"
+    [class.sp-splash--fade-out]="isFadingOut"
+    (click)="dismissSplash()"
+  >
+    <div class="sp-splash__bg-glow sp-splash__bg-glow--1"></div>
+    <div class="sp-splash__bg-glow sp-splash__bg-glow--2"></div>
+
+    <div class="sp-splash__card" (click)="$event.stopPropagation()">
+      <!-- Baris Logo Agensi Rasmi (KKM & PKD Kuala Nerus) -->
+      <div class="sp-splash__agency-pill">
+        <img
+          src="assets/logo-kkm.png"
+          (error)="onLogoError($event, logoKkmUrl)"
+          referrerpolicy="no-referrer"
+          alt="Logo KKM"
+          class="sp-splash__logo-kkm"
+        />
+        <span class="sp-splash__agency-divider"></span>
+        <img
+          src="assets/logo-pkdkn.png"
+          (error)="onLogoError($event, logoPkdknUrl)"
+          referrerpolicy="no-referrer"
+          alt="Logo PKD Kuala Nerus"
+          class="sp-splash__logo-pkdkn"
+        />
+      </div>
+
+      <!-- Logo Utama SPECTRA AI-TB -->
+      <div class="sp-splash__emblem-wrap">
+        <div class="sp-splash__emblem-ring"></div>
+        <img
+          src="assets/logo-spectra.png"
+          (error)="onLogoError($event, logoSpectraUrl)"
+          referrerpolicy="no-referrer"
+          alt="Logo SPECTRA AI-TB"
+          class="sp-splash__logo-spectra"
+        />
+      </div>
+
+      <!-- Nama & Penerangan Sistem -->
+      <div class="sp-splash__badge">CLINICAL DECISION SUPPORT SYSTEM (CDSS)</div>
+      <h1 class="sp-splash__title">SPECTRA <span>AI-TB</span></h1>
+      <p class="sp-splash__acronym">
+        Smart Predictive Evaluation &amp; Chest X-Ray Artificial Intelligence Analyzer for Tuberculosis
+      </p>
+
+      <div class="sp-splash__unit">
+        UNIT TIBI &amp; KUSTA · PEJABAT KESIHATAN DAERAH KUALA NERUS
+      </div>
+
+      <!-- Moto Rasmi PKD Kuala Nerus -->
+      <div class="sp-splash__motto-box">
+        <span class="sp-splash__motto-quote">“</span>
+        <p class="sp-splash__motto-text">
+          Satu Hati, Satu Tekad: Memacu Kecemerlangan Kesihatan Kuala Nerus
+        </p>
+        <span class="sp-splash__motto-quote">”</span>
+      </div>
+
+      <!-- Penunjuk Memuatkan Sistem -->
+      <div class="sp-splash__loader">
+        <div class="sp-splash__loader-bar">
+          <div class="sp-splash__loader-fill"></div>
+        </div>
+        <span class="sp-splash__loader-text">Memulakan modul AI CAD, CPG KKM &amp; LHI 2025–2030...</span>
+      </div>
+
+      <button type="button" class="sp-splash__enter-btn" (click)="dismissSplash()">
+        Masuk Sistem
+      </button>
+    </div>
+
+    <div class="sp-splash__footer">
+      Kementerian Kesihatan Malaysia (KKM) · PKD Kuala Nerus · MOH/K/EPI/88.26(BP)-e
+    </div>
+  </div>
+
   <ion-router-outlet id="main-content"></ion-router-outlet>
 </ion-app>

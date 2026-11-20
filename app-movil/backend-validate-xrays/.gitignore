@@ -6,7 +6,7 @@ plugins/
 .DS_Store
 .env
 
-# Python (Entorno Virtual)
+# Persekitaran Maya Python
 .venv/
 __pycache__/
 *.pyc
@@ -14,11 +14,8 @@ __pycache__/
 *.pyd
 *.pdb
 
-# Archivos del Sistema
+# Fail Sistem dan Editor
 .vscode/
 .idea/
 *.log
 *.sqlite3
-
-# Configuración de Render
-*.render.yaml

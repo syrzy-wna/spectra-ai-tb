@@ -7,12 +7,13 @@ import {
   PreloadAllModules,
 } from '@angular/router';
 import { IonicRouteStrategy, provideIonicAngular } from "@ionic/angular/standalone"
-import { provideHttpClient } from "@angular/common/http"
+import { provideHttpClient, withInterceptors } from "@angular/common/http"
 import { Storage } from "@ionic/storage-angular"
 import { routes } from "./app/app.routes"
 import { AppComponent } from "./app/app.component"
 import { environment } from "./environments/environment"
 import { provideAnimations } from '@angular/platform-browser/animations';
+import { authInterceptor } from './app/interceptors/auth.interceptor';
 
 if (environment.production) {
   enableProdMode()
@@ -24,7 +25,7 @@ bootstrapApplication(AppComponent, {
     provideIonicAngular(),
     provideRouter(routes, withPreloading(PreloadAllModules)),
     provideAnimations(),
-    provideHttpClient(),
+    provideHttpClient(withInterceptors([authInterceptor])),
     Storage
   ],
 });

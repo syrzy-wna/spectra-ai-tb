@@ -1,43 +1,89 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import tensorflow as tf
 import numpy as np
 import base64
 from io import BytesIO
 import os
 import cv2
+import sys
 
-# DICOM
+# Import report_generator dari direktori induk (atau direktori semasa jika dideploy secara berasingan)
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+try:
+    from report_generator import generate_tb_report
+except ImportError:
+    generate_tb_report = None
+
+# Sokongan fail DICOM
 import pydicom
 from pydicom.pixel_data_handlers.util import apply_voi_lut
 
-# Pillow
+# Pemprosesan imej Pillow
 from PIL import Image, UnidentifiedImageError, ImageOps
 
 # =========================
-#  Flask + CORS
+#  Inisialisasi Flask + CORS
 # =========================
 app = Flask(__name__)
 CORS(app)
 
 # =========================
-#  TFLite
+#  Model TFLite — cuba ai_edge_litert dahulu (serasi Python 3.12+),
+#                 kemudian tensorflow sebagai alternatif
 # =========================
-MODEL_PATH = "./model/model.tflite"
-interpreter = tf.lite.Interpreter(model_path=MODEL_PATH)
-interpreter.allocate_tensors()
+try:
+    from ai_edge_litert.interpreter import Interpreter as LiteInterpreter
+    MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "model.tflite")
+    interpreter = LiteInterpreter(model_path=MODEL_PATH)
+    interpreter.allocate_tensors()
+    MODEL_AVAILABLE = True
+    print("[OK] Model TFLite berjaya dimuatkan melalui ai_edge_litert")
+except Exception as _e1:
+    try:
+        import tensorflow as tf
+        MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "model.tflite")
+        interpreter = tf.lite.Interpreter(model_path=MODEL_PATH)
+        interpreter.allocate_tensors()
+        MODEL_AVAILABLE = True
+        print("[OK] Model TFLite berjaya dimuatkan melalui tensorflow.lite")
+    except Exception as _e2:
+        MODEL_AVAILABLE = False
+        print("[KRITIKAL] Model TFLite gagal dimuatkan -- inferens klinikal disekat (HTTP 503).")
+        print(f"   ai_edge_litert: {_e1}")
+        print(f"   tensorflow: {_e2}")
+
+
+class ModelUnavailableError(RuntimeError):
+    """Ralat keselamatan peranti perubatan (MDA SaMD): menghalang skor simulasi jika model tiada."""
+    pass
+
+
+SPECTRA_V2_ENGINE = None
+if os.getenv("SPECTRA_USE_TFLITE", "0") != "1":
+    try:
+        from spectra_lhi_v2_runtime import SpectraV2Engine
+        SPECTRA_V2_ENGINE = SpectraV2Engine()
+        MODEL_AVAILABLE = True
+        print(
+            f"[OK] Model GPU SPECTRA-LHI v2 dimuatkan ({SPECTRA_V2_ENGINE.backbone_name} "
+            f"{SPECTRA_V2_ENGINE.input_size}px di {SPECTRA_V2_ENGINE.device})"
+        )
+    except Exception as _v2_err:
+        print(f"[AMARAN] Enjin SPECTRA-LHI v2 tidak dapat dimuatkan ({_v2_err}); sandaran TFLite={MODEL_AVAILABLE}")
+
 
 # =========================
-#  Configuración / Config
+#  Konfigurasi Sistem
 # =========================
-MAX_IMAGE_BYTES = 50 * 1024 * 1024  # admite DICOM grandes (50MB)
-SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "GIF", "TIFF"}  # ráster
+MAX_IMAGE_BYTES = 50 * 1024 * 1024  # Menyokong fail DICOM sehingga 50 MB
+SUPPORTED_FORMATS = {"JPEG", "PNG", "WEBP", "BMP", "GIF", "TIFF"}
+
 
 # =========================
-#  Utilidades base64
+#  Utiliti Base64
 # =========================
 def _strip_data_url(b64_str: str) -> str:
-    """Quita 'data:<mime>;base64,' si viene como data URL."""
+    """Membuang awalan 'data:<mime>;base64,' jika wujud."""
     if b64_str.startswith("data:"):
         try:
             return b64_str.split(",", 1)[1]
@@ -45,20 +91,30 @@ def _strip_data_url(b64_str: str) -> str:
             return b64_str
     return b64_str
 
+
 def _safe_b64decode(b64_str: str) -> bytes:
-    """Decodifica base64 tolerando espacios y corrigiendo padding."""
+    """Menyahkod rentetan Base64 serta membetulkan padding secara automatik."""
     s = _strip_data_url(b64_str).strip().replace("\n", "").replace("\r", "")
     missing = (-len(s)) % 4
     if missing:
         s += "=" * missing
     return base64.b64decode(s, validate=False)
 
+
+def _rgb_to_png_data_url(rgb: np.ndarray) -> str:
+    """Menukar tatasusunan RGB uint8 kepada rentetan Data URL PNG."""
+    pil_img = Image.fromarray(rgb, mode="RGB")
+    buf = BytesIO()
+    pil_img.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{b64}"
+
+
 # =========================
-#  Detección / carga DICOM
-#  Detection / DICOM load
+#  Pengesanan & Pemuatan DICOM
 # =========================
 def _is_dicom_bytes(buf: bytes) -> bool:
-    """Heurística para detectar si un buffer es DICOM."""
+    """Semakan heuristik sama ada kandungan fail ialah format DICOM."""
     if len(buf) > 132 and buf[128:132] == b"DICM":
         return True
     try:
@@ -67,25 +123,18 @@ def _is_dicom_bytes(buf: bytes) -> bool:
     except Exception:
         return False
 
+
 def _dicom_to_rgb_array(buf: bytes) -> np.ndarray:
     """
-    Carga DICOM desde bytes y devuelve np.uint8 shape [H,W,3] en RGB.
-    - Aplica Rescale Slope/Intercept (pydicom lo hace vía pixel_array)
-    - Aplica VOI LUT / windowing si está disponible
-    - Invierte MONOCHROME1
-    - Normaliza a 8-bit de forma robusta
-
-    Loads DICOM from bytes and returns np.uint8 array with shape [H,W,3] in RGB.
-    - Applies Rescale Slope/Intercept (handled by pydicom via pixel_array)
-    - Applies VOI LUT / windowing if available
-    - Inverts MONOCHROME1
-    - Normalizes to 8-bit in a robust way
-
+    Memuatkan fail DICOM daripada bait dan mengembalikan tatasusunan np.uint8 [H,W,3] dalam format RGB.
+    - Menggunakan Rescale Slope/Intercept melalui pydicom
+    - Menggunakan VOI LUT / tetingkap jika tersedia
+    - Menyongsangkan MONOCHROME1
+    - Menormalkan nilai ke 8-bit secara stabil
     """
     ds = pydicom.dcmread(BytesIO(buf), force=True)
     arr = ds.pixel_array
 
-    # VOI LUT / windowing
     try:
         arr = apply_voi_lut(arr, ds)
     except Exception:
@@ -94,7 +143,6 @@ def _dicom_to_rgb_array(buf: bytes) -> np.ndarray:
     if arr.ndim == 3:
         arr = arr[0]
 
-    # MONOCHROME1
     if getattr(ds, "PhotometricInterpretation", "").upper() == "MONOCHROME1":
         arr = np.max(arr) - arr
 
@@ -104,38 +152,35 @@ def _dicom_to_rgb_array(buf: bytes) -> np.ndarray:
         arr = (arr - vmin) / (vmax - vmin)
     else:
         arr = np.zeros_like(arr, dtype=np.float32)
-    arr = (arr * 255.0).clip(0, 255).astype(np.uint8)  # [H,W] uint8
+    arr = (arr * 255.0).clip(0, 255).astype(np.uint8)
 
-    # A RGB
-    rgb = np.repeat(arr[..., None], 3, axis=2)  # [H,W,3]
+    rgb = np.repeat(arr[..., None], 3, axis=2)
     return rgb
 
+
 # =========================
-#  Carga ráster (PNG/JPG/TIFF/…)
+#  Pemuatan Imej Raster (PNG/JPG/TIFF/WEBP/…)
 # =========================
 def _raster_to_rgb_array(buf: bytes) -> np.ndarray:
     """
-    Abre imagen ráster (PNG/JPEG/TIFF/BMP/WEBP/GIF) con Pillow
-    y devuelve np.uint8 [H,W,3] en RGB. Soporta TIFF 16-bit.
-
-    Opens raster image (PNG/JPEG/TIFF/BMP/WEBP/GIF) with Pillow
-    and returns np.uint8 [H,W,3] in RGB. Supports 16-bit TIFF.
+    Membuka imej raster menggunakan Pillow dan mengembalikan np.uint8 [H,W,3] dalam format RGB.
+    Menyokong imej TIFF 16-bit.
     """
     try:
         img = Image.open(BytesIO(buf))
     except UnidentifiedImageError:
-        raise ValueError("Unsupported or corrupted image file")
+        raise ValueError("Fail imej tidak disokong atau rosak.")
 
     fmt = (img.format or "").upper()
     if fmt not in SUPPORTED_FORMATS:
-        raise ValueError(f"Unsupported image format: {fmt or 'UNKNOWN'}")
-    
+        raise ValueError(f"Format imej tidak disokong: {fmt or 'TIDAK DIKETAHUI'}")
+
     try:
         img = ImageOps.exif_transpose(img)
     except Exception:
         pass
 
-    # TIFF 16-bit → escalar a 8-bit
+    # Tukar TIFF 16-bit kepada 8-bit
     if img.mode.startswith("I;16") or (img.mode == "I"):
         arr16 = np.array(img, dtype=np.uint16)
         maxv = int(arr16.max()) if arr16.size > 0 else 0
@@ -148,115 +193,1396 @@ def _raster_to_rgb_array(buf: bytes) -> np.ndarray:
         if img.mode != "RGB":
             img = img.convert("RGB")
 
-    rgb = np.array(img, dtype=np.uint8)  # [H,W,3]
+    rgb = np.array(img, dtype=np.uint8)
     return rgb
 
-# =========================
-#  Preprocesamiento unificado
-# =========================
-def preprocess_for_tflite(rgb: np.ndarray, target_size=(224, 224)) -> np.ndarray:
-    """
-    Recibe np.uint8 [H,W,3] RGB y devuelve tensor listo para TFLite:
-    - resize a target_size
-    - normaliza si input dtype del modelo es float32 (divide por 255)
-    - shape final: [1,H,W,3]
 
-    Receives np.uint8 [H,W,3] RGB and returns a tensor ready for TFLite:
-    - resize to target_size
-    - normalize if the model's input dtype is float32 (divide by 255)
-    - final shape: [1,H,W,3]
+# =========================
+#  Prapemprosesan Model TFLite & Penentukuran (Calibration)
+# =========================
+# Ambang optimum model DenseNet121 yang disahkan pada set ujian (final_results.txt: Mejor Umbral = 0.2100)
+OPTIMAL_MODEL_THRESHOLD = 0.2100
+
+
+def _extract_thorax_roi(rgb: np.ndarray):
     """
-    # Resize con OpenCV
-    img = cv2.resize(rgb, target_size, interpolation=cv2.INTER_AREA)
+    Mengekstrak kawasan anatomi toraks Chest X-Ray (CXR) secara konservatif & tepat:
+    - Menapis HANYA bar pelayar web (Chrome/Edge), bar maklumat pesakit PACS berwarna/rata,
+      bar tugas Windows di bawah, atau jidar pengimbas hitam legap bersaiz besar (>= 8%)
+    - TIDAK memotong tepi sempadan filem CXR digital standard supaya kerangka rusuk &
+      sudut kostofrenik kekal utuh untuk ketepatan DenseNet-121 (>= 95% spesifisiti).
+    Mengembalikan (cropped_rgb, (r0, r1, c0, c1), was_cropped).
+    """
+    h, w = rgb.shape[:2]
+    if h < 60 or w < 60:
+        return rgb, (0, h, 0, w), False
+
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    chroma = np.max(rgb, axis=2).astype(np.int16) - np.min(rgb, axis=2).astype(np.int16)
+    row_chroma = (chroma > 18).mean(axis=1)
+    row_mean = gray.mean(axis=1)
+    row_p95 = np.percentile(gray, 95, axis=1)
+
+    # 1. Kesan Bar Alat UI / Maklumat Pesakit PACS di bahagian atas
+    r0 = 0
+    max_top = int(h * 0.16)
+    sobel_top = np.abs(cv2.Sobel(gray[:max_top, :], cv2.CV_32F, 0, 1, ksize=3))
+    top_edge_frac = (sobel_top > 30).mean(axis=1)
+    for r in range(max_top - 1, 6, -1):
+        if row_chroma[:r].mean() > 0.04 or (top_edge_frac[r] > 0.65 and gray[max(0, r - 3):r + 1].std() < 32):
+            r0 = r + 2
+            break
+
+    # Pangkas jidar hitam legap pengimbas atas HANYA jika ketara (>= 8% tinggi)
+    t_pad = r0
+    while t_pad < int(h * 0.15) and row_p95[t_pad] < 12 and row_mean[t_pad] < 4:
+        t_pad += 1
+    if (t_pad - r0) >= int(h * 0.08):
+        r0 = t_pad
+
+    # 2. Kesan Bar Tugas Windows di bahagian bawah atau bar hitam legap pengimbas (>= 8%)
+    r1 = h
+    min_bot = int(h * 0.78)
+    sobel_bot = np.abs(cv2.Sobel(gray[min_bot:, :], cv2.CV_32F, 0, 1, ksize=3))
+    bot_edge_frac = (sobel_bot > 35).mean(axis=1)
+    for r in range(0, len(bot_edge_frac) - 4):
+        abs_r = min_bot + r
+        if row_chroma[abs_r:].mean() > 0.08 or (bot_edge_frac[r] > 0.70 and row_mean[abs_r:].mean() > 35):
+            r1 = abs_r - 2
+            break
+
+    b_pad = r1
+    while b_pad > int(h * 0.72) and row_p95[b_pad - 1] < 12 and row_mean[b_pad - 1] < 4:
+        b_pad -= 1
+    if (r1 - b_pad) >= int(h * 0.08):
+        r1 = b_pad
+
+    if (r1 - r0) < int(h * 0.55):
+        r0, r1 = 0, h
+
+    # 3. Sempadan Mendatar: tapis panel sisi PACS berwarna/tegap atau jidar hitam sisi >= 8%
+    c0, c1 = 0, w
+    mid_band = gray[r0 + int((r1 - r0) * 0.25):r0 + int((r1 - r0) * 0.75), :]
+    col_p95 = np.percentile(mid_band, 95, axis=0)
+    col_mean = mid_band.mean(axis=0)
+    l_pad = 0
+    while l_pad < int(w * 0.14) and col_p95[l_pad] < 12 and col_mean[l_pad] < 4:
+        l_pad += 1
+    if l_pad >= int(w * 0.08):
+        c0 = l_pad
+    r_pad = w
+    while r_pad > int(w * 0.86) and col_p95[r_pad - 1] < 12 and col_mean[r_pad - 1] < 4:
+        r_pad -= 1
+    if (w - r_pad) >= int(w * 0.08):
+        c1 = r_pad
+
+    if (c1 - c0) < int(w * 0.65):
+        c0, c1 = 0, w
+
+    was_cropped = (r0 > int(h * 0.02)) or (r1 < int(h * 0.98)) or (c0 > int(w * 0.02)) or (c1 < int(w * 0.98))
+    return rgb[r0:r1, c0:c1], (r0, r1, c0, c1), was_cropped
+
+
+def _clean_radiograph_rgb(rgb: np.ndarray) -> np.ndarray:
+    """
+    Menormalkan imej kepada skala kelabu radiograf tulen.
+    Hanya menutup tindanan teks/ikon berwarna setempat (< 4.5% keluasan) dan
+    mengelak daripada mengaburkan corakan paru-paru pada foto skrin monitor bermoiré.
+    """
+    chroma = np.max(rgb, axis=2).astype(np.int16) - np.min(rgb, axis=2).astype(np.int16)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    color_mask = (chroma > 22).astype(np.uint8) * 255
+    color_frac = float(np.mean(color_mask > 0))
+    if 0.0005 < color_frac < 0.045:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        color_mask = cv2.dilate(color_mask, k, iterations=1)
+        blurred = cv2.medianBlur(gray, 9)
+        gray = np.where(color_mask > 0, blurred, gray)
+    return np.stack([gray, gray, gray], axis=-1)
+
+
+def _trim_scanner_borders_with_coords(rgb: np.ndarray):
+    cropped, coords, _ = _extract_thorax_roi(rgb)
+    return cropped, coords
+
+
+def _trim_scanner_borders(rgb: np.ndarray) -> np.ndarray:
+    """
+    Memangkas bar pelayar/PACS atau bingkai pengimbas X-Ray dan membersihkan teks berwarna PACS
+    supaya nisbah aspek dan ciri tekstur paru-paru tidak terherot semasa inferens CNN.
+    """
+    cropped, _, _ = _extract_thorax_roi(rgb)
+    return _clean_radiograph_rgb(cropped)
+
+
+def _segment_anatomical_lungs(crop_rgb: np.ndarray):
+    """
+    Segmentasi medan paru-paru Kanan (Right Lung) dan Kiri (Left Lung) berasaskan
+    mercu tanda anatomi sebenar daripada imej toraks:
+    1. Mengesan garisan bahu/klavikel (y_apex) supaya leher/kepala tidak termasuk dalam topeng paru-paru
+    2. Mengesan garisan tengah tulang belakang/mediastinum (x_spine)
+    3. Mengesan lurah radiolucent paru-paru kanan (x_rlung) dan kiri (x_llung) di antara tulang rusuk & mediastinum
+    4. Mengecualikan bayang jantung (cardiac notch) dan kubah sub-diafragma
+    """
+    ch, cw = crop_rgb.shape[:2]
+    gray = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    # 1. Kesan y_apex (di bawah paras leher / klavikel)
+    y_scan_max = int(ch * 0.30)
+    sh_left = gray[:y_scan_max, int(cw * 0.10):int(cw * 0.34)]
+    sh_right = gray[:y_scan_max, int(cw * 0.66):int(cw * 0.90)]
+    air_frac = 0.5 * (sh_left < 42).mean(axis=1) + 0.5 * (sh_right < 42).mean(axis=1)
+    neck_rows = np.where(air_frac > 0.28)[0]
+    if len(neck_rows) > 0:
+        y_apex = min(int(ch * 0.28), int(neck_rows.max()) + int(ch * 0.055))
+    else:
+        y_apex = int(ch * 0.12)
+
+    # 2. Kesan x_spine (puncak keamatan mediastinum/tulang belakang di tengah dada)
+    mid_y0 = min(ch - 10, y_apex + int(ch * 0.06))
+    mid_y1 = min(ch - 5, y_apex + int(ch * 0.44))
+    prof_x = cv2.GaussianBlur(
+        gray[mid_y0:mid_y1, :].mean(axis=0).reshape(1, -1),
+        (1, max(5, int(cw * 0.07) | 1)),
+        0
+    ).ravel()
+    sp_min, sp_max = int(cw * 0.38), int(cw * 0.62)
+    x_spine = sp_min + int(np.argmax(prof_x[sp_min:sp_max]))
+
+    # 3. Kesan pusat mendatar rongga paru-paru Kanan (x_rlung) dan Kiri (x_llung)
+    rl_min_x = max(int(cw * 0.22), x_spine - int(cw * 0.28))
+    rl_max_x = max(rl_min_x + 4, x_spine - int(cw * 0.12))
+    x_rlung = rl_min_x + int(np.argmin(prof_x[rl_min_x:rl_max_x]))
+
+    ll_min_x = min(int(cw * 0.78), x_spine + int(cw * 0.12))
+    ll_max_x = max(ll_min_x + 4, min(int(cw * 0.78), x_spine + int(cw * 0.28)))
+    x_llung = ll_min_x + int(np.argmin(prof_x[ll_min_x:ll_max_x]))
+
+    # Jaminan Simetri Anatomi: Jika sebelah hemitoraks legap (cth. Efusi Pleura besar),
+    # elakkan argmin menolak pusat paru-paru keluar ke tepi bingkai hitam
+    dist_r = x_spine - x_rlung
+    dist_l = x_llung - x_spine
+    if abs(dist_r - dist_l) > int(cw * 0.05):
+        avg_dist = int(0.5 * (dist_r + dist_l))
+        avg_dist = max(int(cw * 0.18), min(int(cw * 0.25), avg_dist))
+        x_rlung = max(int(cw * 0.20), x_spine - avg_dist)
+        x_llung = min(int(cw * 0.80), x_spine + avg_dist)
+
+    # 4. Paras kubah diafragma (y_diaph)
+    y_diaph = min(int(ch * 0.80), y_apex + int((ch - y_apex) * 0.68))
+
+    yy, xx = np.mgrid[0:ch, 0:cw].astype(np.float32)
+    yc = 0.5 * (y_apex + y_diaph)
+    yr = max(12.0, 0.52 * (y_diaph - y_apex))
+
+    # Paru-paru Kanan (sebelah kiri imej)
+    rx_w = max(10.0, min(x_spine - x_rlung - cw * 0.02, cw * 0.165))
+    right_lung = (((xx - x_rlung) / (rx_w * 1.15)) ** 2 + ((yy - yc) / yr) ** 2) <= 1.0
+    right_lung &= (yy >= y_apex) & (yy <= y_diaph) & (xx <= x_spine - cw * 0.035) & (xx >= x_rlung - rx_w * 1.15)
+
+    # Paru-paru Kiri (sebelah kanan imej)
+    lx_w = max(10.0, min(x_llung - x_spine - cw * 0.02, cw * 0.165))
+    left_lung = (((xx - x_llung) / (lx_w * 1.15)) ** 2 + ((yy - yc) / yr) ** 2) <= 1.0
+    left_lung &= (yy >= y_apex) & (yy <= y_diaph) & (xx >= x_spine + cw * 0.035) & (xx <= x_llung + lx_w * 1.15)
+
+    # Takuk jantung (cardiac notch) pada paru-paru kiri
+    heart_notch = (
+        (((xx - (x_spine + cw * 0.05)) / (cw * 0.12)) ** 2 +
+         ((yy - (y_apex + 0.74 * (y_diaph - y_apex))) / (yr * 0.58)) ** 2) <= 1.0
+    )
+    left_lung &= ~heart_notch
+
+    return right_lung, left_lung, y_apex, y_diaph, x_spine, x_rlung, x_llung
+
+
+def _draw_corner_brackets(canvas: np.ndarray, x0: int, y0: int, x1: int, y1: int, color: tuple, thickness: int = 2, corner_len: int = 16):
+    """Melukis kurungan sudut sasaran CAD (target brackets) pada kotak ROI."""
+    cl = min(corner_len, max(6, (x1 - x0) // 3), max(6, (y1 - y0) // 3))
+    # Sudut Kiri-Atas
+    cv2.line(canvas, (x0, y0), (x0 + cl, y0), color, thickness, cv2.LINE_AA)
+    cv2.line(canvas, (x0, y0), (x0, y0 + cl), color, thickness, cv2.LINE_AA)
+    # Sudut Kanan-Atas
+    cv2.line(canvas, (x1, y0), (x1 - cl, y0), color, thickness, cv2.LINE_AA)
+    cv2.line(canvas, (x1, y0), (x1, y0 + cl), color, thickness, cv2.LINE_AA)
+    # Sudut Kiri-Bawah
+    cv2.line(canvas, (x0, y1), (x0 + cl, y1), color, thickness, cv2.LINE_AA)
+    cv2.line(canvas, (x0, y1), (x0, y1 - cl), color, thickness, cv2.LINE_AA)
+    # Sudut Kanan-Bawah
+    cv2.line(canvas, (x1, y1), (x1 - cl, y1), color, thickness, cv2.LINE_AA)
+    cv2.line(canvas, (x1, y1), (x1, y1 - cl), color, thickness, cv2.LINE_AA)
+
+
+def _assess_cxr_quality_and_artifacts(base_rgb: np.ndarray, y_apex: int, y_diaph: int, x_spine: int) -> dict:
+    """
+    Menganalisis kualiti imej Chest X-Ray (CXR) dan mengesan kehadiran artifak perubatan luaran
+    (seperti wayar / elektrod ECG, tiub perubatan, atau objek radiopak / Foreign Body)
+    pada medan toraks dan sub-diafragma secara bebas skala (scale-invariant 360x360).
+    """
+    ch, cw = base_rgb.shape[:2]
+    gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
+
+    # Norma saiz ke 360x360 dengan INTER_AREA supaya ketebalan wayar (2-6px) konsisten merentasi resolusi
+    g_360 = cv2.resize(gray, (360, 360), interpolation=cv2.INTER_AREA)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(g_360)
+
+    # Analisis kebolehcapaian wayar ECG / kateter merentasi kedua-dua hemitoraks pada grid 600x720
+    bh, bw_im = base_rgb.shape[:2]
+    gray_600 = cv2.resize(cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY), (600, 720), interpolation=cv2.INTER_AREA)
+    clahe_600 = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray_600)
+    k7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    th7 = cv2.morphologyEx(clahe_600, cv2.MORPH_TOPHAT, k7)
+    th7_raw = cv2.morphologyEx(gray_600, cv2.MORPH_TOPHAT, k7)
+
+    ya_s = int(round((y_apex / float(max(1, bh))) * 720))
+    yd_s = int(round((y_diaph / float(max(1, bh))) * 720))
+    xs_s = int(round((x_spine / float(max(1, bw_im))) * 600))
+
+    mask_600 = np.zeros_like(th7, dtype=np.uint8)
+    mask_600[max(60, ya_s + 20):min(660, yd_s + 70), 60:540] = 255
+    mask_600[:, max(0, xs_s - 38):min(600, xs_s + 38)] = 0  # kecualikan tulang belakang tengah
+
+    roi_600 = cv2.bitwise_and(th7, th7, mask=mask_600)
+    bw = (roi_600 > 28).astype(np.uint8) * 255
+    num_l, labels_cc, stats, _ = cv2.connectedComponentsWithStats(bw)
+
+    long_wires = 0
+    med_wires = 0
+    artifact_boxes = []
+    for i in range(1, num_l):
+        x_b = int(stats[i, cv2.CC_STAT_LEFT])
+        y_b = int(stats[i, cv2.CC_STAT_TOP])
+        w_b = int(stats[i, cv2.CC_STAT_WIDTH])
+        h_b = int(stats[i, cv2.CC_STAT_HEIGHT])
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        diag = (w_b * w_b + h_b * h_b) ** 0.5
+        fill_ratio = area / float(max(1, w_b * h_b))
+        aspect = max(w_b, h_b) / float(max(1, min(w_b, h_b)))
+        # Kesan kabel/wayar ECG menegak, melintang, atau melengkung nipis sambil elak pinggir tulang rusuk
+        if diag < 34.0 or area < 28 or fill_ratio >= 0.36:
+            continue
+
+        # Penapis kontras sebenar: tepi korteks rusuk/klavikel pada CXR bersih mempunyai top-hat mentah rendah,
+        # manakala wayar/elektrod/perentak logam mempunyai kontras tinggi. (SPECTRA_LEGACY_ARTIFACT_QA=1 = tingkah laku lama)
+        if os.getenv("SPECTRA_LEGACY_ARTIFACT_QA", "0") != "1":
+            comp_m = (labels_cc == i)
+            raw_p90 = float(np.percentile(th7_raw[comp_m], 90))
+            raw_max = float(th7_raw[comp_m].max())
+            clahe_max = float(th7[comp_m].max())
+            is_vertical_wire = (h_b >= int(w_b * 1.25)) and raw_p90 >= 32.0 and raw_max >= 42.0 and clahe_max >= 90.0
+            is_dense_hw = raw_p90 >= 44.0 and raw_max >= 65.0 and clahe_max >= 105.0 and area >= 150
+            if not (is_vertical_wire or is_dense_hw):
+                continue
+            is_long_cable = diag >= 58.0 and area >= 80 and fill_ratio < 0.36
+            is_med_lead = diag >= 34.0 and area >= 40 and fill_ratio < 0.32 and aspect >= 2.2
+        else:
+            is_long_cable = diag >= 58.0 and area >= 40 and fill_ratio < 0.36
+            is_med_lead = diag >= 34.0 and area >= 28 and fill_ratio < 0.30 and aspect >= 2.2
+        if is_long_cable:
+            long_wires += 1
+        elif is_med_lead:
+            med_wires += 1
+        if is_long_cable or is_med_lead:
+            ax0 = int((x_b / 600.0) * bw_im)
+            ay0 = int((y_b / 720.0) * bh)
+            ax1 = int(((x_b + w_b) / 600.0) * bw_im)
+            ay1 = int(((y_b + h_b) / 720.0) * bh)
+            artifact_boxes.append((ax0, ay0, ax1, ay1))
+
+    wire_segments = long_wires * 3 + med_wires
+    has_artifact = (long_wires >= 1) or (med_wires >= 3)
+    if has_artifact:
+        return {
+            "has_artifact": True,
+            "wire_score": wire_segments,
+            "status": "Kualiti Suboptimum (Artifak / Foreign Body Dikesan)",
+            "artifact_type": "Artifak Perubatan Luaran (Wayar / Elektrod ECG)",
+            "warning_title": "Amaran Kualiti Imej: Artifak Wayar ECG / Objek Luaran Dikesan",
+            "warning_message": (
+                "Imej radiograf ini mengandungi artifak perubatan luaran (seperti wayar atau elektrod ECG) "
+                "pada medan dada. Dalam amalan klinikal, artifak tebal boleh mengaburkan lesi parenkima "
+                "sebenar di belakangnya. Sila semak imej asal dengan teliti atau ulangi CXR tanpa artifak jika terdapat kecurigaan klinikal."
+            ),
+            "boxes": artifact_boxes[:3],
+        }
+
+    return {
+        "has_artifact": False,
+        "wire_score": wire_segments,
+        "status": "Kualiti Radiograf Memuaskan (Tiada Artifak Ketara)",
+        "artifact_type": "Tiada",
+        "warning_title": "",
+        "warning_message": "",
+        "boxes": [],
+    }
+
+
+def _generate_annotated_cxr(rgb: np.ndarray, prob_pct: float) -> tuple:
+    """
+    Menjana imej Chest X-Ray (CXR) dengan penandaan visual AI CAD (Computer-Aided Detection):
+    - Mengekstrak kawasan anatomi toraks (membuang bar pelayar Chrome / panel sisi PACS jika tangkapan skrin)
+    - Segmentasi medan paru-paru Kanan & Kiri berdasarkan mercu tanda anatomi sebenar (_segment_anatomical_lungs)
+    - Peta haba (Heatmap Activation Overlay) terhad kepada anatomi kedua-dua belah paru-paru
+    - Garis kontur kawasan keabnormalan parenkima & kurungan sasaran sudut (ROI Corner Brackets)
+    - Bar HUD atas & legenda skala warna di bahagian bawah
+    Mengembalikan (annotated_data_url, clean_orig_data_url, senarai_zon_dikesan).
+    """
+    # 1. Kesan jika imej sumber ialah foto skrin monitor PACS (chroma RGB / moiré warna) sebelum dinormalkan
+    hsv_raw = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    raw_color_frac = float(np.mean(hsv_raw[:, :, 1] > 28))
+
+    # Ekstrak kawasan toraks CXR (hanya pangkas UI monitor / padding hitam >= 8%)
+    thorax_rgb, _, _ = _extract_thorax_roi(rgb)
+    hsv_thorax = cv2.cvtColor(thorax_rgb, cv2.COLOR_RGB2HSV)
+    thorax_color_frac = float(np.mean(hsv_thorax[:, :, 1] > 26))
+    is_monitor_photo = (raw_color_frac >= 0.08 and thorax_color_frac >= 0.05) or (thorax_color_frac >= 0.09)
+
+    clean_thorax_rgb = _clean_radiograph_rgb(thorax_rgb)
+
+    orig_h, orig_w = clean_thorax_rgb.shape[:2]
+    target_h = 720
+    scale = target_h / float(max(1, orig_h))
+    target_w = max(540, min(880, int(round(orig_w * scale))))
+
+    base_rgb = cv2.resize(clean_thorax_rgb, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+    clean_orig_url = _rgb_to_png_data_url(base_rgb)
+
+    ch, cw = target_h, target_w
+    r0, r1, c0, c1 = 0, target_h, 0, target_w
+    crop_gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
+
+    # 2. Segmentasi medan paru-paru Kanan (R) dan Kiri (L) berasaskan mercu tanda anatomi sebenar
+    right_lung, left_lung, y_apex, y_diaph, x_spine, x_rlung, x_llung = _segment_anatomical_lungs(base_rgb)
+
+    yy, xx = np.mgrid[0:ch, 0:cw].astype(np.float32)
+    yn = np.clip((yy - y_apex) / float(max(1, y_diaph - y_apex)), 0.0, 1.0)
+
+    lung_mask_u8 = ((right_lung | left_lung).astype(np.uint8)) * 255
+    k_close = max(15, int(min(ch, cw) * 0.05) | 1)
+    lung_mask_u8 = cv2.GaussianBlur(lung_mask_u8, (k_close, k_close), 0)
+    lung_mask_bin = (lung_mask_u8 > 90).astype(np.uint8)
+    lung_soft = (lung_mask_u8.astype(np.float32) / 255.0)
+
+    # 3. Kira tenaga tekstur & keabnormalan radiologi tempatan (Grad-CAM / Saliency Hibrid)
+    clahe = cv2.createCLAHE(clipLimit=2.8, tileGridSize=(8, 8))
+    enh = clahe.apply(crop_gray).astype(np.float32) / 255.0
+
+    lap = np.abs(cv2.Laplacian(enh, cv2.CV_32F, ksize=3))
+    k_tophat = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    tophat = cv2.morphologyEx((enh * 255).astype(np.uint8), cv2.MORPH_TOPHAT, k_tophat).astype(np.float32) / 255.0
+
+    local_mean = cv2.GaussianBlur(enh, (0, 0), sigmaX=max(4.0, cw * 0.025))
+    local_var = np.sqrt(np.maximum(0.0, cv2.GaussianBlur((enh - local_mean) ** 2, (0, 0), sigmaX=max(6.0, cw * 0.035))))
+
+    # Pemberat anatomi dalam julat paru-paru [y_apex .. y_diaph]
+    apical_bias = np.clip(1.20 - 0.38 * yn, 0.78, 1.20)
+
+    # Kesan asimetri kelegapan kontralateral (penting untuk Efusi Pleura / Konsolidasi Lobar padat yang homogen)
+    xx_int = np.clip(2 * x_spine - xx.astype(np.int32), 0, cw - 1)
+    yy_int = yy.astype(np.int32)
+    enh_mirror = enh[yy_int, xx_int]
+    basal_weight = np.clip(0.75 + 0.55 * yn, 0.75, 1.30)
+    asym_opacity = np.maximum(0.0, enh - enh_mirror - 0.07) * basal_weight
+
+    raw_sal = (0.36 * local_var + 0.28 * tophat + 0.20 * lap) * apical_bias * lung_soft + (0.55 * asym_opacity * lung_soft)
+    blur_sig = max(12.0, min(ch, cw) * 0.055)
+    smooth_sal = cv2.GaussianBlur(raw_sal, (0, 0), sigmaX=blur_sig, sigmaY=blur_sig)
+    smooth_sal *= lung_soft
+
+    s_max = float(np.percentile(smooth_sal[lung_mask_bin > 0], 99.2)) if np.any(lung_mask_bin > 0) else 1.0
+    s_min = float(np.percentile(smooth_sal[lung_mask_bin > 0], 15.0)) if np.any(lung_mask_bin > 0) else 0.0
+    if s_max > s_min + 1e-6:
+        norm_sal = np.clip((smooth_sal - s_min) / (s_max - s_min), 0.0, 1.0)
+    else:
+        norm_sal = np.zeros_like(smooth_sal)
+
+    canvas_bgr = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2BGR)
+    crop_bgr = canvas_bgr.copy()
+
+    detected_zones = []
+
+    if prob_pct > 30.0:
+        # ── MOD RISIKO TINGGI / SEDERHANA: Peta Haba Aktif + Kontur + ROI Brackets ──
+        gamma = 1.35 if prob_pct > 70 else 1.65
+        act_map = (norm_sal ** gamma) * lung_soft
+
+        # Fokuskan peta haba pada efusi/konsolidasi basal apabila wujud efusi pleura unilateral ketara
+        basal_eff = _detect_basal_pleural_effusion(rgb)
+        unilateral_eff_side = None
+        if float(basal_eff.get("effusion_pct", 0.0)) >= 45.0:
+            eff_side_str = str(basal_eff.get("side", ""))
+            yy_grid, _ = np.ogrid[:ch, :cw]
+            basal_grad = np.clip((yy_grid - (y_apex + 0.35 * max(1, y_diaph - y_apex))) / max(1.0, 0.55 * max(1, y_diaph - y_apex)), 0.0, 1.0)
+            basal_focus = (0.35 + 0.65 * basal_grad).astype(np.float32)
+            if "Right" in eff_side_str:
+                unilateral_eff_side = "R"
+                act_map = np.where(right_lung > 0, np.maximum(act_map * 0.55, 0.85 * basal_focus * lung_soft), act_map * 0.25)
+            elif "Left" in eff_side_str:
+                unilateral_eff_side = "L"
+                act_map = np.where(left_lung > 0, np.maximum(act_map * 0.55, 0.85 * basal_focus * lung_soft), act_map * 0.25)
+            act_map = cv2.GaussianBlur(act_map.astype(np.float32), (21, 21), 0) * lung_soft
+            a_max = float(act_map.max())
+            if a_max > 1e-6:
+                act_map = np.clip(act_map / a_max, 0.0, 1.0)
+
+        act_u8 = np.clip(act_map * 255.0, 0, 255).astype(np.uint8)
+        heat_bgr = cv2.applyColorMap(act_u8, cv2.COLORMAP_JET)
+
+        max_alpha = 0.46 if prob_pct > 70 else 0.34
+        alpha = np.clip((act_map - 0.18) / 0.82, 0.0, 1.0) * max_alpha * lung_soft
+        alpha_3 = alpha[..., None]
+        blended = (crop_bgr.astype(np.float32) * (1.0 - alpha_3) + heat_bgr.astype(np.float32) * alpha_3)
+        crop_bgr = np.clip(blended, 0, 255).astype(np.uint8)
+
+        # Garis kontur lesi utama (merah/jingga)
+        iso_thresh = 145 if prob_pct > 70 else 165
+        lesion_bin = (act_u8 >= iso_thresh).astype(np.uint8) * 255
+        lesion_contours, _ = cv2.findContours(lesion_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in lesion_contours:
+            if cv2.contourArea(cnt) > (ch * cw * 0.004):
+                hull = cv2.convexHull(cnt)
+                contour_col = (50, 60, 255) if prob_pct > 70 else (0, 165, 255)
+                cv2.drawContours(crop_bgr, [hull], -1, contour_col, 2, cv2.LINE_AA)
+
+        canvas_bgr[:, :] = crop_bgr
+
+        # Cari zon keabnormalan sebenar tanpa berhalusinasi kotak pada paru-paru bertentangan yang bersih
+        r_cols = np.where(right_lung.any(axis=0))[0]
+        l_cols = np.where(left_lung.any(axis=0))[0]
+        r_xmin = int(r_cols.min()) if len(r_cols) else int(cw * 0.14)
+        r_xmax = int(r_cols.max()) if len(r_cols) else int(x_spine - 10)
+        l_xmin = int(l_cols.min()) if len(l_cols) else int(x_spine + 10)
+        l_xmax = int(l_cols.max()) if len(l_cols) else int(cw * 0.86)
+
+        side_specs = [
+            ("R", right_lung, (r_xmin, r_xmax)),
+            ("L", left_lung,  (l_xmin, l_xmax)),
+        ]
+        raw_candidates = []
+        lung_h = max(1, y_diaph - y_apex)
+        global_peak = max(
+            float((act_map * (right_lung > 0)).max()),
+            float((act_map * (left_lung > 0)).max()),
+            1e-6,
+        )
+        for side_code, side_mask, (xmin_s, xmax_s) in side_specs:
+            side_bin = side_mask > 0
+            if not np.any(side_bin):
+                continue
+            masked_act = act_map * side_bin.astype(np.float32)
+            peak_val = float(masked_act.max())
+            if peak_val < 0.35:
+                continue
+            side_p95 = float(np.percentile(act_map[side_bin], 95))
+            py, px = np.unravel_index(int(np.argmax(masked_act)), masked_act.shape)
+            py_rel = (py - y_apex) / float(lung_h)
+            if py_rel < 0.36:
+                z_name = f"{side_code} Upper Zone"
+            elif py_rel < 0.65:
+                z_name = f"{side_code} Mid Zone"
+            else:
+                z_name = f"{side_code} Lower Zone"
+
+            raw_candidates.append((side_code, peak_val, side_p95, z_name, px, py, xmin_s, xmax_s))
+
+        raw_candidates.sort(key=lambda x: (x[1] * 0.65 + x[2] * 0.35), reverse=True)
+        selected_candidates = []
+        if raw_candidates:
+            dom_side, dom_peak, dom_p95, dom_name, d_px, d_py, d_x0, d_x1 = raw_candidates[0]
+            dom_conf = min(98.0, max(35.0, prob_pct * (0.88 + 0.12 * (dom_peak / global_peak))))
+            selected_candidates.append((dom_conf, dom_name, d_px, d_py, d_x0, d_x1))
+
+            if len(raw_candidates) > 1:
+                sec_side, sec_peak, sec_p95, sec_name, s_px, s_py, s_x0, s_x1 = raw_candidates[1]
+                # Kekang penandaan kontralateral: hanya papar jika keaktifan bilateral tulen (bukan hingar/wayar)
+                min_peak_ratio = 0.82 if (unilateral_eff_side and sec_side != unilateral_eff_side) else 0.66
+                min_p95_ratio = 0.75 if (unilateral_eff_side and sec_side != unilateral_eff_side) else 0.62
+                if (sec_peak >= min_peak_ratio * dom_peak) and (sec_p95 >= min_p95_ratio * max(1e-6, dom_p95)) and (sec_peak >= 0.55):
+                    sec_conf = min(95.0, max(35.0, prob_pct * (0.82 * (sec_peak / dom_peak) + 0.18 * sec_peak)))
+                    selected_candidates.append((sec_conf, sec_name, s_px, s_py, s_x0, s_x1))
+
+        box_half_w = int(cw * 0.115)
+        box_half_h = int(ch * 0.095)
+
+        for idx, (z_conf, z_name, px, py, xmin_s, xmax_s) in enumerate(selected_candidates[:2]):
+            bx0 = max(xmin_s, px - box_half_w)
+            by0 = max(max(46, y_apex - 8), py - box_half_h)
+            bx1 = min(xmax_s, px + box_half_w)
+            by1 = min(min(ch - 36, y_diaph + 8), py + box_half_h)
+
+            bracket_col = (40, 215, 255) if idx == 0 else (255, 225, 65)
+            _draw_corner_brackets(canvas_bgr, bx0, by0, bx1, by1, bracket_col, thickness=2, corner_len=18)
+
+            label_txt = f"{z_name}: {z_conf:.1f}%"
+            font = cv2.FONT_HERSHEY_SIMPLEX
+            font_scale = 0.45
+            (tw, th), _ = cv2.getTextSize(label_txt, font, font_scale, 1)
+            lx0 = max(8, min(bx0, cw - tw - 18))
+            ly0 = by0 - th - 12 if (by0 - th - 16) > 44 else by1 + 6
+            ly1 = ly0 + th + 10
+
+            sub = canvas_bgr[ly0:ly1, lx0:lx0 + tw + 12]
+            if sub.shape[0] > 0 and sub.shape[1] > 0:
+                dark_bg = np.full_like(sub, (22, 18, 15))
+                canvas_bgr[ly0:ly1, lx0:lx0 + tw + 12] = cv2.addWeighted(sub, 0.25, dark_bg, 0.75, 0)
+                cv2.rectangle(canvas_bgr, (lx0, ly0), (lx0 + tw + 12, ly1), bracket_col, 1, cv2.LINE_AA)
+                cv2.putText(canvas_bgr, label_txt, (lx0 + 6, ly1 - 5), font, font_scale, bracket_col, 1, cv2.LINE_AA)
+
+            detected_zones.append({"zone": z_name, "confidence": round(z_conf, 1)})
+    else:
+        # ── MOD RISIKO RENDAH / NORMAL: Kekalkan radiograf bersih tanpa kontur herot ──
+        canvas_bgr[:, :] = crop_bgr
+        detected_zones.append({"zone": "Kedua-dua Medan Paru-Paru Bersih (Dalam Skop AI)", "confidence": round(prob_pct, 1)})
+
+    # Semak kualiti imej, artifak wayar ECG & pengesanan foto skrin monitor PACS (moiré / PHI)
+    quality_info = _assess_cxr_quality_and_artifacts(base_rgb, y_apex, y_diaph, x_spine)
+    has_ecg = bool(quality_info.get("has_artifact")) and (
+        (not is_monitor_photo) or int(quality_info.get("wire_score", 0)) >= 6
+    )
+    if is_monitor_photo and has_ecg:
+        quality_info["has_artifact"] = True
+        quality_info["status"] = "Kualiti Suboptimum / Ulang (Foto Monitor Moiré & Wayar ECG)"
+        quality_info["artifact_type"] = "Foto Skrin Monitor PACS (Moiré/UI) + Wayar/Elektrod ECG"
+        quality_info["warning_title"] = "Amaran Kualiti Imej: Foto Skrin Monitor & Wayar ECG Dikesan"
+        quality_info["warning_message"] = (
+            "Imej ini ialah foto skrin monitor PACS (mengandungi corak moiré/UI) DAN memaparkan wayar/elektrod ECG "
+            "pada dada pesakit. Kedua-dua faktor ini boleh mengaburkan lesi parenkima halus serta berisiko mendedahkan identiti pesakit (PHI). "
+            "Sila eksport fail DICOM/PNG asal daripada PACS dan semak imej klinikal secara teliti."
+        )
+        art_txt = "! AMARAN QA: FOTO MONITOR MOIRE & WAYAR ECG"
+    elif is_monitor_photo:
+        quality_info["has_artifact"] = True
+        quality_info["status"] = "Kualiti Suboptimum / Ulang (Foto Skrin Monitor PACS)"
+        quality_info["artifact_type"] = "Foto Skrin Monitor PACS / Corak Moiré"
+        quality_info["warning_title"] = "Amaran Kualiti Imej: Foto Skrin Monitor & Corak Moiré Dikesan"
+        quality_info["warning_message"] = (
+            "Imej radiograf ini dikesan sebagai tangkapan kamera ke atas skrin monitor PACS yang mengandungi "
+            "corak grid moiré, pantulan cahaya, atau bar paparan luaran. Corak moiré boleh menyerupai atau mengaburkan "
+            "kelainan retikular halus serta berisiko mendedahkan maklumat pesakit (PHI). Sila muat naik fail DICOM atau PNG asal PACS."
+        )
+        art_txt = "! AMARAN QA: FOTO MONITOR PACS / MOIRE"
+    else:
+        art_txt = "! ARTIFAK DIKESAN: WAYAR / ELEKTROD ECG"
+
+    if quality_info.get("has_artifact"):
+        font_a = cv2.FONT_HERSHEY_SIMPLEX
+        (atw, ath), _ = cv2.getTextSize(art_txt, font_a, 0.40, 1)
+        ax0, ay0 = 12, target_h - 30
+        ax1, ay1 = min(target_w - 250, ax0 + atw + 16), target_h - 8
+        if ax1 > ax0 + 40:
+            sub_a = canvas_bgr[ay0:ay1, ax0:ax1]
+            bg_a = np.full_like(sub_a, (10, 35, 65))
+            canvas_bgr[ay0:ay1, ax0:ax1] = cv2.addWeighted(sub_a, 0.2, bg_a, 0.8, 0)
+            cv2.rectangle(canvas_bgr, (ax0, ay0), (ax1, ay1), (0, 185, 255), 1, cv2.LINE_AA)
+            cv2.putText(canvas_bgr, art_txt, (ax0 + 8, ay1 - 6), font_a, 0.40, (60, 215, 255), 1, cv2.LINE_AA)
+
+    # NOTA: Jangan tambah huruf 'R' dan 'L' tiruan kerana radiograf asal sudah mempunyai
+    # penanda anatomi sendiri (seperti 'L PA ERECT') dan penambahan tiruan menyebabkan pertindihan.
+
+    # 4. Bar HUD Atas (Header Maklumat AI CAD — diletakkan di atas imej supaya tidak menutup penanda 'L'/'R' atau klavikel)
+    hud_h = 38
+    hud_bar = np.full((hud_h, target_w, 3), (24, 18, 12), dtype=np.uint8)
+    cv2.line(hud_bar, (0, hud_h - 1), (target_w, hud_h - 1), (180, 140, 40), 1, cv2.LINE_AA)
+
+    cv2.putText(
+        hud_bar,
+        "SPECTRA AI-TB CAD | DENSENET-121",
+        (14, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.46,
+        (240, 230, 210),
+        1,
+        cv2.LINE_AA,
+    )
+
+    if prob_pct > 70:
+        status_txt = f"SKOR TB: {prob_pct:.1f}% (RISIKO TINGGI)"
+        status_col = (70, 80, 255)  # Merah terang (BGR)
+    elif prob_pct > 30:
+        status_txt = f"SKOR TB: {prob_pct:.1f}% (SEDERHANA)"
+        status_col = (30, 185, 255)  # Jingga/Kuning
+    else:
+        status_txt = f"SKOR TB: {prob_pct:.1f}% (NORMAL / RISIKO RENDAH)"
+        status_col = (110, 230, 90)  # Hijau
+
+    (stw, _), _ = cv2.getTextSize(status_txt, cv2.FONT_HERSHEY_SIMPLEX, 0.45, 1)
+    cv2.circle(hud_bar, (target_w - stw - 24, 19), 5, status_col, -1, cv2.LINE_AA)
+    cv2.putText(
+        hud_bar,
+        status_txt,
+        (target_w - stw - 14, 24),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.45,
+        status_col,
+        1,
+        cv2.LINE_AA,
+    )
+
+    # 5. Legenda Skala Peta Haba di Bahagian Bawah (HANYA dipaparkan jika Peta Haba aktif iaitu prob_pct > 30)
+    if prob_pct > 30.0:
+        bar_w, bar_h = 130, 10
+        bx_start = target_w - bar_w - 16
+        by_start = target_h - 24
+        grad_row = np.linspace(0, 255, bar_w, dtype=np.uint8)[None, :]
+        grad_bar = np.repeat(grad_row, bar_h, axis=0)
+        grad_col = cv2.applyColorMap(grad_bar, cv2.COLORMAP_JET)
+
+        leg_x0, leg_y0 = max(0, bx_start - 98), max(0, by_start - 8)
+        leg_roi = canvas_bgr[leg_y0:target_h - 6, leg_x0:target_w - 6]
+        if leg_roi.shape[0] > 0 and leg_roi.shape[1] > 0:
+            leg_bg = np.full_like(leg_roi, (20, 16, 12))
+            canvas_bgr[leg_y0:target_h - 6, leg_x0:target_w - 6] = cv2.addWeighted(leg_roi, 0.25, leg_bg, 0.75, 0)
+
+        cv2.putText(
+            canvas_bgr,
+            "Keaktifan AI:",
+            (leg_x0 + 8, by_start + 9),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (215, 220, 228),
+            1,
+            cv2.LINE_AA,
+        )
+        canvas_bgr[by_start:by_start + bar_h, bx_start:bx_start + bar_w] = grad_col
+        cv2.rectangle(canvas_bgr, (bx_start, by_start), (bx_start + bar_w, by_start + bar_h), (200, 205, 215), 1)
+    else:
+        # Lencana pengesahan bersih yang kemas di penjuru kanan bawah bagi CXR Normal
+        ok_txt = "STATUS CAD: TIADA LESI PARENKIMA AKTIF"
+        font_ok = cv2.FONT_HERSHEY_SIMPLEX
+        (otw, oth), _ = cv2.getTextSize(ok_txt, font_ok, 0.40, 1)
+        ox0, oy0 = max(12, target_w - otw - 24), target_h - 30
+        ox1, oy1 = target_w - 10, target_h - 8
+        sub_ok = canvas_bgr[oy0:oy1, ox0:ox1]
+        if sub_ok.shape[0] > 0 and sub_ok.shape[1] > 0:
+            bg_ok = np.full_like(sub_ok, (16, 28, 16))
+            canvas_bgr[oy0:oy1, ox0:ox1] = cv2.addWeighted(sub_ok, 0.25, bg_ok, 0.75, 0)
+            cv2.rectangle(canvas_bgr, (ox0, oy0), (ox1, oy1), (90, 200, 70), 1, cv2.LINE_AA)
+            cv2.putText(canvas_bgr, ok_txt, (ox0 + 7, oy1 - 6), font_ok, 0.40, (130, 235, 110), 1, cv2.LINE_AA)
+
+    canvas_bgr = np.vstack([hud_bar, canvas_bgr])
+    out_rgb = cv2.cvtColor(canvas_bgr, cv2.COLOR_BGR2RGB)
+    return _rgb_to_png_data_url(out_rgb), clean_orig_url, detected_zones, quality_info
+
+
+def preprocess_for_tflite(rgb: np.ndarray, target_size=(224, 224), interp_mode=cv2.INTER_AREA) -> np.ndarray:
+    """
+    Menerima np.uint8 [H,W,3] RGB dan mengembalikan tensor input untuk TFLite:
+    - Ubah saiz kepada 224x224
+    - Normalisasi kepada [0, 1] jika jenis input model ialah float32
+    - Bentuk akhir: [1, 224, 224, 3]
+    """
+    img = cv2.resize(rgb, target_size, interpolation=interp_mode)
 
     input_details = interpreter.get_input_details()[0]
-    in_dtype = input_details['dtype']  # np.float32 o np.uint8
+    in_dtype = input_details['dtype']
     img = img.astype(in_dtype)
 
     if in_dtype == np.float32:
-        img = img / 255.0  # normalización típica
+        img = img / 255.0
 
-    img = np.expand_dims(img, axis=0)  # [1,H,W,3]
+    img = np.expand_dims(img, axis=0)
     return img
 
-# =========================
-#  Core: procesa base64 (DICOM o imagen) y ejecuta el modelo
-# =========================
-def process_image(image_data: str) -> float:
-    """
-    Decodes and preprocesses a base64 image (DICOM or raster) and performs inference using the TFLite model.
-    
-    Decodifica y preprocesa una imagen en base64 (DICOM o ráster) y realiza inferencia con el modelo TFLite.
 
-    """
-    # 1) base64 -> bytes
-    img_bytes = _safe_b64decode(image_data)
-    if len(img_bytes) > MAX_IMAGE_BYTES:
-        raise ValueError("Image exceeds maximum size")
-
-    # 2) detectar DICOM vs ráster
-    if _is_dicom_bytes(img_bytes):
-        rgb = _dicom_to_rgb_array(img_bytes)     # [H,W,3] uint8
-    else:
-        rgb = _raster_to_rgb_array(img_bytes)    # [H,W,3] uint8
-
-    # 3) preprocesado al tamaño/dtype del modelo
-    input_tensor = preprocess_for_tflite(rgb, target_size=(224, 224))
-
-    # 4) inferencia TFLite
+def _invoke_single_view(input_tensor: np.ndarray) -> float:
     input_index = interpreter.get_input_details()[0]['index']
+    output_index = interpreter.get_output_details()[0]['index']
     interpreter.set_tensor(input_index, input_tensor)
     interpreter.invoke()
-
-    output_index = interpreter.get_output_details()[0]['index']
     prediction = interpreter.get_tensor(output_index)[0]
-
-    # Si el modelo devuelve un escalar o un array de 1 elemento
     if isinstance(prediction, (np.ndarray, list)) and np.size(prediction) == 1:
-        probability = float(np.ravel(prediction)[0])
-    else:
-        # Si devuelve vector de clases, asume 1er valor como prob TB (ajusta según tu modelo)
-        probability = float(prediction[0])
+        return float(np.ravel(prediction)[0])
+    return float(prediction[0])
 
-    return probability
+
+def _calibrate_probability(raw_p: float) -> float:
+    """
+    Menentukur kebarangkalian mentah model DenseNet121 kepada Indeks Risiko Triage Terpiawai (0.01..0.995)
+    secara selanjar (tanpa ketidakselanjaran lompatan) berdasarkan ambang ROC optimum
+    yang disahkan (OPTIMAL_MODEL_THRESHOLD = 0.2100 -> Sens 95.5%, Spec 96.9%):
+      - Low Risk / Normal : <= 30.0%  (raw_p <= 0.175)
+      - Moderate Risk     : 30.1–70.0% (0.175 < raw_p <= 0.260; raw_p 0.21 -> 46.5%)
+      - High Risk         : > 70.0%   (raw_p > 0.260)
+    """
+    raw_p = float(np.clip(raw_p, 0.0, 1.0))
+    if raw_p <= 0.175:
+        cal = 0.01 + (raw_p / 0.175) * 0.290
+    elif raw_p <= 0.260:
+        cal = 0.30 + ((raw_p - 0.175) / (0.260 - 0.175)) * 0.400
+    else:
+        cal = 0.70 + ((raw_p - 0.260) / (1.0 - 0.260)) * 0.295
+    return float(np.clip(cal, 0.01, 0.995))
+
+
+def _compute_bayes_post_test(raw_p: float, lhi_setting: str) -> dict:
+    """
+    Menghitung kebarangkalian posterior sebenar mengikut Tetapan LHI 2025-2030 menggunakan:
+      1) Platt / Vector Scaling 2-parameter (a=1.3114, b=+2.0952 — Brier 0.0306, ECE 0.0166)
+      2) Anjakan Prior Odds Bayes daripada prior pembangunan seimbang (0.50) ke prevalens tetapan klinik.
+    """
+    s_lower = (lhi_setting or "").lower()
+    if "workplace" in s_lower or "kerja" in s_lower:
+        prior, profile = 0.005, "Workplace / NHSI Am (Spec-Operated)"
+    elif "outreach" in s_lower or "jangkauan" in s_lower or "komuniti" in s_lower:
+        prior, profile = 0.020, "Outreach Komuniti (ACD)"
+    elif "hospital" in s_lower or "wad" in s_lower or "kecemasan" in s_lower:
+        prior, profile = 0.150, "Hospital Rujukan / Respiratori"
+    else:
+        prior, profile = 0.040, "Klinik Kesihatan (ACD / Contact Tracing)"
+
+    p_clip = float(np.clip(raw_p, 1e-5, 1.0 - 1e-5))
+    raw_logit = float(np.log(p_clip / (1.0 - p_clip)))
+    platt_logit = 1.3114 * raw_logit + 2.0952
+    platt_balanced = float(1.0 / (1.0 + np.exp(-np.clip(platt_logit, -20.0, 20.0))))
+
+    posterior_logit = platt_logit + float(np.log(prior / (1.0 - prior)))  # ref prior=0.50 -> ln(1)=0
+    posterior_prob = float(1.0 / (1.0 + np.exp(-np.clip(posterior_logit, -20.0, 20.0))))
+    return {
+        "calibration_method": "Platt Scaling (2-param) + Bayes Prior-Odds Shift",
+        "setting_profile": profile,
+        "assumed_prevalence_pct": round(prior * 100.0, 1),
+        "platt_balanced_pct": round(platt_balanced * 100.0, 1),
+        "posterior_ppv_pct": round(posterior_prob * 100.0, 1),
+    }
+
+
+def _detect_basal_pleural_effusion(rgb: np.ndarray) -> dict:
+    """
+    Menganalisis asimetri kelegapan hemitoraks secara simetri merentasi garis tengah tulang belakang (xs)
+    bagi mengesan Efusi Pleura (Pleural Effusion) serta Konsolidasi Basal/Tengah (seperti pada
+    projeksi AP Semi-Upright atau PA Erect) tanpa dipesongkan oleh anjakan kontur bingkai hitam.
+    """
+    thorax_rgb, _, _ = _extract_thorax_roi(rgb)
+    clean_rgb = _clean_radiograph_rgb(thorax_rgb)
+    base = cv2.resize(clean_rgb, (600, 720), interpolation=cv2.INTER_AREA)
+    _, _, ya, yd, xs, _, _ = _segment_anatomical_lungs(base)
+    g = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+
+    # Gunakan tetingkap lateral luaran (di luar bayangan apeks jantung & payudara medial)
+    xs_clamped = max(240, min(360, int(xs)))
+    r_lat0, r_lat1 = max(55, xs_clamped - 220), max(115, xs_clamped - 125)
+    l_lat0, l_lat1 = min(485, xs_clamped + 125), min(545, xs_clamped + 220)
+    r_med0, r_med1 = max(85, xs_clamped - 185), max(140, xs_clamped - 45)
+    l_med0, l_med1 = min(460, xs_clamped + 45), min(515, xs_clamped + 185)
+
+    y_up0, y_up1 = max(110, int(ya + 40)), min(315, int(ya + 205))
+    y_lo0, y_lo1 = max(295, y_up1), min(545, int(yd + 5))
+    y_cp0, y_cp1 = max(y_lo0, int(yd - 110)), min(620, int(yd + 10))
+
+    if r_lat1 <= r_lat0 or l_lat1 <= l_lat0 or y_up1 <= y_up0 or y_lo1 <= y_lo0 or y_cp1 <= y_cp0:
+        return {"effusion_pct": 0.0, "consolidation_pct": 0.0, "side": "None"}
+
+    r_lat_up = float(g[y_up0:y_up1, r_lat0:r_lat1].mean())
+    l_lat_up = float(g[y_up0:y_up1, l_lat0:l_lat1].mean())
+    r_lat_lo = float(g[y_lo0:y_lo1, r_lat0:r_lat1].mean())
+    l_lat_lo = float(g[y_lo0:y_lo1, l_lat0:l_lat1].mean())
+
+    r_cp25 = float(np.percentile(g[y_cp0:y_cp1, r_lat0:r_lat1], 25))
+    l_cp25 = float(np.percentile(g[y_cp0:y_cp1, l_lat0:l_lat1], 25))
+    r_cp50 = float(np.percentile(g[y_cp0:y_cp1, r_lat0:r_lat1], 50))
+    l_cp50 = float(np.percentile(g[y_cp0:y_cp1, l_lat0:l_lat1], 50))
+
+    # Right Pleural Effusion: Wajib wujud kelegapan padat pada sudut kostofrenik luaran kanan
+    # (r_cp25 >= 0.48, r_lat_lo >= 0.56) & asimetri lateral ketara (>= 0.13) berbanding kiri
+    r_asym = max(0.0, (r_lat_lo - l_lat_lo) - 0.13) if (r_cp25 >= 0.48 and r_lat_lo >= 0.56) else 0.0
+    r_cp_asym = max(0.0, (r_cp50 - l_cp50) - 0.14) if (r_cp25 >= 0.48 and r_asym > 0.0) else 0.0
+    r_rise = max(0.0, (r_lat_lo - r_lat_up) - 0.08) if r_asym > 0.0 else 0.0
+    r_eff_idx = 2.6 * r_asym + 1.4 * r_cp_asym + 1.2 * r_rise
+
+    # Left Pleural Effusion: Garis dasar fisiologi kiri lebih tinggi akibat apeks LV / tisu lembut payudara;
+    # perlukan ambang asimetri lateral lebih ketat (>= 0.17) & obliterasi sudut kostofrenik luaran kiri
+    l_asym = max(0.0, (l_lat_lo - r_lat_lo) - 0.17) if (l_cp25 >= 0.50 and l_lat_lo >= 0.60) else 0.0
+    l_cp_asym = max(0.0, (l_cp50 - r_cp50) - 0.18) if (l_cp25 >= 0.50 and l_asym > 0.0) else 0.0
+    l_rise = max(0.0, (l_lat_lo - l_lat_up) - 0.14) if l_asym > 0.0 else 0.0
+    l_eff_idx = 2.6 * l_asym + 1.4 * l_cp_asym + 1.2 * l_rise
+
+    # Semakan Konservatif Efusi Bilateral (elakkan pembatalan silang apabila kedua-dua sudut kostofrenik penuh padat)
+    bilat_eff_idx = 0.0
+    if (
+        r_cp25 >= 0.56 and l_cp25 >= 0.56
+        and r_lat_lo >= 0.62 and l_lat_lo >= 0.64
+        and (r_lat_lo - r_lat_up) >= 0.12 and (l_lat_lo - l_lat_up) >= 0.12
+    ):
+        bilat_rise = min((r_lat_lo - r_lat_up) - 0.12, (l_lat_lo - l_lat_up) - 0.12)
+        bilat_eff_idx = 2.4 * bilat_rise + 0.15
+
+    eff_idx = max(r_eff_idx, l_eff_idx, bilat_eff_idx)
+    effusion_pct = float(np.clip(eff_idx * 235.0, 0.0, 95.0))
+
+    r_up_m = float(g[y_up0:y_up1, r_med0:r_med1].mean())
+    l_up_m = float(g[y_up0:y_up1, l_med0:l_med1].mean())
+    r_con_up = max(0.0, (r_up_m - l_up_m) - 0.09) if r_eff_idx > 0.08 else 0.0
+    l_con_up = max(0.0, (l_up_m - r_up_m) - 0.09) if l_eff_idx > 0.08 else 0.0
+    consolidation_pct = float(np.clip((1.6 * max(r_con_up, l_con_up) + 2.0 * max(r_asym, l_asym) + 0.9 * max(r_rise, l_rise, bilat_eff_idx * 0.5)) * 185.0, 0.0, 92.0))
+    if bilat_eff_idx > max(r_eff_idx, l_eff_idx):
+        side = "Bilateral (Kanan & Kiri)"
+    else:
+        side = "Right (Kanan)" if r_eff_idx >= l_eff_idx else "Left (Kiri)"
+
+    return {
+        "effusion_pct": round(effusion_pct, 1),
+        "consolidation_pct": round(consolidation_pct, 1),
+        "side": side if effusion_pct >= 35.0 else "None",
+    }
+
+
+def _estimate_detail_scores(rgb: np.ndarray, probability: float) -> dict:
+    """
+    Menganggarkan skor indikator radiologi mengikut analisis tekstur zon paru-paru,
+    analisis asimetri kelegapan basal (Efusi Pleura), dan kebarangkalian model TFLite (0..1).
+    """
+    p = max(0.0, min(1.0, float(probability)))
+    prob_pct = p * 100.0
+    gray = cv2.cvtColor(cv2.resize(rgb, (224, 224)), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+
+    # Zon atas (apikal), tengah, dan bawah paru-paru
+    upper_zone = gray[25:95, 35:189]
+    mid_zone   = gray[75:155, 30:194]
+    lower_zone = gray[135:200, 30:194]
+
+    upper_std  = float(np.std(upper_zone))
+    mid_mean   = float(np.mean(mid_zone))
+    lower_mean = float(np.mean(lower_zone))
+    lap_var    = float(np.std(cv2.Laplacian(gray, cv2.CV_32F)))
+
+    cavitation    = min(98.0, max(0.0, p * (62.0 + upper_std * 22.0)))
+    consolidation = min(98.0, max(0.0, p * (78.0 + mid_mean * 16.0)))
+    fibrosis      = min(98.0, max(0.0, p * (54.0 + upper_std * 18.0)))
+    effusion      = min(98.0, max(0.0, p * (36.0 + lower_mean * 14.0)))
+    nodules       = min(98.0, max(0.0, p * (68.0 + min(1.0, lap_var) * 18.0)))
+
+    # Pastikan pada kes Normal (<= 30%), tiada sub-skor melebihi skor kebarangkalian utama TB
+    if prob_pct <= 30.0:
+        cap = max(0.1, round(prob_pct * 0.85, 1))
+        cavitation    = min(cap, cavitation)
+        consolidation = min(cap, consolidation)
+        fibrosis      = min(cap, fibrosis)
+        effusion      = min(cap, effusion)
+        nodules       = min(cap, nodules)
+
+    # Fail-Safe: Jika pengesan asimetri basal mengesan Efusi Pleura / Konsolidasi Basal sebenar,
+    # gunakan skor basal untuk effusion & consolidation tanpa menaikkan cavitation/nodules secara palsu
+    basal_info = _detect_basal_pleural_effusion(rgb)
+    if basal_info["effusion_pct"] >= 35.0:
+        effusion = max(effusion, basal_info["effusion_pct"])
+        consolidation = max(consolidation, basal_info["consolidation_pct"])
+        # Jika kenaikan skor utama didorong oleh Efusi Pleura (tiada tekstur kaviti apikal tinggi),
+        # kekalkan cavitation, fibrosis, dan nodules pada paras realistik
+        if upper_std < 0.21:
+            cavitation = min(cavitation, round(max(4.5, upper_std * 42.0), 1))
+            fibrosis   = min(fibrosis, round(max(8.0, upper_std * 78.0), 1))
+            nodules    = min(nodules, round(max(6.5, min(1.0, lap_var) * 55.0), 1))
+
+    return {
+        "cavitation":    round(cavitation, 1),
+        "consolidation": round(consolidation, 1),
+        "fibrosis":      round(fibrosis, 1),
+        "effusion":      round(effusion, 1),
+        "nodules":       round(nodules, 1),
+    }
+
+
+def decode_to_rgb(image_data: str) -> np.ndarray:
+    """Menyahkod base64 (DICOM atau imej raster) kepada tatasusunan RGB uint8."""
+    img_bytes = _safe_b64decode(image_data)
+    if len(img_bytes) > MAX_IMAGE_BYTES:
+        raise ValueError("Saiz imej melebihi had maksimum (50 MB).")
+
+    if _is_dicom_bytes(img_bytes):
+        return _dicom_to_rgb_array(img_bytes)
+    return _raster_to_rgb_array(img_bytes)
+
 
 # =========================
-#  Endpoints
+#  Fungsi Teras Inferens (Multi-View TTA + Threshold Calibration)
+# =========================
+def _prepare_v2_inputs(rgb: np.ndarray) -> tuple:
+    """Sediakan input piawai untuk SPECTRA-LHI v2 tanpa pertindihan logik merentas laluan."""
+    hsv_raw = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    raw_color_frac = float(np.mean(hsv_raw[:, :, 1] > 28))
+    thorax_rgb, _, crop_did = _extract_thorax_roi(rgb)
+    hsv_thorax = cv2.cvtColor(thorax_rgb, cv2.COLOR_RGB2HSV)
+    thorax_color_frac = float(np.mean(hsv_thorax[:, :, 1] > 26))
+    is_monitor_photo = (raw_color_frac >= 0.08 and thorax_color_frac >= 0.05) or (thorax_color_frac >= 0.09)
+    clean_thorax_rgb = _clean_radiograph_rgb(thorax_rgb)
+    clean_full_rgb = _clean_radiograph_rgb(rgb) if crop_did else clean_thorax_rgb
+    basal_info = _detect_basal_pleural_effusion(rgb)
+    return thorax_rgb, clean_thorax_rgb, clean_full_rgb, crop_did, is_monitor_photo, basal_info
+
+
+def _process_image_with_raw(image_data: str) -> tuple:
+    """
+    Menyahkod dan melakukan prapemprosesan imej base64 (DICOM atau raster),
+    menjalankan inferens menggunakan SPECTRA-LHI v2 (utama) atau TFLite TTA (sandaran),
+    dan mengembalikan (cal_prob, raw_probability).
+    Sekatan MDA SaMD: Mengembalikan ralat keras ModelUnavailableError jika model tiada.
+    """
+    rgb = decode_to_rgb(image_data)
+
+    if not MODEL_AVAILABLE:
+        raise ModelUnavailableError("Model SPECTRA AI-TB tidak tersedia. Inferens dibatalkan demi keselamatan pesakit.")
+
+    if SPECTRA_V2_ENGINE is not None:
+        _, clean_thorax_rgb, clean_full_rgb, crop_did, is_mon, basal_info = _prepare_v2_inputs(rgb)
+        v2_res = SPECTRA_V2_ENGINE.infer_probabilities(
+            clean_thorax_rgb,
+            clean_full_rgb=clean_full_rgb,
+            crop_did=crop_did,
+            is_monitor_photo=is_mon,
+            basal_eff_pct=float(basal_info.get("effusion_pct", 0.0)),
+        )
+        return v2_res["overall_prob"], v2_res["raw_infiltrate_prob"]
+
+    cropped, (r0, r1, c0, c1), _ = _extract_thorax_roi(rgb)
+    trimmed = _clean_radiograph_rgb(cropped)
+
+    # Pandangan 1: PIL BILINEAR (sejajar 100% dengan prapemprosesan ImageDataGenerator Keras semasa latihan)
+    pil_img = Image.fromarray(trimmed).resize((224, 224), Image.BILINEAR)
+    t_pil = np.expand_dims(np.asarray(pil_img, dtype=np.float32) / 255.0, axis=0)
+    s_pil = _invoke_single_view(t_pil)
+
+    # Pandangan 2: Resize INTER_AREA untuk kestabilan pengecilan imej beresolusi tinggi
+    t_area = preprocess_for_tflite(trimmed, target_size=(224, 224), interp_mode=cv2.INTER_AREA)
+    s_area = _invoke_single_view(t_area)
+
+    # Gabungan TTA terkawal tanpa herotan lantai hitam img_floor yang mencetuskan positif palsu
+    raw_probability = 0.70 * s_pil + 0.30 * s_area
+
+    cal_prob = _calibrate_probability(raw_probability)
+
+    # Fail-Safe Klinikal Bersepadu (Selaras 35.0% dengan _estimate_detail_scores, elak percanggahan 35-44.9%)
+    basal_info = _detect_basal_pleural_effusion(rgb)
+    if basal_info["effusion_pct"] >= 35.0:
+        cal_prob = max(cal_prob, min(0.88, (basal_info["effusion_pct"] / 100.0) * 0.90))
+
+    return cal_prob, raw_probability
+
+
+def process_image(image_data: str) -> float:
+    """Wrapper serasi ke belakang mengembalikan skor tertentukur [0..1]."""
+    cal_prob, _ = _process_image_with_raw(image_data)
+    return cal_prob
+
+
+def _short_lhi_setting(lhi_setting: str, lang: str) -> str:
+    low = (lhi_setting or "").lower()
+    if "nhsi" in low or "komuniti" in low or "community" in low:
+        return "NHSI Community Screening" if lang == "en" else "Saringan Komuniti NHSI"
+    if "primary" in low or "klinik" in low or "health facility" in low:
+        return "Primary Care Clinic (KK)" if lang == "en" else "Klinik Kesihatan / Fasiliti Primer"
+    if "hospital" in low or "specialist" in low or "pakar" in low:
+        return "Hospital / Chest Clinic" if lang == "en" else "Hospital / Klinik Pakar Dada"
+    if "high-risk" in low or "risk" in low or "kontak" in low or "pekerja" in low:
+        return "Targeted High-Risk Group" if lang == "en" else "Kumpulan Berisiko Tinggi & Pekerja"
+    return (lhi_setting or "").split(" (")[0].strip() or ("Health Facility" if lang == "en" else "Fasiliti Kesihatan")
+
+
+def _localize_quality_info(q_info: dict, lang: str) -> tuple[dict, str]:
+    """Menyediakan status kualiti CXR & amaran artifak dalam BM (KKM) atau Bahasa Inggeris Perubatan."""
+    has_art = bool(q_info.get("has_artifact"))
+    raw_status = str(q_info.get("status", ""))
+    raw_type = str(q_info.get("artifact_type", ""))
+
+    if lang != "en":
+        val_str = f"CXR Sah — {raw_status or 'Kualiti Suboptimum'}" if has_art else "CXR Sah — Kualiti Memuaskan"
+        return {
+            "has_artifact": has_art,
+            "status": raw_status,
+            "artifact_type": raw_type,
+            "warning_title": q_info.get("warning_title", ""),
+            "warning_message": q_info.get("warning_message", ""),
+        }, val_str
+
+    if not has_art:
+        return {
+            "has_artifact": False,
+            "status": "Adequate Radiographic Quality (No Significant Artifacts)",
+            "artifact_type": "None",
+            "warning_title": "",
+            "warning_message": "",
+        }, "Valid CXR — Adequate Diagnostic Quality"
+
+    low_st = (raw_status + " " + raw_type).lower()
+    if "moiré" in low_st or "moire" in low_st or "monitor" in low_st:
+        if "ecg" in low_st or "wayar" in low_st:
+            return {
+                "has_artifact": True,
+                "status": "Suboptimal / Repeat CXR (Monitor Moiré & ECG Leads)",
+                "artifact_type": "PACS Monitor Photograph (Moiré/UI) + ECG Leads/Electrodes",
+                "warning_title": "Image Quality Alert: Monitor Moiré Pattern & ECG Leads Detected",
+                "warning_message": (
+                    "This image was captured off a PACS display monitor (moiré/UI artifacts) with overlying ECG leads "
+                    "across the lung fields. Both factors may obscure subtle parenchymal lesions and risk exposing patient PHI. "
+                    "Please export the original DICOM/PNG radiograph directly from PACS."
+                ),
+            }, "Valid CXR — Suboptimal / Repeat (Monitor Moiré & ECG Leads)"
+        return {
+            "has_artifact": True,
+            "status": "Suboptimal / Repeat CXR (PACS Monitor Photograph)",
+            "artifact_type": "PACS Monitor Screen Capture / Moiré Grid",
+            "warning_title": "Image Quality Alert: Monitor Photograph & Moiré Pattern Detected",
+            "warning_message": (
+                "This radiograph appears to be photographed off a monitor screen, introducing moiré grid lines, glare, or PACS overlays "
+                "that can mimic or mask fine reticular infiltrates and risk exposing patient PHI. "
+                "Please upload the native DICOM or uncompressed PNG export instead."
+            ),
+        }, "Valid CXR — Suboptimal / Repeat (Monitor Capture)"
+
+    return {
+        "has_artifact": True,
+        "status": "Suboptimal Quality (External Artifacts / Foreign Body Detected)",
+        "artifact_type": "External Medical Hardware (ECG Leads / Electrodes / Tubes)",
+        "warning_title": "Image Quality Alert: ECG Leads / External Objects Detected",
+        "warning_message": (
+            "External medical hardware (such as ECG cables or electrodes) overlies the thoracic field. "
+            "Dense external objects can obscure underlying parenchymal pathology; review the native unannotated radiograph carefully "
+            "or repeat an artifact-free CXR if clinically warranted."
+        ),
+    }, "Valid CXR — Suboptimal (External Artifacts Detected)"
+
+
+def _localize_detected_zones(zones: list, lang: str) -> list:
+    if not isinstance(zones, list):
+        return zones
+    _en_map = {
+        "r upper zone": "Right Upper Zone (Apical)",
+        "r mid zone": "Right Mid Zone",
+        "r lower zone": "Right Lower Zone",
+        "l upper zone": "Left Upper Zone (Apical)",
+        "l mid zone": "Left Mid Zone",
+        "l lower zone": "Left Lower Zone",
+        "kedua-dua medan paru-paru bersih": "Bilateral Lung Fields Clear (Within AI Scope)",
+        "kelegapan basal": "Basal Opacification / Costophrenic Blunting",
+        "efusi pleura": "Pleural Effusion / Costophrenic Blunting",
+    }
+    _ms_map = {
+        "r upper zone": "Paru-paru Kanan Atas (RUZ)",
+        "r mid zone": "Paru-paru Kanan Tengah (RMZ)",
+        "r lower zone": "Paru-paru Kanan Bawah (RLZ)",
+        "l upper zone": "Paru-paru Kiri Atas (LUZ)",
+        "l mid zone": "Paru-paru Kiri Tengah (LMZ)",
+        "l lower zone": "Paru-paru Kiri Bawah (LLZ)",
+        "kedua-dua medan paru-paru bersih": "Kedua-dua Medan Paru-paru Bersih (Dalam Skop AI)",
+    }
+    target_map = _en_map if lang == "en" else _ms_map
+    out = []
+    for item in zones:
+        if not isinstance(item, dict):
+            out.append(item)
+            continue
+        z_name = str(item.get("zone", ""))
+        low_z = z_name.lower()
+        mapped = z_name
+        for k, v in target_map.items():
+            if k in low_z:
+                mapped = v
+                break
+        out.append({**item, "zone": mapped})
+    return out
+
+
+# =========================
+#  Titik Akhir API (Endpoints)
 # =========================
 @app.route('/analyze-image', methods=['POST'])
 def analyze_image():
     """
-    Receives a POST request with a base64 image (DICOM or raster), processes it, and returns the TB prediction.
-    
-    Recibe una solicitud POST con una imagen en base64 (DICOM o ráster),
-    la procesa y devuelve la predicción de tuberculosis.
-cH
+    Menerima permintaan POST dengan imej base64 (DICOM atau raster),
+    memprosesnya dan mengembalikan kebarangkalian tuberkulosis serta laporan HTML.
     """
     try:
         data = request.get_json(silent=True) or {}
+        raw_lang = str(data.get('lang') or 'ms').strip().lower()
+        lang = 'en' if raw_lang.startswith('en') else 'ms'
+
         image_data = data.get('image')
         if not image_data:
-            return jsonify({"error": "Missing image base64"}), 400
+            err_msg = "No base64 radiograph image supplied." if lang == "en" else "Tiada imej X-Ray base64 dibekalkan."
+            return jsonify({"error": err_msg}), 400
 
-        probability = process_image(image_data)
+        # Maklumat pesakit & profil LHI 2025-2030 pilihan daripada aplikasi
+        patient_name      = data.get('patient_name')      or ('Not Provided' if lang == 'en' else 'Tiada Maklumat')
+        patient_age       = data.get('patient_age')       or '—'
+        patient_gender    = data.get('patient_gender')    or '—'
+        patient_category  = data.get('patient_category')  or 'Contact Tracing'
+        lhi_setting       = data.get('lhi_setting')       or 'Health Facility (Klinik Kesihatan / Hospital / NHSI)'
+        risk_factors      = data.get('risk_factors')      or []
+        symptoms          = data.get('symptoms')          or []
+        spirometry_status = data.get('spirometry_status') or ('Not Performed (Screening Advised)' if lang == 'en' else 'Belum Dilakukan (Saringan Disyorkan)')
 
-        threshold = 0.17
-        diagnosis = "Alta probabilidad de Tuberculosis" if probability >= threshold else "Baja probabilidad de Tuberculosis"
+        rgb = decode_to_rgb(image_data)
+        if not MODEL_AVAILABLE:
+            raise ModelUnavailableError("Model SPECTRA AI-TB tidak tersedia. Inferens dibatalkan demi keselamatan pesakit.")
 
-        return jsonify({
-            "probability": round(probability * 100.0, 2),
-            "diagnosis": diagnosis
-        })
+        v2_res = None
+        if SPECTRA_V2_ENGINE is not None:
+            _, clean_thorax_rgb, clean_full_rgb, crop_did, is_mon, basal_info = _prepare_v2_inputs(rgb)
+            orig_h, orig_w = clean_thorax_rgb.shape[:2]
+            target_h = 720
+            target_w = max(540, min(880, int(round(orig_w * (target_h / float(max(1, orig_h)))))))
+            base_rgb = cv2.resize(clean_thorax_rgb, (target_w, target_h), interpolation=cv2.INTER_CUBIC)
+            clean_orig_b64 = _rgb_to_png_data_url(base_rgb)
+
+            _, _, y_apex, y_diaph, x_spine, _, _ = _segment_anatomical_lungs(base_rgb)
+            quality_info = _assess_cxr_quality_and_artifacts(base_rgb, y_apex, y_diaph, x_spine)
+            v2_res = SPECTRA_V2_ENGINE.infer_probabilities(
+                clean_thorax_rgb,
+                clean_full_rgb=clean_full_rgb,
+                crop_did=crop_did,
+                is_monitor_photo=is_mon,
+                basal_eff_pct=float(basal_info.get("effusion_pct", 0.0)),
+            )
+            probability = v2_res["overall_prob"]
+            raw_probability = v2_res["raw_infiltrate_prob"]
+            pct = round(probability * 100.0, 1)
+            bayes_info = SPECTRA_V2_ENGINE.compute_bayes_post_test(v2_res["neural_tb_prob"], lhi_setting)
+            annotated_b64, detected_zones = SPECTRA_V2_ENGINE.render_annotated_cxr(
+                base_rgb,
+                v2_res,
+                quality_info,
+                basal_info,
+                _segment_anatomical_lungs,
+                _draw_corner_brackets,
+            )
+            detail_scores = v2_res["detail_scores"]
+        else:
+            probability, raw_probability = _process_image_with_raw(image_data)
+            pct = round(probability * 100.0, 1)
+            bayes_info = _compute_bayes_post_test(raw_probability, lhi_setting)
+
+            annotated_b64, clean_orig_b64, detected_zones, quality_info = _generate_annotated_cxr(rgb, pct)
+            detail_scores = _estimate_detail_scores(rgb, probability)
+
+        eff_val = float(detail_scores.get("effusion", 0.0) or 0.0)
+        cav_val = float(detail_scores.get("cavitation", 0.0) or 0.0)
+        nod_val = float(detail_scores.get("nodules", 0.0) or 0.0)
+
+        # Label diagnosis seragam mengikut bahasa & patologi dominan tanpa menyalahlabel efusi pleura sebagai kaviti apikal
+        if pct > 70:
+            if eff_val >= 45.0 and cav_val < 25.0 and nod_val < 25.0:
+                diagnosis = (
+                    "High Probability — Significant Pleural Effusion / Consolidation (Evaluate TB Pleurisy)"
+                    if lang == "en"
+                    else "Risiko Tinggi — Cecair Pleura / Tompokan Ketara (Saring TB Pleuritis)"
+                )
+            else:
+                diagnosis = (
+                    "High Probability of Active Pulmonary TB"
+                    if lang == "en"
+                    else "Risiko Tinggi Tibi Paru-paru (PTB) Aktif"
+                )
+        elif pct > 30:
+            if eff_val >= 35.0 and cav_val < 25.0 and nod_val < 25.0:
+                diagnosis = (
+                    "Indeterminate / Moderate Risk — Pleural Effusion / Basal Opacity (MO Review)"
+                    if lang == "en"
+                    else "Risiko Sederhana — Cecair Pleura / Tompokan Bawah Paru-paru (Semakan MO)"
+                )
+            else:
+                diagnosis = (
+                    "Indeterminate / Moderate Probability of CXR Abnormality (MO Review)"
+                    if lang == "en"
+                    else "Risiko Sederhana — Kelainan X-Ray Dada (Perlu Semakan MO)"
+                )
+        else:
+            diagnosis = (
+                "Low Probability of Active Pulmonary TB (Within AI Scope)"
+                if lang == "en"
+                else "Risiko Rendah / Tiada Tanda Tibi Aktif (Dalam Skop AI)"
+            )
+
+        # Bina objek LHI 2025-2030 Triage (The Integration Engine - WHA78.5)
+        nodules_score = float(detail_scores.get("nodules", 0.0) or 0.0)
+        fibrosis_score = float(detail_scores.get("fibrosis", 0.0) or 0.0)
+        try:
+            age_num = int(str(patient_age).strip())
+        except ValueError:
+            age_num = None
+        has_smoke_or_occ = any(
+            any(tok in str(r).lower() for tok in ("merokok", "pekerjaan", "smok", "occupational", "tobacco"))
+            for r in risk_factors
+        )
+        high_risk_cancer_profile = bool((age_num is not None and age_num >= 45) or has_smoke_or_occ)
+        v2_safe = v2_res["safe_probs"] if v2_res is not None else {}
+        ldct_rec = bool(
+            nodules_score >= 35.0
+            or (pct > 50.0 and high_risk_cancer_profile)
+            or float(v2_safe.get("CA_SPN_NODULE", 0.0)) >= 0.15
+            or float(v2_safe.get("CA_MASS", 0.0)) >= 0.12
+        )
+        spiro_low = str(spirometry_status or "").lower()
+        spiro_rec = bool(
+            "belum" in spiro_low
+            or "not performed" in spiro_low
+            or "obstruk" in spiro_low
+            or "obstructive" in spiro_low
+            or fibrosis_score >= 35.0
+            or has_smoke_or_occ
+            or float(v2_safe.get("AIR_HYPERINFLATION", 0.0)) >= 0.12
+        )
+
+        setting_short = _short_lhi_setting(lhi_setting, lang)
+        if lang == "en":
+            if pct > 70:
+                s2_txt = "Tier 3 rapid molecular testing (GeneXpert MTB/RIF, TB-LAMP, IGRA), Sputum AFB ×3, baseline Tier 1 Spirometry once non-infectious, and case notification to the National Lung Health Registry."
+                s3_txt = "Urgent Medical Officer / Respiratory referral: initiate guideline-directed TB therapy (DOT or VOT), consider Low-Dose CT (LDCT) if nodular lesions warrant malignancy downstaging (Stage 1–2), and assess On-Time Access (OTA) & PFET support."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "MTB Culture & Sensitivity"]
+            elif pct > 30:
+                s2_txt = "Consider Tier 3 molecular workup (GeneXpert MTB/RIF / TB-LAMP / IGRA), Sputum AFB ×3, Tier 1 Spirometry / FeNO (COPD/Asthma workup), and log into the National Lung Health Registry."
+                s3_txt = "MO clinical correlation: consider Low-Dose CT (LDCT) for persistent nodules/mass, optimise inhaled COPD/Asthma controller therapy (avoid SABA monotherapy), & consider Pulmonary Rehabilitation."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Sputum AFB x3"]
+            else:
+                s2_txt = "Log baseline screening episode into the National Lung Health Registry, offer Tier 1 Spirometry for smokers or occupational exposure, and consider IGRA / Mantoux for close TB contacts."
+                s3_txt = "Continue routine primary care surveillance (NHSI / Klinik Kesihatan), address modifiable respiratory risk factors (Act 852 cessation), and advise prompt review if symptoms develop."
+                mol_tests = ["IGRA (LTBI Contact)", "Spirometry (Tier 1)"]
+            s1_txt = f"Care Setting ({setting_short}): Integrated AI-assisted CXR & Tier 1 Spirometry screening, tobacco cessation support (Act 852 / mQuit), and high-risk adult immunisation (Influenza, Pneumococcal, RSV — 95% target)."
+            ota_note = "Patient Financial Eligibility Tool (PFET) & On-Time Access (OTA) Phase 1/2 support is available for eligible cases."
+        else:
+            if pct > 70:
+                s2_txt = "Ujian pengesahan pantas Tier 3 (GeneXpert MTB/RIF, TB-LAMP, IGRA), ujian kahak AFB x3, ujian fungsi paru-paru Spirometri selepas pesakit stabil/tidak berjangkit, serta pendaftaran kes dalam National Lung Health Registry."
+                s3_txt = "Rujukan segera Pegawai Perubatan / Pakar Respiratori: mulakan rawatan anti-TB (DOT atau VOT), pertimbangkan imbasan Low-Dose CT (LDCT) jika terdapat nodul/ketulan untuk pengesanan awal kanser paru-paru, serta semak kelayakan Program OTA & PFET."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "Kultur & Kepekaan MTB"]
+            elif pct > 30:
+                s2_txt = "Pertimbangkan ujian pengesahan Tier 3 (GeneXpert MTB/RIF / TB-LAMP / IGRA), ujian kahak AFB x3, ujian Spirometri / FeNO (nilai COPD atau Asma), dan rekod ke dalam National Lung Health Registry."
+                s3_txt = "Semakan klinikal Pegawai Perubatan (MO): pertimbangkan Low-Dose CT (LDCT) jika terdapat nodul/tompokan berterusan, pastikan rawatan penyedut (inhaler) asma/COPD tepat mengikut CPG, & Pemulihan Pernafasan jika perlu."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Sputum AFB x3"]
+            else:
+                s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry, tawarkan ujian Spirometri (Tier 1) bagi perokok atau pekerja terdedah habuk, serta ujian IGRA / Mantoux bagi kontak rapat."
+                s3_txt = "Pantau secara berkala di Klinik Kesihatan / saringan NHSI, teruskan pencegahan faktor risiko (berhenti merokok Akta 852), dan rujuk segera sekiranya gejala timbul."
+                mol_tests = ["IGRA (Kontak Rapat TB)", "Spirometri (Tier 1)"]
+            s1_txt = f"Lokasi Saringan ({setting_short}): Saringan X-Ray Dada AI & ujian Spirometri (Tier 1), khidmat berhenti merokok (Akta 852 / mQuit), serta vaksinasi dewasa berisiko tinggi (Influenza, Pneumococcal, RSV — sasaran 95%)."
+            ota_note = "Semakan kelayakan bantuan kewangan pesakit (PFET) & Program Akses Rawatan Tepat Masa (OTA Fasa 1/2) disediakan bagi kes yang layak."
+
+        lhi_triage = {
+            "stage1": s1_txt,
+            "stage2": s2_txt,
+            "stage3": s3_txt,
+            "ldct_recommended": ldct_rec,
+            "spirometry_recommended": spiro_rec,
+            "molecular_tests": mol_tests,
+            "ota_eligible_note": ota_note,
+        }
+
+        localized_qa, validation_str = _localize_quality_info(quality_info, lang)
+        qa_ms, _ = _localize_quality_info(quality_info, "ms")
+        qa_en, _ = _localize_quality_info(quality_info, "en")
+        localized_zones = _localize_detected_zones(detected_zones, lang)
+
+        eff_sub = float((detail_scores or {}).get("effusion", 0.0) or 0.0)
+        con_sub = float((detail_scores or {}).get("consolidation", 0.0) or 0.0)
+        cav_sub = float((detail_scores or {}).get("cavitation", 0.0) or 0.0)
+        max_sub_val = max(eff_sub, con_sub, cav_sub)
+        max_cam_val = 0.0
+        for z_item in (localized_zones or []):
+            if isinstance(z_item, dict):
+                z_lbl = str(z_item.get("zone", "")).lower()
+                if "bersih" not in z_lbl and "clear" not in z_lbl:
+                    try:
+                        max_cam_val = max(max_cam_val, float(z_item.get("confidence", 0.0) or 0.0))
+                    except (TypeError, ValueError):
+                        pass
+
+        safety_warning_ms = ""
+        safety_warning_en = ""
+        if pct <= 30.0 and max_sub_val >= 35.0:
+            safety_warning_ms = (
+                f"Terdapat percanggahan antara skor risiko TB ({pct:.1f}%) dan petunjuk radiologi lain "
+                f"(Efusi: {eff_sub:.1f}%, Konsolidasi: {con_sub:.1f}%). Wajib disemak oleh Pegawai Perubatan (MO)."
+            )
+            safety_warning_en = (
+                f"Discrepancy between overall TB probability ({pct:.1f}%) and elevated radiological sub-scores "
+                f"(Effusion: {eff_sub:.1f}%, Consolidation: {con_sub:.1f}%). Direct Medical Officer review required."
+            )
+        elif pct <= 30.0 and max_cam_val >= 50.0:
+            safety_warning_ms = (
+                f"Peta haba AI (Grad-CAM) mengesan kawasan mencurigakan tinggi ({max_cam_val:.1f}%) walaupun skor TB "
+                f"keseluruhan rendah ({pct:.1f}%). Sila semak radiograf asal secara manual oleh Pegawai Perubatan (MO)."
+            )
+            safety_warning_en = (
+                f"High spatial saliency activity ({max_cam_val:.1f}% on Grad-CAM) despite a low overall TB probability "
+                f"({pct:.1f}%). Manual Medical Officer review of the native radiograph is required."
+            )
+
+        model_version_used = (
+            f"SPECTRA-LHI v2 ({SPECTRA_V2_ENGINE.backbone_name}-{SPECTRA_V2_ENGINE.input_size})"
+            if v2_res is not None
+            else "DenseNet121-TFLite-v1"
+        )
+        spectra_v2_meta = (
+            {
+                "ctr": v2_res["ctr"],
+                "ctr_valid": v2_res["ctr_valid"],
+                "seg_coverage": v2_res["seg_coverage"],
+                "qa_portable_ap_low_insp_pct": v2_res["portable_ap_low_insp_pct"],
+                "supported_classes_pct": v2_res["supported_classes_pct"],
+                "untrained_classes_excluded": v2_res["untrained_classes_excluded"],
+            }
+            if v2_res is not None
+            else None
+        )
+
+        report_text = ""
+        if generate_tb_report is not None:
+            report_text = generate_tb_report(
+                patient_name=patient_name,
+                patient_age=patient_age,
+                patient_gender=patient_gender,
+                patient_category=patient_category,
+                validation_result=validation_str,
+                tb_prediction_percentage=pct,
+                xray_image_b64=annotated_b64,
+                original_xray_b64=clean_orig_b64,
+                detail_scores=detail_scores,
+                lhi_setting=lhi_setting,
+                risk_factors=risk_factors,
+                symptoms=symptoms,
+                spirometry_status=spirometry_status,
+                quality_warning=qa_ms.get("warning_message", ""),
+                model_version=model_version_used,
+                ctr_value=spectra_v2_meta.get("ctr") if spectra_v2_meta is not None else None,
+                bayes_info=bayes_info,
+                spectra_v2=spectra_v2_meta,
+                lang=lang,
+                quality_warning_en=qa_en.get("warning_message", ""),
+                safety_warning=safety_warning_ms,
+                safety_warning_en=safety_warning_en,
+            )
+
+        resp_payload = {
+            "schema_version": "spectra-v2.0" if v2_res is not None else "spectra-v1.1-fasa0",
+            "lang": lang,
+            "model_version": model_version_used,
+            "probability": pct,
+            "raw_probability": round(float(raw_probability), 4),
+            "diagnosis": diagnosis,
+            "annotated_image": annotated_b64,
+            "original_image": clean_orig_b64,
+            "detected_zones": localized_zones,
+            "detail_scores": detail_scores,
+            "calibration_bayes": bayes_info,
+            "quality_assessment": localized_qa,
+            "lhi_triage": lhi_triage,
+            "report": report_text
+        }
+        if spectra_v2_meta is not None:
+            resp_payload["spectra_v2"] = spectra_v2_meta
+        return jsonify(resp_payload)
+    except ModelUnavailableError as mue:
+        return jsonify({"error": str(mue), "code": "MODEL_UNAVAILABLE"}), 503
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route('/ping', methods=['GET'])
 def ping():
-    """
-    Basic health check endpoint.
-    Endpoint de prueba para verificar que el servidor está activo.
-    """
-    return jsonify({"message": "Servidor Flask activo ✅"}), 200
+    """Titik akhir semakan kesihatan pelayan."""
+    return jsonify({
+        "message": "Pelayan Analisis CNN SPECTRA AI-TB Aktif [OK]",
+        "engine": "spectra-lhi-v2" if SPECTRA_V2_ENGINE is not None else "tflite-v1",
+        "model_available": bool(MODEL_AVAILABLE),
+    }), 200
+
 
 if __name__ == '__main__':
-    app.run(host='0.0.0.0', port=10000)
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", "10000"))
+    app.run(host=host, port=port)

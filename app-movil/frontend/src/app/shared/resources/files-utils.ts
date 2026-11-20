@@ -1,4 +1,3 @@
-// file-utils.ts
 export interface ValidateXrayResponse {
   is_xray: boolean;
   score: number;
@@ -19,7 +18,7 @@ export function isDicomFile(file: File): boolean {
   );
 }
 
-// Convierte ArrayBuffer -> base64 (en chunks para evitar overflow)
+// Menukar ArrayBuffer kepada Base64 secara berperingkat untuk mengelakkan limpahan memori
 export function arrayBufferToBase64(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   const chunkSize = 0x8000; // 32KB
@@ -31,7 +30,7 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(binary);
 }
 
-// Lee un File como ArrayBuffer (para DICOM)
+// Membaca fail sebagai ArrayBuffer (untuk fail DICOM)
 export function readAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();
@@ -41,7 +40,7 @@ export function readAsArrayBuffer(file: File): Promise<ArrayBuffer> {
   });
 }
 
-// Lee un File como DataURL (para imágenes)
+// Membaca fail sebagai DataURL (untuk imej raster)
 export function readAsDataURL(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const fr = new FileReader();

@@ -1,57 +1,144 @@
-<ion-toolbar>
+<!-- ============================================================
+  SPECTRA AI-TB | Modal Pembantu Klinikal AI
+  Sokongan Keputusan Klinikal KKM
+============================================================ -->
+
+<!-- ── Pengepala Modal ── -->
+<ion-toolbar class="sp-chat-toolbar">
   <ion-buttons slot="start">
-    <ion-button (click)="closeModal()">
+    <button type="button" class="sp-chat-close" (click)="closeModal()" [attr.aria-label]="t('Tutup', 'Close')">
       <ion-icon name="close-outline"></ion-icon>
-    </ion-button>
+    </button>
   </ion-buttons>
-  <ion-title>Recomendaciones AI</ion-title>
+
+  <div class="sp-chat-header-info">
+    <div class="sp-chat-header-title">
+      <ion-icon name="sparkles-outline"></ion-icon>
+      {{ t('Pembantu Klinikal AI', 'AI Clinical Assistant') }}
+    </div>
+    <div class="sp-chat-header-prob"
+         [class.sp-prob--high]="tbProbability > 70"
+         [class.sp-prob--medium]="tbProbability > 30 && tbProbability <= 70"
+         [class.sp-prob--low]="tbProbability <= 30">
+      {{ t('Skor Tibi:', 'TB Score:') }} {{ tbProbability }}%
+    </div>
+  </div>
+
+  <ion-buttons slot="end" style="gap: 6px;">
+    <div class="sp-lang-switch sp-lang-switch--compact" role="group" [attr.aria-label]="t('Pilih Bahasa', 'Select Language')">
+      <button type="button" class="sp-lang-btn" [class.is-active]="currentLang === 'ms'" (click)="setLanguage('ms')">BM</button>
+      <button type="button" class="sp-lang-btn" [class.is-active]="currentLang === 'en'" (click)="setLanguage('en')">EN</button>
+    </div>
+    <button
+      type="button"
+      class="sp-chat-reset-btn"
+      (click)="resetChatConversation()"
+      [title]="t('Mulakan semula perbualan klinikal', 'Reset clinical chat')"
+    >
+      <ion-icon name="refresh-outline"></ion-icon>
+      <span>{{ t('Mula Semula', 'Reset') }}</span>
+    </button>
+  </ion-buttons>
 </ion-toolbar>
 
-<ion-content>
-  <div class="chat-header">
-    <div class="preview-wrap image-preview">
-      <ng-container *ngIf="imagePreview; else noPreview">
-        <img [src]="imagePreview" alt="X-ray preview" class="preview-img" />
-      </ng-container>
-      <ng-template #noPreview>
-        <div class="no-preview">
-          Preview no disponible
-          <div *ngIf="isDicom && fileName">
-            Archivo DICOM: <strong>{{ fileName }}</strong>
-          </div>
-        </div>
-      </ng-template>
+<!-- ── Jalur Pratonton X-Ray & Telemetri v2 ── -->
+<div class="sp-chat-preview-strip" *ngIf="imagePreview">
+  <img [src]="imagePreview" [alt]="t('Pratonton X-Ray Dada', 'Chest X-Ray Preview')" class="sp-chat-preview-thumb" />
+  <div class="sp-chat-preview-meta">
+    <div class="sp-chat-preview-top">
+      <span class="sp-chat-preview-label">{{ t('X-Ray Dada (CXR)', 'Chest Radiograph (CXR)') }}</span>
+      <span class="sp-chat-tel-badge" *ngIf="modelVersionLabel">{{ modelVersionLabel }}</span>
     </div>
-
-    <div class="prob-summary">
-      <strong>Probabilidad de TB:</strong> {{ tbProbability }}%
+    <span class="sp-chat-preview-prob"
+          [class.high]="tbProbability > 70"
+          [class.medium]="tbProbability > 30 && tbProbability <= 70"
+          [class.low]="tbProbability <= 30">
+      {{ t('Skor Kebarangkalian Tibi:', 'TB Triage Probability:') }} <strong>{{ tbProbability }}%</strong>
+    </span>
+    <div class="sp-chat-preview-badges" *ngIf="ctrDisplay || bayesPpvDisplay">
+      <span class="sp-chat-tel-pill" [class.elevated]="ctrElevated" *ngIf="ctrDisplay">
+        <ion-icon name="heart-outline"></ion-icon>
+        CTR {{ ctrDisplay }}
+      </span>
+      <span class="sp-chat-tel-pill bayes" *ngIf="bayesPpvDisplay">
+        <ion-icon name="shield-checkmark-outline"></ion-icon>
+        {{ t('PPV Bayes', 'Bayes PPV') }} {{ bayesPpvDisplay }}
+      </span>
     </div>
   </div>
+</div>
+<div class="sp-chat-no-preview" *ngIf="!imagePreview && isDicom && fileName">
+  <ion-icon name="document-outline"></ion-icon>
+  <span>{{ t('Fail DICOM:', 'DICOM File:') }} <strong>{{ fileName }}</strong></span>
+</div>
 
-  <!-- Lista de mensajes -->
-  <div class="chat-messages" aria-live="polite" aria-atomic="false">
+<!-- ── Kandungan Perbualan ── -->
+<ion-content class="sp-chat-content">
+  <div class="sp-chat-messages" aria-live="polite" aria-atomic="false">
+
     <div
       *ngFor="let msg of chatMessages"
-      [ngClass]="{ 'user-msg': msg.isUser, 'ai-msg': !msg.isUser }"
-      class="chat-bubble"
+      class="sp-bubble-wrap"
+      [class.sp-bubble-wrap--user]="msg.isUser"
+      [class.sp-bubble-wrap--ai]="!msg.isUser"
     >
-      <!-- Render progresivo: usamos renderedText y tu pipe markdownFormat -->
-      <div [innerHTML]="msg.renderedText | markdownFormat"></div>
+      <!-- Ikon Pembantu AI -->
+      <div class="sp-avatar" *ngIf="!msg.isUser">
+        <ion-icon name="hardware-chip-outline"></ion-icon>
+      </div>
 
-      <!-- Cursor/parpadeo mientras tipea -->
-      <span *ngIf="msg.isTyping" class="caret" aria-hidden="true"></span>
+      <!-- Gelembung Mesej -->
+      <div class="sp-bubble" [class.sp-bubble--user]="msg.isUser" [class.sp-bubble--ai]="!msg.isUser">
+        <div [innerHTML]="msg.renderedText | markdownFormat"></div>
+        <span *ngIf="msg.isTyping" class="sp-caret" aria-hidden="true"></span>
+        <div class="sp-bubble-actions" *ngIf="!msg.isUser && !msg.isTyping && msg.text">
+          <button
+            type="button"
+            class="sp-chat-copy-btn"
+            (click)="copyMessage(msg.text)"
+            [title]="t('Salin cadangan klinikal', 'Copy clinical recommendation')"
+          >
+            <ion-icon name="copy-outline"></ion-icon>
+            <span>{{ t('Salin Nota', 'Copy Note') }}</span>
+          </button>
+        </div>
+      </div>
     </div>
-  </div>
 
-  <!-- Input -->
-  <ion-item lines="none" class="chat-input">
-    <ion-input
-      [(ngModel)]="currentMessage"
-      placeholder="Escribe tu pregunta..."
-      (keydown.enter)="sendMessage()"
-    ></ion-input>
-    <ion-button fill="clear" (click)="sendMessage()" [disabled]="!currentMessage">
-      <ion-icon name="send"></ion-icon>
-    </ion-button>
-  </ion-item>
+  </div>
 </ion-content>
+
+<!-- ── Bar Input Soalan ── -->
+<div class="sp-chat-input-bar">
+  <div class="sp-chat-quick-chips">
+    <button
+      type="button"
+      class="sp-chat-quick-chip"
+      *ngFor="let qp of quickPrompts"
+      (click)="askQuickPrompt(qp)"
+    >
+      {{ qp }}
+    </button>
+  </div>
+  <div class="sp-chat-input-wrap">
+    <ion-input
+      class="sp-chat-input"
+      [(ngModel)]="currentMessage"
+      [placeholder]="t('Taip soalan klinikal anda di sini...', 'Enter your clinical question here...')"
+      (keydown.enter)="sendMessage()"
+      [attr.aria-label]="t('Soalan klinikal anda', 'Your clinical question')"
+    ></ion-input>
+    <button
+      class="sp-send-btn"
+      (click)="sendMessage()"
+      [disabled]="!currentMessage"
+      [class.sp-send-btn--active]="currentMessage"
+      [attr.aria-label]="t('Hantar', 'Send')"
+    >
+      <ion-icon name="send"></ion-icon>
+    </button>
+  </div>
+  <p class="sp-chat-disclaimer">
+    {{ t('Jawapan AI ini hanyalah panduan sokongan awal. Sila rujuk Pegawai Perubatan (MO) untuk pengesahan muktamad.', 'AI responses are for clinical decision support only. Formal review by a qualified Medical Officer remains mandatory.') }}
+  </p>
+</div>
