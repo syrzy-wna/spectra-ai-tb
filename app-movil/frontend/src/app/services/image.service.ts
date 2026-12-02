@@ -55,9 +55,32 @@ export interface SpectraV2SegCoverage {
   heart: number;
 }
 
+export interface SafetyBanner {
+  rule_id: string;
+  severity: 'EMERGENCY' | 'SAFETY_REVIEW' | string;
+  title_ms: string;
+  title_en: string;
+  text_ms: string;
+  text_en: string;
+}
+
 export interface SpectraV2Telemetry {
   ctr: number | null;
   ctr_valid: boolean;
+  ctr_reason?: string;
+  primary_risk_driver?: 'tb' | 'non_tb_effusion' | string;
+  non_tb_safety_net?: boolean;
+  non_tb_safety_reasons?: string[];
+  triggered_rules?: string[];
+  safety_banners?: SafetyBanner[];
+  mass_anatomical_compartment?: 'MEDIASTINAL_HILAR' | 'PARENCHYMAL' | string;
+  right_effusion_pct?: number;
+  left_effusion_pct?: number;
+  hemithorax_asymmetry_detected?: boolean;
+  hemithorax_asymmetry_pct?: number;
+  hyperinflation_flag?: boolean;
+  hyperinflation_pct?: number;
+  v2_effusion_side?: string;
   seg_coverage: SpectraV2SegCoverage;
   qa_portable_ap_low_insp_pct: number;
   supported_classes_pct: { [key: string]: number };
@@ -69,6 +92,7 @@ export interface AnalyzeResponse {
   schema_version?: string;
   lang?: 'ms' | 'en';
   model_version?: string;
+  ref_id?: string;
   probability: number;         // Nilai peratusan 0–100 (1 titik perpuluhan)
   raw_probability?: number;    // Kebarangkalian sigmoid mentah [0..1]
   diagnosis: string;
@@ -83,6 +107,9 @@ export interface AnalyzeResponse {
   spectra_v2?: SpectraV2Telemetry | null;
   quality_assessment?: QualityAssessment;
   lhi_triage?: LhiTriage;
+  triggered_rules?: string[];
+  safety_banners?: SafetyBanner[];
+  cdss_disclaimer?: string;
 }
 
 /**

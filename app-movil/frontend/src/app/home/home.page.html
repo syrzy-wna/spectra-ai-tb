@@ -145,8 +145,20 @@
             class="sp-user-badge__avatar"
           />
           <span *ngIf="!currentUser.avatar_url" class="sp-user-badge__initials">{{ getUserInitials() }}</span>
-          <span class="sp-user-badge__name">{{ getUserShortName() }}</span>
+          <span class="sp-user-badge__name">{{ currentUser.email || getUserShortName() }}</span>
           <ion-icon name="chevron-down-outline" style="font-size:0.75rem;flex-shrink:0;"></ion-icon>
+        </button>
+
+        <button
+          type="button"
+          class="sp-signout-btn"
+          *ngIf="currentUser"
+          (click)="signOutUser()"
+          [attr.aria-label]="t('Log Keluar', 'Sign Out')"
+          [title]="t('Log Keluar daripada sesi anda', 'Sign out of your session')"
+        >
+          <ion-icon name="log-out-outline"></ion-icon>
+          <span>{{ t('Log Keluar', 'Sign Out') }}</span>
         </button>
 
         <button type="button" class="sp-header-reset-btn" *ngIf="hasSelectedImage || showResults" (click)="resetPage()">
@@ -346,8 +358,8 @@
       <div class="sp-disclaimer" role="note">
         <ion-icon name="shield-checkmark-outline"></ion-icon>
         <span>
-          <strong>{{ t('Nota Klinikal:', 'Clinical Note:') }}</strong>
-          {{ t('Sistem sokongan keputusan (CDSS) ini membantu saringan awal sahaja dan tidak menggantikan keputusan atau diagnosis rasmi Pegawai Perubatan (MO).', 'This AI Clinical Decision Support System (CDSS) assists rapid triage only and does not replace formal diagnosis by a Medical Officer.') }}
+          <strong>{{ t('Nota Klinikal (CDSS):', 'Clinical Note (CDSS):') }}</strong>
+          {{ currentLang === 'en' ? cdssDisclaimerEn : cdssDisclaimerMs }}
         </span>
       </div>
 
@@ -411,7 +423,7 @@
               </div>
               <div class="sp-scan-overlay__steps">
                 <span [class.active]="analysisPhase >= 1" [class.done]="analysisPhase > 1">{{ t('1. Semakan Imej', '1. CXR QA Check') }}</span>
-                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. Diagnosis v2') }}</span>
+                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. AI Triage v2.1.1') }}</span>
               </div>
             </div>
           </div>
@@ -430,6 +442,10 @@
         </button>
         <p class="sp-preview-card__hint">
           {{ t('Klik butang di atas untuk terus menganalisis, atau lengkapkan maklumat pesakit di sebelah.', 'Click above to start triage immediately, or complete patient details on the right.') }}
+        </p>
+        <p class="sp-preview-card__hint" *ngIf="!currentUser" style="margin-top:4px;color:#005bac;font-weight:600;">
+          <ion-icon name="lock-closed-outline" style="vertical-align:middle;margin-right:4px;"></ion-icon>
+          {{ t('Sila log masuk menggunakan akaun Google untuk meneruskan analisis X-Ray AI (imej & maklumat anda kekal disimpan).', 'Please sign in with your Google account to run AI X-Ray analysis (your uploaded CXR & form stay saved).') }}
         </p>
       </div>
 
@@ -614,8 +630,24 @@
         </div>
       </div>
 
-      <!-- Amaran Semakan Keselamatan Klinikal -->
-      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="failSafeDiscrepancyReason" role="alert">
+      <!-- Amaran Keselamatan Klinikal Deterministik (100% Sama Seperti PDF — BS-3) -->
+      <div
+        class="sp-artifact-banner sp-artifact-banner--critical"
+        *ngFor="let b of safetyBanners"
+        [attr.data-rule-id]="b.rule_id"
+        role="alert"
+      >
+        <div class="sp-artifact-banner__icon">
+          <ion-icon name="warning-outline"></ion-icon>
+        </div>
+        <div class="sp-artifact-banner__body">
+          <h4>[{{ b.rule_id }}] {{ currentLang === 'en' ? b.title_en : b.title_ms }}</h4>
+          <p>{{ currentLang === 'en' ? b.text_en : b.text_ms }}</p>
+        </div>
+      </div>
+
+      <!-- Amaran Semakan Keselamatan Klinikal Tambahan (Jika Tiada Banner Enjin) -->
+      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="safetyBanners.length === 0 && failSafeDiscrepancyReason" role="alert">
         <div class="sp-artifact-banner__icon">
           <ion-icon name="warning-outline"></ion-icon>
         </div>
@@ -820,12 +852,26 @@
                           ? t('Risiko Tinggi Tibi Paru-paru (PTB) Aktif', 'High Probability of Active Pulmonary TB')
                           : tbProbability > 30
                             ? t('Risiko Sederhana Kelainan X-Ray Dada', 'Indeterminate / Moderate Probability CXR Finding')
-                            : t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB')
+                            : isNonTbSafetyNetTriggered()
+                              ? t('Perubahan Radiologi Bukan-TB Dikesan — Semakan MO Diperlukan', 'Non-TB Radiographic Change Detected — MO Review Required')
+                              : isHyperinflationFlagged()
+                                ? t('Tanda Hiperinflasi / COPD Dikesan — Semakan MO & Spirometri', 'Hyperinflation / COPD Signal Detected — MO & Spirometry Review')
+                                : t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB')
                   }}
                 </h2>
               </div>
               <span class="sp-risk-tag" [ngClass]="getRiskClass(tbProbability)">
-                {{ tbProbability > 70 ? t('Risiko Tinggi', 'High Risk') : tbProbability > 30 ? t('Risiko Sederhana', 'Moderate Risk') : t('Risiko Rendah / Normal', 'Low Risk / Normal') }}
+                {{
+                  tbProbability > 70
+                    ? t('Risiko Tinggi', 'High Risk')
+                    : tbProbability > 30
+                      ? t('Risiko Sederhana', 'Moderate Risk')
+                      : isNonTbSafetyNetTriggered()
+                        ? t('Semakan MO (Bukan-TB)', 'MO Review (Non-TB)')
+                        : isHyperinflationFlagged()
+                          ? t('Semakan MO (Saluran Udara)', 'MO Review (Airway)')
+                          : t('Risiko Rendah / Normal', 'Low Risk / Normal')
+                }}
               </span>
             </div>
 
@@ -859,9 +905,15 @@
               </div>
               <div class="sp-bio-chip sp-bio-chip--engine">
                 <span class="sp-bio-chip__label">{{ t('Versi Model AI', 'AI Engine & Scope') }}</span>
-                <strong class="sp-bio-chip__val">{{ modelVersion ? (modelVersion.includes('v2') || modelVersion.includes('ConvNeXt') ? 'LHI v2' : 'Legacy v1') : 'AI Ready' }}</strong>
+                <strong class="sp-bio-chip__val">{{ modelVersion ? (modelVersion.includes('v2.1.1') ? 'LHI v2.1.1' : (modelVersion.includes('v2') || modelVersion.includes('ConvNeXt') ? 'LHI v2' : 'Legacy v1')) : 'v2.1.1 Ready' }}</strong>
                 <span class="sp-bio-chip__sub">{{ detectedZones.length }} {{ t('Zon / Rekod', 'Zones / Items') }}</span>
               </div>
+            </div>
+
+            <!-- Penafian Kekal CDSS pada Skrin Keputusan (DM-3) -->
+            <div class="sp-disclaimer" role="note" style="margin: 8px 0;">
+              <ion-icon name="shield-checkmark-outline"></ion-icon>
+              <span>{{ currentLang === 'en' ? cdssDisclaimerEn : cdssDisclaimerMs }}</span>
             </div>
 
             <!-- Kotak Cadangan Klinikal Bersepadu -->
@@ -891,7 +943,6 @@
               >
                 <ion-icon name="document-text-outline"></ion-icon>
                 <span>{{ t('Buka & Cetak Laporan Rasmi (PDF)', 'View & Print Official Clinical Report (PDF)') }}</span>
-                <ion-icon class="sp-btn-lock-tag" *ngIf="!currentUser || isReportLocked" name="lock-closed-outline"></ion-icon>
               </button>
               <button
                 type="button"
@@ -934,20 +985,11 @@
             </div>
 
             <div
-              class="sp-auth-hint"
-              [class.sp-auth-hint--verified]="!!currentUser && !isReportLocked"
-              *ngIf="hasReportAvailable"
+              class="sp-auth-hint sp-auth-hint--verified"
+              *ngIf="hasReportAvailable && currentUser"
             >
-              <ion-icon [name]="currentUser ? 'checkmark-circle-outline' : 'lock-closed-outline'"></ion-icon>
-              <span *ngIf="!currentUser">
-                <ng-container *ngIf="currentLang !== 'en'; else authHintEn">
-                  <strong>Akses Laporan:</strong> Log masuk pantas (Google atau E-mel) diperlukan untuk membuka PDF, memuat turun atau berkongsi laporan analisa.
-                </ng-container>
-                <ng-template #authHintEn>
-                  <strong>Report Access:</strong> Quick sign-in (Google or Email) is required to view PDF, download, or share the clinical report.
-                </ng-template>
-              </span>
-              <span *ngIf="currentUser">
+              <ion-icon name="checkmark-circle-outline"></ion-icon>
+              <span>
                 <ng-container *ngIf="currentLang !== 'en'; else authVerifiedEn">
                   Sesi aktif: <strong>{{ currentUser.full_name || currentUser.email }}</strong>{{ currentUser.facility ? ' · ' + currentUser.facility : '' }} — sedia untuk cetak &amp; kongsi laporan.
                 </ng-container>
@@ -1011,7 +1053,7 @@
 
                 <div class="sp-metric-row">
                   <div class="sp-metric-row__top">
-                    <span class="sp-metric-row__name">{{ t('Bintik / Nodul Paru-paru', 'Pulmonary Nodules / Micronodules') }}</span>
+                    <span class="sp-metric-row__name">{{ t('Bintik / Nodul Paru-paru', 'Pulmonary Nodules / SPN') }} <small style="color:#92400e;font-weight:700;">[{{ t('EKSPERIMEN', 'EXPERIMENTAL') }}]</small></span>
                     <div class="sp-metric-row__right">
                       <span class="sp-metric-status" [ngClass]="getMetricStatusClass('nodules')">{{ getMetricStatusLabel('nodules') }}</span>
                       <span class="sp-metric-row__val">{{ getMetricScore('nodules') }}</span>
@@ -1020,6 +1062,7 @@
                   <div class="sp-metric-row__track">
                     <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('nodules')" [style.width.%]="getMetricNumeric('nodules')"></div>
                   </div>
+                  <p class="sp-tel-footnote" style="margin:3px 0 0;color:#92400e;">{{ currentLang === 'en' ? experimentalWarningEn : experimentalWarningMs }}</p>
                 </div>
 
                 <div class="sp-metric-row">
@@ -1176,10 +1219,14 @@
                 </div>
                 <div class="sp-lhi8-grid">
                   <div class="sp-lhi8-chip" *ngFor="let item of getSupportedPathologyList()" [ngClass]="item.statusClass">
-                    <span class="sp-lhi8-chip__name">{{ item.label }}</span>
+                    <span class="sp-lhi8-chip__name">{{ item.label }} <small *ngIf="item.isExperimental" style="color:#92400e;font-weight:700;">[{{ t('EKSPERIMEN', 'EXPERIMENTAL') }}]</small></span>
                     <strong class="sp-lhi8-chip__pct">{{ item.pct.toFixed(1) }}%</strong>
                   </div>
                 </div>
+                <p class="sp-tel-footnote" style="color:#92400e;margin-top:6px;">
+                  <strong>{{ t('Amaran Kelas Eksperimen (Pneumotoraks & Nodul SPN):', 'Experimental Classes Warning (Pneumothorax & SPN):') }}</strong>
+                  {{ currentLang === 'en' ? experimentalWarningEn : experimentalWarningMs }}
+                </p>
                 <p class="sp-tel-footnote" *ngIf="spectraV2?.untrained_classes_excluded?.length">
                   {{ t('Keadaan tidak dipaparkan (sampel latihan tidak mencukupi untuk elak andaian):', 'Classes withheld (training support < 15 cases to prevent hallucination):') }} {{ spectraV2!.untrained_classes_excluded!.join(', ') }}.
                 </p>
@@ -1198,6 +1245,10 @@
 <!-- ── Pengaki ── -->
 <ion-footer class="sp-footer">
   <div class="sp-footer__inner">
-    <span>{{ t('SPECTRA AI-TB · Saringan Bersepadu LHI Malaysia 2025–2030 · Unit Tibi & Kusta, PKD Kuala Nerus (KKM)', 'SPECTRA AI-TB · Integrated LHI Malaysia 2025–2030 · TB & Leprosy Control Unit, Kuala Nerus DHO (MOH)') }}</span>
+    <span class="sp-footer__org">{{ t('SPECTRA AI-TB · Saringan Bersepadu LHI Malaysia 2025–2030 · Unit Tibi & Kusta, PKD Kuala Nerus (KKM)', 'SPECTRA AI-TB · Integrated LHI Malaysia 2025–2030 · TB & Leprosy Control Unit, Kuala Nerus DHO (MOH)') }}</span>
+    <div class="sp-footer__dev">
+      <span class="sp-footer__quote">"Chance favors the prepared mind." — Louis Pasteur (1854) | SPECTRA AI TB LHI</span>
+      <span class="sp-footer__contact">For any technical issues, please contact dev: <a href="https://g.dev/syrzy" target="_blank" rel="noopener noreferrer">g.dev/syrzy</a></span>
+    </div>
   </div>
 </ion-footer>

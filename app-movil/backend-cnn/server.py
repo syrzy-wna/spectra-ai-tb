@@ -4,15 +4,49 @@ import numpy as np
 import base64
 from io import BytesIO
 import os
+import re
 import cv2
 import sys
 
 # Import report_generator dari direktori induk (atau direktori semasa jika dideploy secara berasingan)
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 try:
-    from report_generator import generate_tb_report
+    from report_generator import (
+        CDSS_DISCLAIMER_EN,
+        CDSS_DISCLAIMER_MS,
+        EffusionConsistencyError,
+        EXPERIMENTAL_WARNING_EN,
+        EXPERIMENTAL_WARNING_MS,
+        _generate_unique_ref_id,
+        evaluate_clinical_safety_rules,
+        generate_tb_report,
+        get_report_by_ref,
+    )
 except ImportError:
     generate_tb_report = None
+    evaluate_clinical_safety_rules = None
+    get_report_by_ref = None
+    _generate_unique_ref_id = None
+    EffusionConsistencyError = ValueError
+    CDSS_DISCLAIMER_MS = "SPECTRA ialah alat sokongan saringan (CDSS), bukan alat diagnostik. Keputusan klinikal muktamad ialah tanggungjawab Pegawai Perubatan yang menyemak."
+    CDSS_DISCLAIMER_EN = "SPECTRA is a clinical decision support screening tool (CDSS), not a diagnostic device. Final clinical decisions remain the responsibility of the reviewing Medical Officer."
+    EXPERIMENTAL_WARNING_MS = "EKSPERIMEN — sensitiviti belum terbukti; nilai rendah TIDAK menyingkirkan penyakit ini"
+    EXPERIMENTAL_WARNING_EN = "EXPERIMENTAL — sensitivity unproven; low values do NOT exclude this condition"
+
+try:
+    from auth_service import (
+        get_authenticated_user,
+        is_analyze_auth_enabled,
+        sanitize_audit_detail,
+    )
+    from auth_store import email_key, get_user_store, normalize_email
+except ImportError:
+    get_authenticated_user = None
+    is_analyze_auth_enabled = lambda: False  # noqa: E731
+    sanitize_audit_detail = lambda d: d  # noqa: E731
+    get_user_store = None
+    email_key = None
+    normalize_email = None
 
 # Sokongan fail DICOM
 import pydicom
@@ -65,11 +99,12 @@ if os.getenv("SPECTRA_USE_TFLITE", "0") != "1":
         SPECTRA_V2_ENGINE = SpectraV2Engine()
         MODEL_AVAILABLE = True
         print(
-            f"[OK] Model GPU SPECTRA-LHI v2 dimuatkan ({SPECTRA_V2_ENGINE.backbone_name} "
+            f"[OK] Enjin {SPECTRA_V2_ENGINE.model_display_name} dimuatkan "
+            f"(version={SPECTRA_V2_ENGINE.model_version}, {SPECTRA_V2_ENGINE.backbone_name} "
             f"{SPECTRA_V2_ENGINE.input_size}px di {SPECTRA_V2_ENGINE.device})"
         )
     except Exception as _v2_err:
-        print(f"[AMARAN] Enjin SPECTRA-LHI v2 tidak dapat dimuatkan ({_v2_err}); sandaran TFLite={MODEL_AVAILABLE}")
+        print(f"[AMARAN] Enjin SPECTRA-LHI v2/v2.1 tidak dapat dimuatkan ({_v2_err}); sandaran TFLite={MODEL_AVAILABLE}")
 
 
 # =========================
@@ -412,7 +447,13 @@ def _draw_corner_brackets(canvas: np.ndarray, x0: int, y0: int, x1: int, y1: int
     cv2.line(canvas, (x1, y1), (x1, y1 - cl), color, thickness, cv2.LINE_AA)
 
 
-def _assess_cxr_quality_and_artifacts(base_rgb: np.ndarray, y_apex: int, y_diaph: int, x_spine: int) -> dict:
+def _assess_cxr_quality_and_artifacts(
+    base_rgb: np.ndarray,
+    y_apex: int,
+    y_diaph: int,
+    x_spine: int,
+    thorax_mask_600: np.ndarray | None = None,
+) -> dict:
     """
     Menganalisis kualiti imej Chest X-Ray (CXR) dan mengesan kehadiran artifak perubatan luaran
     (seperti wayar / elektrod ECG, tiub perubatan, atau objek radiopak / Foreign Body)
@@ -438,8 +479,9 @@ def _assess_cxr_quality_and_artifacts(base_rgb: np.ndarray, y_apex: int, y_diaph
     xs_s = int(round((x_spine / float(max(1, bw_im))) * 600))
 
     mask_600 = np.zeros_like(th7, dtype=np.uint8)
-    mask_600[max(60, ya_s + 20):min(660, yd_s + 70), 60:540] = 255
-    mask_600[:, max(0, xs_s - 38):min(600, xs_s + 38)] = 0  # kecualikan tulang belakang tengah
+    mask_600[max(16, ya_s - 180):min(660, yd_s + 70), 60:540] = 255
+    if os.getenv("SPECTRA_LEGACY_ARTIFACT_QA", "0") == "1":
+        mask_600[:, max(0, xs_s - 38):min(600, xs_s + 38)] = 0  # kecualikan tulang belakang tengah
 
     roi_600 = cv2.bitwise_and(th7, th7, mask=mask_600)
     bw = (roi_600 > 28).astype(np.uint8) * 255
@@ -457,23 +499,59 @@ def _assess_cxr_quality_and_artifacts(base_rgb: np.ndarray, y_apex: int, y_diaph
         diag = (w_b * w_b + h_b * h_b) ** 0.5
         fill_ratio = area / float(max(1, w_b * h_b))
         aspect = max(w_b, h_b) / float(max(1, min(w_b, h_b)))
-        # Kesan kabel/wayar ECG menegak, melintang, atau melengkung nipis sambil elak pinggir tulang rusuk
+        # Kesan kabel/wayar ECG menegak, tiub tengah, atau klip logam sambil elak pinggir tulang rusuk
         if diag < 34.0 or area < 28 or fill_ratio >= 0.36:
             continue
 
         # Penapis kontras sebenar: tepi korteks rusuk/klavikel pada CXR bersih mempunyai top-hat mentah rendah,
-        # manakala wayar/elektrod/perentak logam mempunyai kontras tinggi. (SPECTRA_LEGACY_ARTIFACT_QA=1 = tingkah laku lama)
+        # manakala wayar/tiub tengah/klip logam mempunyai kontras tinggi. (SPECTRA_LEGACY_ARTIFACT_QA=1 = tingkah laku lama)
         if os.getenv("SPECTRA_LEGACY_ARTIFACT_QA", "0") != "1":
             comp_m = (labels_cc == i)
             raw_p90 = float(np.percentile(th7_raw[comp_m], 90))
             raw_max = float(th7_raw[comp_m].max())
             clahe_max = float(th7[comp_m].max())
-            is_vertical_wire = (h_b >= int(w_b * 1.25)) and raw_p90 >= 32.0 and raw_max >= 42.0 and clahe_max >= 90.0
-            is_dense_hw = raw_p90 >= 44.0 and raw_max >= 65.0 and clahe_max >= 105.0 and area >= 150
-            if not (is_vertical_wire or is_dense_hw):
-                continue
-            is_long_cable = diag >= 58.0 and area >= 80 and fill_ratio < 0.36
-            is_med_lead = diag >= 34.0 and area >= 40 and fill_ratio < 0.32 and aspect >= 2.2
+            g_p90 = float(np.percentile(gray_600[comp_m], 90))
+            cx_b = x_b + 0.5 * w_b
+            in_midline = abs(cx_b - float(xs_s)) <= 38.0
+
+            if in_midline:
+                is_central_tube = (
+                    diag >= 75.0
+                    and h_b >= int(w_b * 1.4)
+                    and area >= 180
+                    and raw_p90 >= 44.0
+                    and raw_max >= 70.0
+                    and clahe_max >= 100.0
+                )
+                if not is_central_tube:
+                    continue
+                is_long_cable = True
+                is_med_lead = False
+            else:
+                # Singkirkan tulang klavikel / humerus bahu atas-luar (di atas garis apeks paru-paru)
+                y_end = y_b + h_b
+                if y_end <= max(40, ya_s + 15):
+                    continue
+                if thorax_mask_600 is not None and float(np.mean(thorax_mask_600[comp_m])) < 0.05 and y_end <= (ya_s + 45):
+                    continue
+                if w_b > int(h_b * 1.25):
+                    continue
+                is_vertical_wire = (h_b >= int(w_b * 1.25)) and raw_p90 >= 32.0 and raw_max >= 42.0 and clahe_max >= 90.0
+                is_dense_hw = raw_p90 >= 44.0 and raw_max >= 65.0 and clahe_max >= 105.0 and area >= 150
+                is_metal_clip = (
+                    w_b <= int(h_b * 1.35)
+                    and fill_ratio >= 0.22
+                    and raw_p90 >= 60.0
+                    and raw_max >= 78.0
+                    and clahe_max >= 115.0
+                    and g_p90 >= 185.0
+                    and area >= 180
+                    and diag >= 36.0
+                )
+                if not (is_vertical_wire or is_dense_hw or is_metal_clip):
+                    continue
+                is_long_cable = (diag >= 58.0 and area >= 80 and fill_ratio < 0.36) or is_metal_clip
+                is_med_lead = (diag >= 34.0 and area >= 40 and fill_ratio < 0.32 and aspect >= 2.2)
         else:
             is_long_cable = diag >= 58.0 and area >= 40 and fill_ratio < 0.36
             is_med_lead = diag >= 34.0 and area >= 28 and fill_ratio < 0.30 and aspect >= 2.2
@@ -954,10 +1032,10 @@ def _detect_basal_pleural_effusion(rgb: np.ndarray) -> dict:
     thorax_rgb, _, _ = _extract_thorax_roi(rgb)
     clean_rgb = _clean_radiograph_rgb(thorax_rgb)
     base = cv2.resize(clean_rgb, (600, 720), interpolation=cv2.INTER_AREA)
-    _, _, ya, yd, xs, _, _ = _segment_anatomical_lungs(base)
+    r_lung, l_lung, ya, yd, xs, _, _ = _segment_anatomical_lungs(base)
     g = cv2.cvtColor(base, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
 
-    # Gunakan tetingkap lateral luaran (di luar bayangan apeks jantung & payudara medial)
+    # Gunakan tetingkap lateral luaran di dalam topeng paru-paru tersegmentasi (elak abdomen bawah & payudara luaran)
     xs_clamped = max(240, min(360, int(xs)))
     r_lat0, r_lat1 = max(55, xs_clamped - 220), max(115, xs_clamped - 125)
     l_lat0, l_lat1 = min(485, xs_clamped + 125), min(545, xs_clamped + 220)
@@ -965,37 +1043,52 @@ def _detect_basal_pleural_effusion(rgb: np.ndarray) -> dict:
     l_med0, l_med1 = min(460, xs_clamped + 45), min(515, xs_clamped + 185)
 
     y_up0, y_up1 = max(110, int(ya + 40)), min(315, int(ya + 205))
-    y_lo0, y_lo1 = max(295, y_up1), min(545, int(yd + 5))
-    y_cp0, y_cp1 = max(y_lo0, int(yd - 110)), min(620, int(yd + 10))
+    y_lo0, y_lo1 = max(295, y_up1), min(545, int(yd - 10))
+    y_cp0, y_cp1 = max(y_lo0, int(yd - 110)), min(615, int(yd - 2))
 
-    if r_lat1 <= r_lat0 or l_lat1 <= l_lat0 or y_up1 <= y_up0 or y_lo1 <= y_lo0 or y_cp1 <= y_cp0:
+    if r_lat1 <= r_lat0 or l_lat1 <= l_lat0 or y_up1 <= y_up0 or y_lo1 <= y_up1 or y_cp1 <= y_cp0:
         return {"effusion_pct": 0.0, "consolidation_pct": 0.0, "side": "None"}
 
-    r_lat_up = float(g[y_up0:y_up1, r_lat0:r_lat1].mean())
-    l_lat_up = float(g[y_up0:y_up1, l_lat0:l_lat1].mean())
-    r_lat_lo = float(g[y_lo0:y_lo1, r_lat0:r_lat1].mean())
-    l_lat_lo = float(g[y_lo0:y_lo1, l_lat0:l_lat1].mean())
+    def _masked_vals(y0: int, y1: int, x0: int, x1: int, lung_m: np.ndarray) -> np.ndarray:
+        sub_m = lung_m[y0:y1, x0:x1]
+        sub_g = g[y0:y1, x0:x1]
+        if int(np.sum(sub_m)) >= 40:
+            return sub_g[sub_m]
+        return sub_g.ravel()
 
-    r_cp25 = float(np.percentile(g[y_cp0:y_cp1, r_lat0:r_lat1], 25))
-    l_cp25 = float(np.percentile(g[y_cp0:y_cp1, l_lat0:l_lat1], 25))
-    r_cp50 = float(np.percentile(g[y_cp0:y_cp1, r_lat0:r_lat1], 50))
-    l_cp50 = float(np.percentile(g[y_cp0:y_cp1, l_lat0:l_lat1], 50))
+    r_up_vals = _masked_vals(y_up0, y_up1, r_lat0, r_lat1, r_lung)
+    l_up_vals = _masked_vals(y_up0, y_up1, l_lat0, l_lat1, l_lung)
+    r_lo_vals = _masked_vals(y_lo0, y_lo1, r_lat0, r_lat1, r_lung)
+    l_lo_vals = _masked_vals(y_lo0, y_lo1, l_lat0, l_lat1, l_lung)
+    r_cp_vals = _masked_vals(y_cp0, y_cp1, r_lat0, r_lat1, r_lung)
+    l_cp_vals = _masked_vals(y_cp0, y_cp1, l_lat0, l_lat1, l_lung)
 
-    # Right Pleural Effusion: Wajib wujud kelegapan padat pada sudut kostofrenik luaran kanan
-    # (r_cp25 >= 0.48, r_lat_lo >= 0.56) & asimetri lateral ketara (>= 0.13) berbanding kiri
-    r_asym = max(0.0, (r_lat_lo - l_lat_lo) - 0.13) if (r_cp25 >= 0.48 and r_lat_lo >= 0.56) else 0.0
+    r_lat_up = float(np.mean(r_up_vals))
+    l_lat_up = float(np.mean(l_up_vals))
+    r_lat_lo = float(np.mean(r_lo_vals))
+    l_lat_lo = float(np.mean(l_lo_vals))
+
+    r_cp25 = float(np.percentile(r_cp_vals, 25))
+    l_cp25 = float(np.percentile(l_cp_vals, 25))
+    r_cp50 = float(np.percentile(r_cp_vals, 50))
+    l_cp50 = float(np.percentile(l_cp_vals, 50))
+
+    # Right Pleural Effusion: Wajib wujud kelegapan padat pada sudut kostofrenik kanan
+    # serta kecerunan graviti menegak (r_lat_lo - r_lat_up >= 0.10)
+    r_grad_ok = (r_lat_lo - r_lat_up) >= 0.10
+    r_asym = max(0.0, (r_lat_lo - l_lat_lo) - 0.13) if (r_cp25 >= 0.48 and r_lat_lo >= 0.56 and r_grad_ok) else 0.0
     r_cp_asym = max(0.0, (r_cp50 - l_cp50) - 0.14) if (r_cp25 >= 0.48 and r_asym > 0.0) else 0.0
-    r_rise = max(0.0, (r_lat_lo - r_lat_up) - 0.08) if r_asym > 0.0 else 0.0
+    r_rise = max(0.0, (r_lat_lo - r_lat_up) - 0.10) if r_asym > 0.0 else 0.0
     r_eff_idx = 2.6 * r_asym + 1.4 * r_cp_asym + 1.2 * r_rise
 
-    # Left Pleural Effusion: Garis dasar fisiologi kiri lebih tinggi akibat apeks LV / tisu lembut payudara;
-    # perlukan ambang asimetri lateral lebih ketat (>= 0.17) & obliterasi sudut kostofrenik luaran kiri
-    l_asym = max(0.0, (l_lat_lo - r_lat_lo) - 0.17) if (l_cp25 >= 0.50 and l_lat_lo >= 0.60) else 0.0
+    # Left Pleural Effusion: Kecerunan graviti menegak (l_lat_lo - l_lat_up >= 0.12) & asimetri >= 0.17
+    l_grad_ok = (l_lat_lo - l_lat_up) >= 0.12
+    l_asym = max(0.0, (l_lat_lo - r_lat_lo) - 0.17) if (l_cp25 >= 0.50 and l_lat_lo >= 0.60 and l_grad_ok) else 0.0
     l_cp_asym = max(0.0, (l_cp50 - r_cp50) - 0.18) if (l_cp25 >= 0.50 and l_asym > 0.0) else 0.0
-    l_rise = max(0.0, (l_lat_lo - l_lat_up) - 0.14) if l_asym > 0.0 else 0.0
+    l_rise = max(0.0, (l_lat_lo - l_lat_up) - 0.12) if l_asym > 0.0 else 0.0
     l_eff_idx = 2.6 * l_asym + 1.4 * l_cp_asym + 1.2 * l_rise
 
-    # Semakan Konservatif Efusi Bilateral (elakkan pembatalan silang apabila kedua-dua sudut kostofrenik penuh padat)
+    # Semakan Konservatif Efusi Bilateral
     bilat_eff_idx = 0.0
     if (
         r_cp25 >= 0.56 and l_cp25 >= 0.56
@@ -1006,7 +1099,7 @@ def _detect_basal_pleural_effusion(rgb: np.ndarray) -> dict:
         bilat_eff_idx = 2.4 * bilat_rise + 0.15
 
     eff_idx = max(r_eff_idx, l_eff_idx, bilat_eff_idx)
-    effusion_pct = float(np.clip(eff_idx * 235.0, 0.0, 95.0))
+    effusion_pct = float(100.0 * np.tanh(eff_idx * 1.45)) if eff_idx > 0.0 else 0.0
 
     r_up_m = float(g[y_up0:y_up1, r_med0:r_med1].mean())
     l_up_m = float(g[y_up0:y_up1, l_med0:l_med1].mean())
@@ -1240,6 +1333,26 @@ def _localize_quality_info(q_info: dict, lang: str) -> tuple[dict, str]:
     }, "Valid CXR — Suboptimal (External Artifacts Detected)"
 
 
+def _parse_age_years(val) -> float | None:
+    """Menguraikan umur pesakit (tahun/bulan/minggu/hari) kepada nilai angka tahun."""
+    s = str(val or "").strip().lower()
+    if not s or s in ("—", "-", "n/a", "tiada"):
+        return None
+    m = re.search(r"(\d+(?:\.\d+)?)", s)
+    if not m:
+        return None
+    num = float(m.group(1))
+    if num < 0:
+        return None
+    if any(tok in s for tok in ("hari", "day")):
+        return num / 365.0
+    if any(tok in s for tok in ("minggu", "week", "wk")):
+        return num / 52.0
+    if any(tok in s for tok in ("bulan", "bln", "month", "mo")) or re.search(r"\d\s*m\b", s):
+        return num / 12.0
+    return num
+
+
 def _localize_detected_zones(zones: list, lang: str) -> list:
     if not isinstance(zones, list):
         return zones
@@ -1290,6 +1403,17 @@ def analyze_image():
     memprosesnya dan mengembalikan kebarangkalian tuberkulosis serta laporan HTML.
     """
     try:
+        user_doc = None
+        if get_authenticated_user is not None and is_analyze_auth_enabled():
+            user_doc = get_authenticated_user(request)
+            if user_doc is None:
+                return jsonify({
+                    "ok": False,
+                    "code": "AUTH_REQUIRED",
+                    "error": "Sila log masuk menggunakan akaun Google untuk meneruskan analisis X-Ray AI.",
+                    "error_en": "Please sign in with your Google account to run AI X-Ray analysis.",
+                }), 401
+
         data = request.get_json(silent=True) or {}
         raw_lang = str(data.get('lang') or 'ms').strip().lower()
         lang = 'en' if raw_lang.startswith('en') else 'ms'
@@ -1300,7 +1424,7 @@ def analyze_image():
             return jsonify({"error": err_msg}), 400
 
         # Maklumat pesakit & profil LHI 2025-2030 pilihan daripada aplikasi
-        patient_name      = data.get('patient_name')      or ('Not Provided' if lang == 'en' else 'Tiada Maklumat')
+        patient_name      = data.get('patient_name')      or ('Not Provided' if lang == 'en' else 'Tidak Dinyatakan')
         patient_age       = data.get('patient_age')       or '—'
         patient_gender    = data.get('patient_gender')    or '—'
         patient_category  = data.get('patient_category')  or 'Contact Tracing'
@@ -1313,6 +1437,15 @@ def analyze_image():
         if not MODEL_AVAILABLE:
             raise ModelUnavailableError("Model SPECTRA AI-TB tidak tersedia. Inferens dibatalkan demi keselamatan pesakit.")
 
+        age_years = _parse_age_years(patient_age)
+        is_pediatric = bool(age_years is not None and age_years < 18.0)
+        is_young_child = bool(age_years is not None and age_years < 5.0)
+        has_smoke_or_occ = (not is_pediatric) and any(
+            any(tok in str(r).lower() for tok in ("merokok", "pekerjaan", "smok", "occupational", "tobacco"))
+            for r in risk_factors
+        )
+        has_symptoms = any(bool(str(s).strip()) for s in symptoms)
+
         v2_res = None
         if SPECTRA_V2_ENGINE is not None:
             _, clean_thorax_rgb, clean_full_rgb, crop_did, is_mon, basal_info = _prepare_v2_inputs(rgb)
@@ -1323,13 +1456,36 @@ def analyze_image():
             clean_orig_b64 = _rgb_to_png_data_url(base_rgb)
 
             _, _, y_apex, y_diaph, x_spine, _, _ = _segment_anatomical_lungs(base_rgb)
-            quality_info = _assess_cxr_quality_and_artifacts(base_rgb, y_apex, y_diaph, x_spine)
             v2_res = SPECTRA_V2_ENGINE.infer_probabilities(
                 clean_thorax_rgb,
                 clean_full_rgb=clean_full_rgb,
                 crop_did=crop_did,
                 is_monitor_photo=is_mon,
                 basal_eff_pct=float(basal_info.get("effusion_pct", 0.0)),
+                patient_age_years=age_years,
+                has_smoke_or_occ=has_smoke_or_occ,
+                has_symptoms=has_symptoms,
+            )
+
+            # Bina topeng toraks 600x720 yang dinyahpad daripada segmen U-Net bagi menyaring artifak luar bahu
+            seg_raw = v2_res.get("seg_probs")
+            thorax_mask_600 = None
+            if seg_raw is not None and len(seg_raw) >= 3:
+                uni96 = ((seg_raw[0] >= 0.45) | (seg_raw[1] >= 0.45) | (seg_raw[2] >= 0.45)).astype(np.uint8)
+                if np.any(uni96):
+                    in_sz = int(SPECTRA_V2_ENGINE.input_size)
+                    sc = float(in_sz) / float(max(orig_h, orig_w))
+                    nh = max(1, int(round(orig_h * sc)))
+                    nw = max(1, int(round(orig_w * sc)))
+                    tp = (in_sz - nh) // 2
+                    lf = (in_sz - nw) // 2
+                    uni_sq = cv2.resize(uni96, (in_sz, in_sz), interpolation=cv2.INTER_NEAREST)
+                    uni_unpad = uni_sq[tp : tp + nh, lf : lf + nw]
+                    uni_600 = cv2.resize(uni_unpad, (600, 720), interpolation=cv2.INTER_NEAREST)
+                    thorax_mask_600 = cv2.dilate(uni_600, np.ones((21, 21), np.uint8)) > 0
+
+            quality_info = _assess_cxr_quality_and_artifacts(
+                base_rgb, y_apex, y_diaph, x_spine, thorax_mask_600=thorax_mask_600
             )
             probability = v2_res["overall_prob"]
             raw_probability = v2_res["raw_infiltrate_prob"]
@@ -1342,6 +1498,7 @@ def analyze_image():
                 basal_info,
                 _segment_anatomical_lungs,
                 _draw_corner_brackets,
+                lang=lang,
             )
             detail_scores = v2_res["detail_scores"]
         else:
@@ -1353,16 +1510,100 @@ def analyze_image():
             detail_scores = _estimate_detail_scores(rgb, probability)
 
         eff_val = float(detail_scores.get("effusion", 0.0) or 0.0)
+        con_val = float(detail_scores.get("consolidation", 0.0) or 0.0)
         cav_val = float(detail_scores.get("cavitation", 0.0) or 0.0)
         nod_val = float(detail_scores.get("nodules", 0.0) or 0.0)
+        risk_driver = (v2_res.get("primary_risk_driver", "tb") if v2_res is not None else "tb")
+        tb_cal_pct = round(float(v2_res.get("neural_tb_prob", probability)) * 100.0, 1) if v2_res is not None else pct
+        non_tb_safety_net = bool(v2_res.get("non_tb_safety_net", False)) if v2_res is not None else False
+        non_tb_safety_reasons = list(v2_res.get("non_tb_safety_reasons", [])) if v2_res is not None else []
+        hyper_flag = bool(v2_res.get("hyperinflation_flag", False)) if v2_res is not None else False
+        hyper_pct = float(v2_res.get("hyperinflation_pct", 0.0)) if v2_res is not None else 0.0
+        cardio_flag = bool(v2_res.get("cardiomegaly_flag", False)) if v2_res is not None else False
+        cardio_pct = float(v2_res.get("cardiomegaly_pct", 0.0)) if v2_res is not None else 0.0
 
-        # Label diagnosis seragam mengikut bahasa & patologi dominan tanpa menyalahlabel efusi pleura sebagai kaviti apikal
+        localized_qa, validation_str = _localize_quality_info(quality_info, lang)
+        qa_ms, _ = _localize_quality_info(quality_info, "ms")
+        qa_en, _ = _localize_quality_info(quality_info, "en")
+        localized_zones = _localize_detected_zones(detected_zones, lang)
+
+        max_sub_val = max(eff_val, con_val, cav_val)
+        max_cam_val = 0.0
+        for z_item in (localized_zones or []):
+            if isinstance(z_item, dict):
+                z_lbl = str(z_item.get("zone", "")).lower()
+                if "bersih" not in z_lbl and "clear" not in z_lbl:
+                    try:
+                        max_cam_val = max(max_cam_val, float(z_item.get("confidence", 0.0) or 0.0))
+                    except (TypeError, ValueError):
+                        pass
+
+        rule_eval = None
+        if evaluate_clinical_safety_rules is not None:
+            rule_eval = evaluate_clinical_safety_rules(
+                tb_prediction_percentage=pct,
+                detail_scores=detail_scores,
+                spectra_v2=v2_res,
+                ctr_value=v2_res.get("ctr") if v2_res is not None else None,
+                validation_result=validation_str,
+                detected_zones=localized_zones,
+                patient_age=patient_age,
+                risk_factors=risk_factors,
+                symptoms=symptoms,
+                quality_warning=qa_ms.get("warning_message", ""),
+                quality_warning_en=qa_en.get("warning_message", ""),
+            )
+            if rule_eval.get("report_blocked"):
+                return jsonify(
+                    {
+                        "error": rule_eval.get("block_reason") or "Report blocked due to effusion contradiction.",
+                        "code": "EFFUSION_CONTRADICTION_BLOCKED",
+                        "triggered_rules": rule_eval.get("triggered_rules", []),
+                        "safety_banners": rule_eval.get("safety_banners", []),
+                    }
+                ), 422
+
+        safety_banners = list(rule_eval.get("safety_banners", [])) if rule_eval else []
+        triggered_rules = list(rule_eval.get("triggered_rules", [])) if rule_eval else []
+        has_emergency_banner = bool(rule_eval.get("has_emergency_banner")) if rule_eval else False
+        has_rule_banner = bool(rule_eval.get("has_safety_banner")) if rule_eval else False
+        mass_compartment = (
+            rule_eval.get("mass_anatomical_compartment", "PARENCHYMAL")
+            if rule_eval
+            else (v2_res.get("mass_anatomical_compartment", "PARENCHYMAL") if v2_res else "PARENCHYMAL")
+        )
+
+        safety_warning_ms = " | ".join(f"[{b['rule_id']}] {b['text_ms']}" for b in safety_banners)
+        safety_warning_en = " | ".join(f"[{b['rule_id']}] {b['text_en']}" for b in safety_banners)
+        if not safety_warning_ms:
+            if pct <= 30.0 and max_sub_val >= 35.0:
+                safety_warning_ms = (
+                    f"Terdapat percanggahan antara skor risiko TB ({pct:.1f}%) dan petunjuk radiologi lain "
+                    f"(Efusi: {eff_val:.1f}%, Konsolidasi: {con_val:.1f}%). Wajib disemak oleh Pegawai Perubatan (MO)."
+                )
+                safety_warning_en = (
+                    f"Discrepancy between overall TB probability ({pct:.1f}%) and elevated radiological sub-scores "
+                    f"(Effusion: {eff_val:.1f}%, Consolidation: {con_val:.1f}%). Direct Medical Officer review required."
+                )
+            elif pct <= 30.0 and max_cam_val >= 50.0:
+                safety_warning_ms = (
+                    f"Peta haba AI (Grad-CAM) mengesan kawasan mencurigakan tinggi ({max_cam_val:.1f}%) walaupun skor TB "
+                    f"keseluruhan rendah ({pct:.1f}%). Sila semak radiograf asal secara manual oleh Pegawai Perubatan (MO)."
+                )
+                safety_warning_en = (
+                    f"High spatial saliency activity ({max_cam_val:.1f}% on Grad-CAM) despite a low overall TB probability "
+                    f"({pct:.1f}%). Manual Medical Officer review of the native radiograph is required."
+                )
+        has_safety_warning = bool(safety_warning_ms) or has_rule_banner
+
+        # Label tatasusunan risiko mengikut pemacu sebenar + BS-4 (amaran aktif menyekat pelepasan LOW RISK)
+        is_eff_dom = (risk_driver == "non_tb_effusion") and (tb_cal_pct < 50.0) and (tb_cal_pct < eff_val)
         if pct > 70:
-            if eff_val >= 45.0 and cav_val < 25.0 and nod_val < 25.0:
+            if is_eff_dom:
                 diagnosis = (
-                    "High Probability — Significant Pleural Effusion / Consolidation (Evaluate TB Pleurisy)"
+                    "High CXR Abnormality — Marked Pleural Effusion / Opacity (Non-TB / Evaluate TB Pleurisy)"
                     if lang == "en"
-                    else "Risiko Tinggi — Cecair Pleura / Tompokan Ketara (Saring TB Pleuritis)"
+                    else "Keabnormalan CXR Ketara — Efusi Pleura / Kelegapan Paru-paru (Saring Bukan-TB / Pleuritis TB)"
                 )
             else:
                 diagnosis = (
@@ -1370,12 +1611,18 @@ def analyze_image():
                     if lang == "en"
                     else "Risiko Tinggi Tibi Paru-paru (PTB) Aktif"
                 )
+        elif has_emergency_banner:
+            diagnosis = (
+                "EMERGENCY ALERT — Urgent Medical Officer (MO) Review Required"
+                if lang == "en"
+                else "AMARAN KECEMASAN — Penilaian Segera Pegawai Perubatan (MO)"
+            )
         elif pct > 30:
-            if eff_val >= 35.0 and cav_val < 25.0 and nod_val < 25.0:
+            if is_eff_dom:
                 diagnosis = (
-                    "Indeterminate / Moderate Risk — Pleural Effusion / Basal Opacity (MO Review)"
+                    "Indeterminate / Moderate CXR Abnormality — Pleural Effusion / Basal Opacity (Non-TB / MO Review)"
                     if lang == "en"
-                    else "Risiko Sederhana — Cecair Pleura / Tompokan Bawah Paru-paru (Semakan MO)"
+                    else "Risiko Sederhana Kelainan CXR — Cecair Pleura / Kelegapan Basal (Bukan-TB / Semakan MO)"
                 )
             else:
                 diagnosis = (
@@ -1383,6 +1630,31 @@ def analyze_image():
                     if lang == "en"
                     else "Risiko Sederhana — Kelainan X-Ray Dada (Perlu Semakan MO)"
                 )
+        elif non_tb_safety_net or has_safety_warning:
+            if cardio_flag:
+                diagnosis = (
+                    "Indeterminate / MO Review Required — Significant Cardiomegaly & Non-TB Finding"
+                    if lang == "en"
+                    else "Indeterminate / Semakan MO Diperlukan — Tanda Kardiomegali Ketara & Penemuan Bukan-TB"
+                )
+            else:
+                diagnosis = (
+                    "Non-TB Radiographic Change Detected — MO Review Required"
+                    if lang == "en"
+                    else "Perubahan Radiologi Bukan-TB Dikesan — Semakan MO Diperlukan"
+                )
+        elif cardio_flag:
+            diagnosis = (
+                "Low Active PTB Risk — Significant Cardiomegaly Detected (MO Review Advised)"
+                if lang == "en"
+                else "Risiko PTB Aktif Rendah — Tanda Kardiomegali Ketara (Semakan MO Disyorkan)"
+            )
+        elif hyper_flag and hyper_pct >= 20.0:
+            diagnosis = (
+                "Low Active PTB Probability — Pulmonary Hyperinflation Noted (Evaluate COPD/Asthma)"
+                if lang == "en"
+                else "Risiko PTB Aktif Rendah — Tanda Hiperinflasi Paru-paru Dikesan (Nilai COPD/Asma)"
+            )
         else:
             diagnosis = (
                 "Low Probability of Active Pulmonary TB (Within AI Scope)"
@@ -1393,43 +1665,95 @@ def analyze_image():
         # Bina objek LHI 2025-2030 Triage (The Integration Engine - WHA78.5)
         nodules_score = float(detail_scores.get("nodules", 0.0) or 0.0)
         fibrosis_score = float(detail_scores.get("fibrosis", 0.0) or 0.0)
-        try:
-            age_num = int(str(patient_age).strip())
-        except ValueError:
-            age_num = None
-        has_smoke_or_occ = any(
-            any(tok in str(r).lower() for tok in ("merokok", "pekerjaan", "smok", "occupational", "tobacco"))
-            for r in risk_factors
+        high_risk_cancer_profile = bool((age_years is not None and age_years >= 45.0) or has_smoke_or_occ)
+        qa_suboptimal = bool(quality_info.get("has_artifact"))
+        high_risk_patient = bool(
+            risk_factors
+            or has_symptoms
+            or any(
+                k in str(patient_category or "").lower()
+                for k in ("high-risk", "berisiko", "ltbi", "acd", "symptomatic", "bergejala", "smoker", "perokok", "occupational", "pekerjaan")
+            )
         )
-        high_risk_cancer_profile = bool((age_num is not None and age_num >= 45) or has_smoke_or_occ)
         v2_safe = v2_res["safe_probs"] if v2_res is not None else {}
-        ldct_rec = bool(
+        ldct_rec = (not is_pediatric) and bool(
             nodules_score >= 35.0
+            or float(v2_safe.get("CA_SPN_NODULE", 0.0)) >= 0.22
+            or float(v2_safe.get("CA_MASS", 0.0)) >= 0.20
             or (pct > 50.0 and high_risk_cancer_profile)
-            or float(v2_safe.get("CA_SPN_NODULE", 0.0)) >= 0.15
-            or float(v2_safe.get("CA_MASS", 0.0)) >= 0.12
         )
         spiro_low = str(spirometry_status or "").lower()
-        spiro_rec = bool(
-            "belum" in spiro_low
-            or "not performed" in spiro_low
+        spiro_rec = (not is_young_child) and bool(
+            (not is_pediatric and ("belum" in spiro_low or "not performed" in spiro_low))
             or "obstruk" in spiro_low
             or "obstructive" in spiro_low
             or fibrosis_score >= 35.0
             or has_smoke_or_occ
+            or hyper_flag
             or float(v2_safe.get("AIR_HYPERINFLATION", 0.0)) >= 0.12
         )
 
         setting_short = _short_lhi_setting(lhi_setting, lang)
-        if lang == "en":
+        if is_pediatric:
+            if lang == "en":
+                if pct > 70:
+                    s2_txt = "Paediatric Tier 3 confirmation (GeneXpert MTB/RIF, induced sputum or gastric aspirate culture in young children), family IGRA / Mantoux (TST) contact tracing, and log into the National Lung Health Registry."
+                    s3_txt = "Urgent Paediatric / Paediatric Respiratory referral: initiate guideline-directed paediatric TB therapy or pneumonia management, monitor growth, and assess OTA & PFET support."
+                    mol_tests = ["GeneXpert MTB/RIF", "Gastric Aspirate / Sputum AFB", "MTB Culture", "IGRA / Mantoux"]
+                elif pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
+                    s2_txt = "Consider paediatric microbiology (GeneXpert MTB/RIF / gastric aspirate), age-appropriate IGRA / Mantoux (TST), and log into the National Lung Health Registry."
+                    s3_txt = "Paediatric / MO review: correlate non-TB findings, cardiac/pleural silhouette, respiratory symptoms, and growth; consider paediatric spirometry if age >= 5 years with asthma features."
+                    mol_tests = ["GeneXpert MTB/RIF", "IGRA / Mantoux (TST)"]
+                elif qa_suboptimal or high_risk_patient:
+                    s2_txt = "Log screening episode into the National Lung Health Registry and consider IGRA / Mantoux (TST) if household TB contact or symptoms are present."
+                    s3_txt = "Image quality is affected by external artifacts or clinical risk factors exist — full Medical Officer / Paediatric review, artifact-free repeat CXR, or LHI airway follow-up advised per symptoms."
+                    mol_tests = ["IGRA / Mantoux (LTBI Contact)"]
+                else:
+                    s2_txt = "Log baseline screening episode into the National Lung Health Registry and consider IGRA / Mantoux (TST) if the child is a close household TB contact."
+                    s3_txt = "Continue routine paediatric primary care surveillance, protect from secondhand smoke, and verify childhood NIP immunisations."
+                    mol_tests = ["IGRA / Mantoux (LTBI Contact)"]
+                s1_txt = f"Care Setting ({setting_short} | Paediatric): Paediatric AI-assisted CXR & clinical respiratory check, secondhand smoke avoidance, and National Childhood Immunisation (NIP: BCG, Pneumococcal, Influenza)."
+                ota_note = "Patient Financial Eligibility Tool (PFET) & On-Time Access (OTA) Phase 1/2 support is available for eligible families."
+            else:
+                if pct > 70:
+                    s2_txt = "Ujian pengesahan pediatrik (GeneXpert MTB/RIF, kultur/kahak teraruh atau aspirasi gastrik bagi kanak-kanak kecil), saringan kontak rapat IGRA / Mantoux (TST), serta pendaftaran dalam National Lung Health Registry."
+                    s3_txt = "Rujukan segera Pakar Pediatrik / Respiratori Kanak-kanak: mulakan rawatan TB pediatrik atau jangkitan paru-paru mengikut CPG KKM, pantau tumbesaran, serta semak kelayakan OTA & PFET."
+                    mol_tests = ["GeneXpert MTB/RIF", "Aspirasi Gastrik / Kahak AFB", "Kultur MTB", "IGRA / Mantoux"]
+                elif pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
+                    s2_txt = "Pertimbangkan ujian mikrobiologi pediatrik (GeneXpert MTB/RIF / aspirasi gastrik), ujian IGRA atau Mantoux (TST) mengikut umur, serta rekod dalam National Lung Health Registry."
+                    s3_txt = "Semakan Pakar Pediatrik / Pegawai Perubatan: padankan penemuan bukan-TB, saiz jantung/pleura, gejala pernafasan dan tumbesaran; pertimbangkan spirometri hanya bagi kanak-kanak >= 5 tahun bergejala asma."
+                    mol_tests = ["GeneXpert MTB/RIF", "IGRA / Mantoux (TST)"]
+                elif qa_suboptimal or high_risk_patient:
+                    s2_txt = "Rekodkan episod saringan dalam National Lung Health Registry dan pertimbangkan ujian IGRA / Mantoux (TST) jika ada sejarah kontak TB atau gejala."
+                    s3_txt = "Kualiti imej terjejas oleh artifak atau pesakit mempunyai faktor risiko klinikal — penilaian penuh Pegawai Perubatan (MO), ulangan CXR bebas artifak, dan susulan saluran pernafasan disyorkan mengikut gejala."
+                    mol_tests = ["IGRA / Mantoux (Kontak Rapat TB)"]
+                else:
+                    s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry dan pertimbangkan ujian IGRA / Mantoux (TST) jika kanak-kanak merupakan kontak rapat kes TB."
+                    s3_txt = "Teruskan pemantauan kesihatan kanak-kanak dan imunisasi berkala (NIP) di Klinik Kesihatan serta elakkan pendedahan asap rokok sekunder."
+                    mol_tests = ["IGRA / Mantoux (Kontak Rapat TB)"]
+                s1_txt = f"Lokasi Saringan ({setting_short} | Pediatrik): Saringan X-Ray Dada AI Pediatrik & pemeriksaan pernafasan/SpO2, elak asap rokok sekunder, serta semakan Imunisasi Kanak-kanak Kebangsaan (BCG, Pneumococcal, Influenza)."
+                ota_note = "Semakan kelayakan bantuan kewangan keluarga (PFET) & Program Akses Rawatan Tepat Masa (OTA Fasa 1/2) disediakan bagi kes yang layak."
+        elif lang == "en":
             if pct > 70:
                 s2_txt = "Tier 3 rapid molecular testing (GeneXpert MTB/RIF, TB-LAMP, IGRA), Sputum AFB ×3, baseline Tier 1 Spirometry once non-infectious, and case notification to the National Lung Health Registry."
                 s3_txt = "Urgent Medical Officer / Respiratory referral: initiate guideline-directed TB therapy (DOT or VOT), consider Low-Dose CT (LDCT) if nodular lesions warrant malignancy downstaging (Stage 1–2), and assess On-Time Access (OTA) & PFET support."
                 mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "MTB Culture & Sensitivity"]
-            elif pct > 30:
+            elif pct > 30 or non_tb_safety_net or has_safety_warning:
                 s2_txt = "Consider Tier 3 molecular workup (GeneXpert MTB/RIF / TB-LAMP / IGRA), Sputum AFB ×3, Tier 1 Spirometry / FeNO (COPD/Asthma workup), and log into the National Lung Health Registry."
-                s3_txt = "MO clinical correlation: consider Low-Dose CT (LDCT) for persistent nodules/mass, optimise inhaled COPD/Asthma controller therapy (avoid SABA monotherapy), & consider Pulmonary Rehabilitation."
-                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Sputum AFB x3"]
+                s3_txt = "MO clinical correlation of non-TB / parenchymal abnormalities: consider Low-Dose CT (LDCT) for persistent nodules/mass/mediastinal/ILD findings, optimise COPD/Asthma controller therapy, & Pulmonary Rehabilitation."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Spirometry (Tier 1)"]
+            elif cardio_flag:
+                s2_txt = "Log screening episode into the National Lung Health Registry; perform blood pressure, ECG, and cardiovascular risk assessment alongside IGRA / Mantoux only if close TB contact."
+                s3_txt = "Medical Officer (MO) cardiovascular review: correlate cardiomegaly / CTR finding with cardiac symptoms, arrange 12-lead ECG and Echocardiography referral, and assess for fluid overload."
+                mol_tests = ["12-Lead ECG", "Echocardiography Referral"]
+            elif hyper_flag and not qa_suboptimal:
+                s2_txt = "Log baseline screening episode into the National Lung Health Registry; prioritise Tier 1 Spirometry (COPD/Asthma under LHI 2025–2030) and offer mQuit smoking cessation."
+                s3_txt = "Medical Officer respiratory assessment: confirm obstructive airway disease with Tier 1 Spirometry, initiate/optimise COPD/Asthma inhaler controller therapy (avoid SABA monotherapy), and enrol in mQuit."
+                mol_tests = ["Spirometry (Tier 1)", "IGRA (LTBI Contact)"]
+            elif qa_suboptimal or high_risk_patient:
+                s2_txt = "Log baseline screening episode into the National Lung Health Registry; prioritise Tier 1 Spirometry (COPD/Asthma under LHI 2025–2030) and consider IGRA / Mantoux for close TB contacts."
+                s3_txt = "Image quality is affected by external artifacts or the patient carries clinical risk factors — comprehensive Medical Officer (MO) assessment, artifact-free repeat CXR, and/or LHI diagnostic evaluation (Spirometry / LDCT) are advised per clinical symptoms."
+                mol_tests = ["Spirometry (Tier 1)", "IGRA (LTBI Contact)"]
             else:
                 s2_txt = "Log baseline screening episode into the National Lung Health Registry, offer Tier 1 Spirometry for smokers or occupational exposure, and consider IGRA / Mantoux for close TB contacts."
                 s3_txt = "Continue routine primary care surveillance (NHSI / Klinik Kesihatan), address modifiable respiratory risk factors (Act 852 cessation), and advise prompt review if symptoms develop."
@@ -1441,10 +1765,22 @@ def analyze_image():
                 s2_txt = "Ujian pengesahan pantas Tier 3 (GeneXpert MTB/RIF, TB-LAMP, IGRA), ujian kahak AFB x3, ujian fungsi paru-paru Spirometri selepas pesakit stabil/tidak berjangkit, serta pendaftaran kes dalam National Lung Health Registry."
                 s3_txt = "Rujukan segera Pegawai Perubatan / Pakar Respiratori: mulakan rawatan anti-TB (DOT atau VOT), pertimbangkan imbasan Low-Dose CT (LDCT) jika terdapat nodul/ketulan untuk pengesanan awal kanser paru-paru, serta semak kelayakan Program OTA & PFET."
                 mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "Kultur & Kepekaan MTB"]
-            elif pct > 30:
+            elif pct > 30 or non_tb_safety_net or has_safety_warning:
                 s2_txt = "Pertimbangkan ujian pengesahan Tier 3 (GeneXpert MTB/RIF / TB-LAMP / IGRA), ujian kahak AFB x3, ujian Spirometri / FeNO (nilai COPD atau Asma), dan rekod ke dalam National Lung Health Registry."
-                s3_txt = "Semakan klinikal Pegawai Perubatan (MO): pertimbangkan Low-Dose CT (LDCT) jika terdapat nodul/tompokan berterusan, pastikan rawatan penyedut (inhaler) asma/COPD tepat mengikut CPG, & Pemulihan Pernafasan jika perlu."
-                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Sputum AFB x3"]
+                s3_txt = "Semakan klinikal Pegawai Perubatan (MO) bagi perubahan bukan-TB: pertimbangkan Low-Dose CT (LDCT) jika terdapat nodul/ketulan/mediastinum/ILD ketara, pastikan rawatan penyedut asma/COPD tepat mengikut CPG, & Pemulihan Pernafasan jika perlu."
+                mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "IGRA", "Spirometri (Tier 1)"]
+            elif cardio_flag:
+                s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry; utamakan pemeriksaan tekanan darah, ECG 12-saluran dan penilaian risiko kardiovaskular pesakit."
+                s3_txt = "Penilaian Kardiovaskular Pegawai Perubatan (MO): sahkan tanda kardiomegali / pembesaran jantung (CTR), jalankan ECG 12-saluran & pertimbangkan ekokardiografi bagi menolak kegagalan jantung."
+                mol_tests = ["ECG 12-Saluran", "Rujukan Ekokardiografi"]
+            elif hyper_flag and not qa_suboptimal:
+                s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry; utamakan ujian Spirometri (Tier 1) bagi menilai COPD/Asma di bawah LHI 2025–2030 serta rujukan klinik berhenti merokok (mQuit)."
+                s3_txt = "Penilaian Penyakit Saluran Pernafasan (COPD / Asma): jalankan Spirometri (Tier 1), semak teknik & pelan rawatan penyedut (inhaler) mengikut CPG KKM, dan daftarkan sokongan berhenti merokok mQuit (Akta 852)."
+                mol_tests = ["Spirometri (Tier 1)", "IGRA (Kontak Rapat TB)"]
+            elif qa_suboptimal or high_risk_patient:
+                s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry; utamakan ujian Spirometri (Tier 1) bagi menilai COPD/Asma di bawah LHI 2025–2030 serta ujian IGRA / Mantoux bagi kontak rapat."
+                s3_txt = "Kualiti imej terjejas oleh artifak atau pesakit mempunyai faktor risiko klinikal — penilaian penuh Pegawai Perubatan (MO), ulangan CXR bebas artifak, dan/atau pertimbangan ujian lanjutan LHI (Spirometri / LDCT) disyorkan mengikut gejala klinikal."
+                mol_tests = ["Spirometri (Tier 1)", "IGRA (Kontak Rapat TB)"]
             else:
                 s2_txt = "Rekodkan keputusan saringan dalam National Lung Health Registry, tawarkan ujian Spirometri (Tier 1) bagi perokok atau pekerja terdedah habuk, serta ujian IGRA / Mantoux bagi kontak rapat."
                 s3_txt = "Pantau secara berkala di Klinik Kesihatan / saringan NHSI, teruskan pencegahan faktor risiko (berhenti merokok Akta 852), dan rujuk segera sekiranya gejala timbul."
@@ -1462,58 +1798,41 @@ def analyze_image():
             "ota_eligible_note": ota_note,
         }
 
-        localized_qa, validation_str = _localize_quality_info(quality_info, lang)
-        qa_ms, _ = _localize_quality_info(quality_info, "ms")
-        qa_en, _ = _localize_quality_info(quality_info, "en")
-        localized_zones = _localize_detected_zones(detected_zones, lang)
-
-        eff_sub = float((detail_scores or {}).get("effusion", 0.0) or 0.0)
-        con_sub = float((detail_scores or {}).get("consolidation", 0.0) or 0.0)
-        cav_sub = float((detail_scores or {}).get("cavitation", 0.0) or 0.0)
-        max_sub_val = max(eff_sub, con_sub, cav_sub)
-        max_cam_val = 0.0
-        for z_item in (localized_zones or []):
-            if isinstance(z_item, dict):
-                z_lbl = str(z_item.get("zone", "")).lower()
-                if "bersih" not in z_lbl and "clear" not in z_lbl:
-                    try:
-                        max_cam_val = max(max_cam_val, float(z_item.get("confidence", 0.0) or 0.0))
-                    except (TypeError, ValueError):
-                        pass
-
-        safety_warning_ms = ""
-        safety_warning_en = ""
-        if pct <= 30.0 and max_sub_val >= 35.0:
-            safety_warning_ms = (
-                f"Terdapat percanggahan antara skor risiko TB ({pct:.1f}%) dan petunjuk radiologi lain "
-                f"(Efusi: {eff_sub:.1f}%, Konsolidasi: {con_sub:.1f}%). Wajib disemak oleh Pegawai Perubatan (MO)."
-            )
-            safety_warning_en = (
-                f"Discrepancy between overall TB probability ({pct:.1f}%) and elevated radiological sub-scores "
-                f"(Effusion: {eff_sub:.1f}%, Consolidation: {con_sub:.1f}%). Direct Medical Officer review required."
-            )
-        elif pct <= 30.0 and max_cam_val >= 50.0:
-            safety_warning_ms = (
-                f"Peta haba AI (Grad-CAM) mengesan kawasan mencurigakan tinggi ({max_cam_val:.1f}%) walaupun skor TB "
-                f"keseluruhan rendah ({pct:.1f}%). Sila semak radiograf asal secara manual oleh Pegawai Perubatan (MO)."
-            )
-            safety_warning_en = (
-                f"High spatial saliency activity ({max_cam_val:.1f}% on Grad-CAM) despite a low overall TB probability "
-                f"({pct:.1f}%). Manual Medical Officer review of the native radiograph is required."
-            )
-
         model_version_used = (
-            f"SPECTRA-LHI v2 ({SPECTRA_V2_ENGINE.backbone_name}-{SPECTRA_V2_ENGINE.input_size})"
+            SPECTRA_V2_ENGINE.model_display_name
             if v2_res is not None
             else "DenseNet121-TFLite-v1"
         )
+        report_ref_id = _generate_unique_ref_id()[1] if _generate_unique_ref_id is not None else "REF-00000001"
         spectra_v2_meta = (
             {
+                "model_version_key": SPECTRA_V2_ENGINE.model_version,
+                "input_size": SPECTRA_V2_ENGINE.input_size,
+                "benchmark_metrics": SPECTRA_V2_ENGINE.benchmark_metrics,
                 "ctr": v2_res["ctr"],
                 "ctr_valid": v2_res["ctr_valid"],
+                "ctr_reason": v2_res.get("ctr_reason", "valid" if v2_res["ctr_valid"] else "obscured_silhouette"),
+                "neural_tb_pct": tb_cal_pct,
+                "primary_risk_driver": risk_driver,
+                "non_tb_safety_net": non_tb_safety_net or has_rule_banner,
+                "non_tb_safety_reasons": non_tb_safety_reasons,
+                "triggered_rules": triggered_rules,
+                "safety_banners": safety_banners,
+                "right_effusion_pct": float(v2_res.get("right_effusion_pct", 0.0)),
+                "left_effusion_pct": float(v2_res.get("left_effusion_pct", 0.0)),
+                "hemithorax_asymmetry_detected": bool(v2_res.get("hemithorax_asymmetry_detected", False)),
+                "hemithorax_asymmetry_pct": float(v2_res.get("hemithorax_asymmetry_pct", 0.0)),
+                "mass_anatomical_compartment": mass_compartment,
+                "hyperinflation_flag": hyper_flag,
+                "hyperinflation_pct": hyper_pct,
+                "cardiomegaly_flag": cardio_flag,
+                "cardiomegaly_pct": cardio_pct,
+                "miliary_pct": float(v2_res.get("miliary_pct", 0.0)),
+                "v2_effusion_side": v2_res.get("v2_effusion_side", "None"),
                 "seg_coverage": v2_res["seg_coverage"],
                 "qa_portable_ap_low_insp_pct": v2_res["portable_ap_low_insp_pct"],
                 "supported_classes_pct": v2_res["supported_classes_pct"],
+                "raw_pathology_summary": v2_res.get("raw_pathology_summary", {}),
                 "untrained_classes_excluded": v2_res["untrained_classes_excluded"],
             }
             if v2_res is not None
@@ -1522,35 +1841,42 @@ def analyze_image():
 
         report_text = ""
         if generate_tb_report is not None:
-            report_text = generate_tb_report(
-                patient_name=patient_name,
-                patient_age=patient_age,
-                patient_gender=patient_gender,
-                patient_category=patient_category,
-                validation_result=validation_str,
-                tb_prediction_percentage=pct,
-                xray_image_b64=annotated_b64,
-                original_xray_b64=clean_orig_b64,
-                detail_scores=detail_scores,
-                lhi_setting=lhi_setting,
-                risk_factors=risk_factors,
-                symptoms=symptoms,
-                spirometry_status=spirometry_status,
-                quality_warning=qa_ms.get("warning_message", ""),
-                model_version=model_version_used,
-                ctr_value=spectra_v2_meta.get("ctr") if spectra_v2_meta is not None else None,
-                bayes_info=bayes_info,
-                spectra_v2=spectra_v2_meta,
-                lang=lang,
-                quality_warning_en=qa_en.get("warning_message", ""),
-                safety_warning=safety_warning_ms,
-                safety_warning_en=safety_warning_en,
-            )
+            try:
+                report_text = generate_tb_report(
+                    patient_name=patient_name,
+                    patient_age=patient_age,
+                    patient_gender=patient_gender,
+                    patient_category=patient_category,
+                    validation_result=validation_str,
+                    tb_prediction_percentage=pct,
+                    xray_image_b64=annotated_b64,
+                    original_xray_b64=clean_orig_b64,
+                    detail_scores=detail_scores,
+                    lhi_setting=lhi_setting,
+                    risk_factors=risk_factors,
+                    symptoms=symptoms,
+                    spirometry_status=spirometry_status,
+                    quality_warning=qa_ms.get("warning_message", ""),
+                    model_version=model_version_used,
+                    ctr_value=spectra_v2_meta.get("ctr") if spectra_v2_meta is not None else None,
+                    bayes_info=bayes_info,
+                    spectra_v2=spectra_v2_meta,
+                    lang=lang,
+                    quality_warning_en=qa_en.get("warning_message", ""),
+                    safety_warning=safety_warning_ms,
+                    safety_warning_en=safety_warning_en,
+                    detected_zones=localized_zones,
+                    safety_eval=rule_eval,
+                    ref_id_override=report_ref_id,
+                )
+            except EffusionConsistencyError as ece:
+                return jsonify({"error": str(ece), "code": "EFFUSION_CONTRADICTION_BLOCKED"}), 422
 
         resp_payload = {
-            "schema_version": "spectra-v2.0" if v2_res is not None else "spectra-v1.1-fasa0",
+            "schema_version": SPECTRA_V2_ENGINE.schema_version if v2_res is not None else "spectra-v1.1-fasa0",
             "lang": lang,
             "model_version": model_version_used,
+            "ref_id": report_ref_id,
             "probability": pct,
             "raw_probability": round(float(raw_probability), 4),
             "diagnosis": diagnosis,
@@ -1561,10 +1887,32 @@ def analyze_image():
             "calibration_bayes": bayes_info,
             "quality_assessment": localized_qa,
             "lhi_triage": lhi_triage,
+            "triggered_rules": triggered_rules,
+            "safety_banners": safety_banners,
+            "experimental_warnings": {
+                "CRIT_PNEUMOTHORAX": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
+                "CA_SPN_NODULE": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
+            },
+            "cdss_disclaimer": CDSS_DISCLAIMER_EN if lang == "en" else CDSS_DISCLAIMER_MS,
             "report": report_text
         }
         if spectra_v2_meta is not None:
             resp_payload["spectra_v2"] = spectra_v2_meta
+
+        if user_doc is not None and get_user_store is not None and normalize_email is not None:
+            try:
+                email_norm = normalize_email(user_doc.get("email"))
+                get_user_store().write_audit_event("ANALYZE_COMPLETED", sanitize_audit_detail({
+                    "uid": user_doc.get("user_id"),
+                    "user_id": user_doc.get("user_id"),
+                    "email": email_norm,
+                    "email_hash": email_key(email_norm) if email_key else None,
+                    "ref_id": report_ref_id,
+                    "model_version": model_version_used,
+                }))
+            except Exception:
+                pass
+
         return jsonify(resp_payload)
     except ModelUnavailableError as mue:
         return jsonify({"error": str(mue), "code": "MODEL_UNAVAILABLE"}), 503
@@ -1572,14 +1920,40 @@ def analyze_image():
         return jsonify({"error": str(e)}), 500
 
 
+@app.route('/api/reports/<ref_id>', methods=['GET'])
+@app.route('/reports/<ref_id>', methods=['GET'])
+def get_stored_report(ref_id: str):
+    """Dapatkan semula rekod laporan mengikut No. Rujukan (KL-4 / Report Store)."""
+    if get_authenticated_user is not None and is_analyze_auth_enabled():
+        if get_authenticated_user(request) is None:
+            return jsonify({
+                "ok": False,
+                "code": "AUTH_REQUIRED",
+                "error": "Sila log masuk untuk mengakses laporan klinikal.",
+                "error_en": "Please sign in to access clinical reports.",
+            }), 401
+    if get_report_by_ref is None:
+        return jsonify({"error": "Report store not available"}), 503
+    rec = get_report_by_ref(ref_id)
+    if rec is None:
+        return jsonify({"error": f"Laporan tidak ditemui: {ref_id}"}), 404
+    return jsonify(rec), 200
+
+
 @app.route('/ping', methods=['GET'])
 def ping():
     """Titik akhir semakan kesihatan pelayan."""
-    return jsonify({
+    payload = {
         "message": "Pelayan Analisis CNN SPECTRA AI-TB Aktif [OK]",
-        "engine": "spectra-lhi-v2" if SPECTRA_V2_ENGINE is not None else "tflite-v1",
+        "engine": SPECTRA_V2_ENGINE.engine_id if SPECTRA_V2_ENGINE is not None else "tflite-v1",
         "model_available": bool(MODEL_AVAILABLE),
-    }), 200
+    }
+    if SPECTRA_V2_ENGINE is not None:
+        payload["model_version"] = SPECTRA_V2_ENGINE.model_display_name
+        payload["schema_version"] = SPECTRA_V2_ENGINE.schema_version
+        payload["input_size"] = SPECTRA_V2_ENGINE.input_size
+        payload["benchmark_metrics"] = SPECTRA_V2_ENGINE.benchmark_metrics
+    return jsonify(payload), 200
 
 
 if __name__ == '__main__':

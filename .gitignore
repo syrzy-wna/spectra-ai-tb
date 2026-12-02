@@ -1,19 +1,46 @@
-# Model kecerdasan buatan bersaiz besar
+# Model weights & large binaries (NEVER ignore Angular TypeScript files in app-movil/frontend/)
 *.h5
 *.onnx
+*.onnx.data
 *.pt
 *.pth
+*.npz
+*.tflite
+*.zip
+deep-learning/**/*.ts
+app-movil/backend-cnn/**/*.ts
+**/artifacts*/**/*.ts
 
-# SPECTRA-LHI v2 heavy datasets, checkpoints & Colab bundles
+# Secrets & local runtime credentials
+.env
+*.env
+.env.*
+*service-account*.json
+kaggle.json
+app-movil/.local_auth_data/
+app-movil/backend-chat/.env
+
+# Python / Node build & cache artifacts
+__pycache__/
+*.py[cod]
+node_modules/
+app-movil/frontend/www/
+app-movil/frontend/.angular/
+
+# SPECTRA-LHI v2 / v2.2 heavy datasets, shards, checkpoints & Colab bundles
 deep-learning/spectra-lhi-v2/raw_datasets/
 deep-learning/spectra-lhi-v2/data_curated/
+deep-learning/spectra-lhi-v2/v2_1/data_curated_v2_1/
 deep-learning/spectra-lhi-v2/artifacts_v2/
 deep-learning/spectra-lhi-v2/artifacts_v2_*/
 deep-learning/spectra-lhi-v2/colab_bundle/
-*.onnx.data
-*.npz
-*.ts
-*.tflite
-*.zip
-app-movil/.local_auth_data/
-app-movil/backend-chat/.env
+deep-learning/spectra-lhi-v2_2/data_curated*/
+deep-learning/spectra-lhi-v2_2/artifacts_v2_2*/
+deep-learning/spectra-lhi-v2_2/shards*/
+
+# Clinical audit archives & scratch test HTML reports
+reports_rm/
+reports_rm_v2_fixed/
+test_report_*.html
+app-movil/test_report_*.html
+SPECTRA_LHI_v2_1_Colab_L4.ipynb - Colab.pdf

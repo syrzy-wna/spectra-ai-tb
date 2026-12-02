@@ -1,0 +1,37 @@
+# Blueprint Deployment Render untuk Sistem SPECTRA AI-TB
+services:
+  - type: web
+    name: spectra-ai-tb-chat
+    runtime: python
+    rootDir: app-movil/backend-chat
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+    envVars:
+      - key: OPENROUTER_API_KEY
+        sync: false
+
+  - type: web
+    name: spectra-ai-tb-validate-xrays
+    runtime: python
+    rootDir: app-movil/backend-validate-xrays
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+
+  - type: web
+    name: spectra-ai-tb-cnn
+    runtime: python
+    rootDir: app-movil/backend-cnn
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn server:app --bind 0.0.0.0:$PORT --workers 1 --timeout 120
+
+  - type: web
+    name: spectra-ai-tb-frontend
+    runtime: static
+    rootDir: app-movil/frontend
+    buildCommand: npm install && npm run build:prod
+    staticPublishPath: www
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+

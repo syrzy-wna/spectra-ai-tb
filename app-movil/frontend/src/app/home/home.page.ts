@@ -75,6 +75,7 @@ import {
   DetectedZone,
   LhiTriage,
   QualityAssessment,
+  SafetyBanner,
   SpectraV2Telemetry,
 } from '../services/image.service';
 import { ChatService } from '../services/chat.service';
@@ -87,6 +88,7 @@ import { UploadService } from '../services/payload-upload-dicom.service';
 import { ChatStateService } from '../services/chat-state.service';
 import { AppLang, LanguageService } from '../services/language.service';
 import { AuthService, AuthUser, PendingReportAction } from '../services/auth.service';
+import { PendingAnalysisService } from '../services/pending-analysis.service';
 import { AuthModalComponent } from '../shared/auth-modal/auth-modal.component';
 import { AdminPanelModalComponent } from '../shared/admin-panel-modal/admin-panel-modal.component';
 
@@ -200,6 +202,16 @@ export class HomePage implements OnInit, OnDestroy {
   spectraV2: SpectraV2Telemetry | null = null;
   qualityAssessment: QualityAssessment | null = null;
   lhiTriage: LhiTriage | null = null;
+  safetyBanners: SafetyBanner[] = [];
+  triggeredRules: string[] = [];
+  readonly experimentalWarningMs =
+    'EKSPERIMEN — sensitiviti belum terbukti; nilai rendah TIDAK menyingkirkan penyakit ini';
+  readonly experimentalWarningEn =
+    'EXPERIMENTAL — sensitivity unproven; low values do NOT exclude this condition';
+  readonly cdssDisclaimerMs =
+    'SPECTRA ialah alat sokongan saringan (CDSS), bukan alat diagnostik. Keputusan klinikal muktamad ialah tanggungjawab Pegawai Perubatan yang menyemak.';
+  readonly cdssDisclaimerEn =
+    'SPECTRA is a clinical decision support screening tool (CDSS), not a diagnostic device. Final clinical decisions remain the responsibility of the reviewing Medical Officer.';
 
   imageDataUrl?: string | null;
   loading = false;
@@ -224,7 +236,8 @@ export class HomePage implements OnInit, OnDestroy {
     private upload: UploadService,
     private chatState: ChatStateService,
     public langSvc: LanguageService,
-    public authService: AuthService
+    public authService: AuthService,
+    private pendingAnalysis: PendingAnalysisService
   ) {
     addIcons({
       imageOutline,
@@ -281,7 +294,7 @@ export class HomePage implements OnInit, OnDestroy {
     });
   }
 
-  ngOnInit(): void {
+  async ngOnInit(): Promise<void> {
     this.currentLang = this.langSvc.getLang();
     this.langSub = this.langSvc.lang$.subscribe((lang) => {
       if (lang !== this.currentLang) {
@@ -292,7 +305,42 @@ export class HomePage implements OnInit, OnDestroy {
     this.userSub = this.authService.user$.subscribe((user) => {
       this.currentUser = user;
     });
-    void this.authService.initSession();
+
+    await this.authService.initSession();
+
+    // Sambung semula muat naik X-Ray & analisis secara automatik jika pengguna baru kembali daripada Google Redirect Sign-In
+    if (this.pendingAnalysis.hasPendingAutoResume()) {
+      const pending = await this.pendingAnalysis.loadPendingAnalysis();
+      if (pending && pending.payloadBase64) {
+        this.payloadBase64 = pending.payloadBase64;
+        this.imageDataUrl = pending.imageDataUrl ?? null;
+        this.isDicomSelected = Boolean(pending.isDicomSelected);
+        this.dicomSelectedName = pending.dicomSelectedName;
+        this.patientName = pending.patientName || '';
+        this.patientAge = pending.patientAge || '';
+        this.patientGender = pending.patientGender || '—';
+        this.patientCategory = pending.patientCategory || 'Contact Tracing';
+        this.lhiSetting = pending.lhiSetting || 'Health Facility (Klinik Kesihatan / Hospital / NHSI)';
+        this.spirometryStatus = pending.spirometryStatus || 'Belum Dilakukan (Saringan Disyorkan)';
+        this.selectedRiskFactors = [...(pending.selectedRiskFactors || [])];
+        this.selectedSymptoms = [...(pending.selectedSymptoms || [])];
+        this.currentLang = pending.currentLang || this.currentLang;
+        this.hasSelectedImage = true;
+
+        if (this.authService.isAuthenticated) {
+          await this.pendingAnalysis.clearPendingAnalysis();
+          await this.presentToast(
+            this.t(
+              'Log masuk Google berjaya. Menyambung semula analisis X-Ray AI anda secara automatik...',
+              'Google Sign-In succeeded. Resuming your AI X-Ray analysis automatically...'
+            )
+          );
+          void this.analyzeImage();
+          return;
+        }
+      }
+      this.pendingAnalysis.markAutoResumeDisabled();
+    }
   }
 
   ngOnDestroy(): void {
@@ -915,15 +963,66 @@ export class HomePage implements OnInit, OnDestroy {
     }
   }
 
+  hasSmokeOrOccRisk(): boolean {
+    return this.selectedRiskFactors.some((r) => /merokok|vape|pekerjaan|habuk|smok|occupational|852/i.test(r));
+  }
+
+  hasHighRiskProfile(): boolean {
+    const age = this.parsePatientAgeYears();
+    return (
+      this.hasSmokeOrOccRisk() ||
+      this.selectedSymptoms.length > 0 ||
+      (age !== null && age >= 40) ||
+      this.selectedRiskFactors.some((r) => /kontak|contact|hiv|diabet|dm|kanser|cancer|imun/i.test(r))
+    );
+  }
+
+  isQaSuboptimal(): boolean {
+    const qa = this.qualityAssessment;
+    return Boolean(qa && (qa.has_artifact || /suboptim/i.test(qa.status || '')));
+  }
+
+  isNonTbSafetyNetTriggered(): boolean {
+    if (this.safetyBanners.length > 0) {
+      return true;
+    }
+    if (this.spectraV2?.non_tb_safety_net !== undefined) {
+      return Boolean(this.spectraV2.non_tb_safety_net);
+    }
+    const cls = this.spectraV2?.supported_classes_pct;
+    if (!cls) return false;
+    const fib = cls['TB_INACT_FIBROSIS'] ?? 0;
+    const mass = cls['CA_MASS'] ?? 0;
+    const spn = cls['CA_SPN_NODULE'] ?? 0;
+    const ptx = cls['CRIT_PNEUMOTHORAX'] ?? 0;
+    const age = this.parsePatientAgeYears();
+    const spnThresh = this.hasSmokeOrOccRisk() || (age !== null && age >= 40) ? 22.0 : 28.0;
+    return fib >= 35.0 || mass >= 20.0 || ptx >= 20.0 || spn >= spnThresh;
+  }
+
+  isHyperinflationFlagged(): boolean {
+    if (this.spectraV2?.hyperinflation_flag !== undefined) {
+      return Boolean(this.spectraV2.hyperinflation_flag);
+    }
+    const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
+    return hyper >= 20.0 || (hyper >= 15.0 && (this.hasSmokeOrOccRisk() || this.selectedSymptoms.length > 0));
+  }
+
   getRiskClass(prob: number): string {
+    const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
     if (prob > 70) return 'high-risk';
-    if (prob > 30) return 'medium-risk';
+    if (prob > 30 || this.isNonTbSafetyNetTriggered() || (this.isHyperinflationFlagged() && hyper >= 20)) {
+      return 'medium-risk';
+    }
     return 'low-risk';
   }
 
   getRiskColor(prob: number): string {
+    const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
     if (prob > 70) return '#dc2626';
-    if (prob > 30) return '#d97706';
+    if (prob > 30 || this.isNonTbSafetyNetTriggered() || (this.isHyperinflationFlagged() && hyper >= 20)) {
+      return '#d97706';
+    }
     return '#16a34a';
   }
 
@@ -961,8 +1060,84 @@ export class HomePage implements OnInit, OnDestroy {
     return loading;
   }
 
+  private async ensureSignedInForAnalyze(): Promise<boolean> {
+    await this.authService.initSession();
+    if (this.authService.isAuthenticated) {
+      await this.pendingAnalysis.clearPendingAnalysis();
+      return true;
+    }
+
+    await this.pendingAnalysis.savePendingAnalysis({
+      payloadBase64: this.payloadBase64 || '',
+      imageDataUrl: this.imageDataUrl ?? null,
+      isDicomSelected: this.isDicomSelected,
+      dicomSelectedName: this.dicomSelectedName,
+      patientName: this.patientName,
+      patientAge: this.patientAge,
+      patientGender: this.patientGender,
+      patientCategory: this.patientCategory,
+      lhiSetting: this.lhiSetting,
+      spirometryStatus: this.spirometryStatus,
+      selectedRiskFactors: [...this.selectedRiskFactors],
+      selectedSymptoms: [...this.selectedSymptoms],
+      currentLang: this.currentLang,
+      autoResume: true,
+      savedAt: Date.now(),
+    });
+
+    await this.presentToast(
+      this.t(
+        'Sila log masuk menggunakan akaun Google untuk meneruskan analisis X-Ray AI.',
+        'Please sign in with your Google account to run AI X-Ray analysis.'
+      )
+    );
+
+    if (this.authService.googleEnabled) {
+      try {
+        await this.authService.loginWithGoogle();
+        await this.pendingAnalysis.clearPendingAnalysis();
+        return this.authService.isAuthenticated;
+      } catch (err: any) {
+        const msg = String(err?.message || '');
+        if (msg === 'REDIRECT_STARTED') {
+          // Biarkan PendingAnalysisService kekal untuk disambung semula apabila pengguna kembali daripada redirect
+          return false;
+        }
+        this.pendingAnalysis.markAutoResumeDisabled();
+        const code = String(err?.code || '');
+        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+          await this.presentToast(
+            this.t(
+              'Log masuk Google dibatalkan. Fail X-Ray dan borang anda masih disimpan — klik Analisa untuk cuba semula.',
+              'Google Sign-In was cancelled. Your uploaded CXR and form remain preserved — click Analyze to retry.'
+            )
+          );
+          return false;
+        }
+        // Jika Google Sign-In terhalang oleh ralat selain batal pengguna, tawarkan modal log masuk sebagai sandaran
+        const modalUser = await this.openAuthModal('analyze', 'login');
+        if (modalUser) {
+          await this.pendingAnalysis.clearPendingAnalysis();
+          return true;
+        }
+        return false;
+      }
+    }
+
+    const signedIn = await this.openAuthModal('analyze', 'login');
+    if (signedIn) {
+      await this.pendingAnalysis.clearPendingAnalysis();
+      return true;
+    }
+    this.pendingAnalysis.markAutoResumeDisabled();
+    return false;
+  }
+
   async analyzeImage() {
     if (!this.payloadBase64 || this.isValidating) return;
+
+    const authed = await this.ensureSignedInForAnalyze();
+    if (!authed) return;
 
     this.isValidating = true;
     this.currentStep = 'validating';
@@ -1003,7 +1178,7 @@ export class HomePage implements OnInit, OnDestroy {
       this.imageService.sendImage({
         image: this.payloadBase64,
         xray_image_b64: this.imageDataUrl ?? undefined,
-        patient_name: this.patientName.trim() || this.t('Tiada Maklumat', 'Not Provided'),
+        patient_name: this.patientName.trim() || this.t('Tidak Dinyatakan', 'Not Provided'),
         patient_age: this.patientAge.trim() || '—',
         patient_gender: this.patientGender || '—',
         patient_category: this.patientCategory || 'Contact Tracing',
@@ -1022,8 +1197,8 @@ export class HomePage implements OnInit, OnDestroy {
           this.analysisLang = res.lang || this.currentLang;
           this.tbProbability = Math.max(0.1, +Number(res.probability || 0).toFixed(1));
           this.diagnosisLabel = res.diagnosis || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.0';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2 (ConvNeXt-Tiny 384)';
+          this.schemaVersion = res.schema_version || 'spectra-v2.1.1';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.1.1 (ConvNeXt-Tiny 512px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -1038,6 +1213,8 @@ export class HomePage implements OnInit, OnDestroy {
           this.spectraV2 = res.spectra_v2 ? Object.freeze({ ...res.spectra_v2 }) : null;
           this.qualityAssessment = res.quality_assessment ? Object.freeze({ ...res.quality_assessment }) : null;
           this.lhiTriage = res.lhi_triage ? Object.freeze({ ...res.lhi_triage }) : null;
+          this.safetyBanners = Object.freeze([...(res.safety_banners || res.spectra_v2?.safety_banners || [])]) as any;
+          this.triggeredRules = Object.freeze([...(res.triggered_rules || res.spectra_v2?.triggered_rules || [])]) as any;
           this.isInferenceLocked = true;
 
           // Segerakkan bahasa jika pengguna menukar pill sewaktu analisis sedang berjalan
@@ -1074,6 +1251,16 @@ export class HomePage implements OnInit, OnDestroy {
           this.isValidating = false;
           this.currentStep = '';
           this.analysisPhase = 0;
+          if (Number(err?.status || 0) === 401) {
+            void this.authService.logout();
+            this.presentToast(
+              this.t(
+                'Sila log masuk menggunakan akaun Google untuk meneruskan analisis X-Ray AI.',
+                'Please sign in with your Google account to run AI X-Ray analysis.'
+              )
+            );
+            return;
+          }
           this.presentToast(
             this.t(
               'Ralat semasa menganalisis imej X-Ray Dada.',
@@ -1126,12 +1313,15 @@ export class HomePage implements OnInit, OnDestroy {
     this.modelVersion = '';
     this.qualityAssessment = null;
     this.lhiTriage = null;
+    this.safetyBanners = [];
+    this.triggeredRules = [];
 
     this.hasSelectedImage = false;
     this.errorMsg = undefined;
     this.generatedReportHtml = null;
     this.isReportLocked = false;
     this.pendingReportToken = null;
+    void this.pendingAnalysis.clearPendingAnalysis();
     this.scrollToTopSmooth();
   }
 
@@ -1230,8 +1420,9 @@ export class HomePage implements OnInit, OnDestroy {
   isSpirometryRecommended(): boolean {
     if (this.lhiTriage) return this.lhiTriage.spirometry_recommended;
     return (
+      this.isHyperinflationFlagged() ||
       /belum|not performed|obstruk|obstructive/i.test(this.spirometryStatus) ||
-      this.selectedRiskFactors.some((r) => /merokok|pekerjaan|smok|occupational/i.test(r))
+      this.selectedRiskFactors.some((r) => /merokok|vape|pekerjaan|smok|occupational|852/i.test(r))
     );
   }
 
@@ -1262,8 +1453,14 @@ export class HomePage implements OnInit, OnDestroy {
         'Consider Tier 3 rapid molecular assays (GeneXpert MTB/RIF, TB-LAMP, IGRA), Sputum AFB ×3, pulmonary function testing (Spirometry / FeNO), and National Lung Health Registry entry.'
       );
     }
+    if (this.isHyperinflationFlagged() || this.isNonTbSafetyNetTriggered()) {
+      return this.t(
+        'Jalankan ujian fungsi paru-paru Spirometri (Tier 1) bagi menilai saluran udara / COPD, semakan klinikal Pegawai Perubatan terhadap perubahan bukan-TB, serta daftarkan ke National Lung Health Registry.',
+        'Perform Tier 1 Spirometry to evaluate airway obstruction / COPD, obtain Medical Officer clinical review for non-TB radiographic changes, and log into the National Lung Health Registry.'
+      );
+    }
     return this.t(
-      'Rekodkan keputusan saringan ke National Lung Health Registry serta jalankan saringan LTBI (IGRA / Mantoux) bagi kontak rapat TB.',
+      'Rekodkan keputusan saringan ke National Lung Health Registry, tawarkan Spirometri asas jika berisiko, serta jalankan saringan LTBI (IGRA / Mantoux) bagi kontak rapat TB.',
       'Record screening findings in the National Lung Health Registry, offer baseline Tier 1 Spirometry if at risk, and perform LTBI screening (IGRA / Mantoux) for close TB contacts.'
     );
   }
@@ -1278,10 +1475,16 @@ export class HomePage implements OnInit, OnDestroy {
         'Urgent Medical Officer / Respiratory escalation: initiate guideline-directed TB therapy (DOT or VOT), consider Low-Dose CT (LDCT) if nodular/mass lesions warrant malignancy downstaging (Stage 1–2), and assess OTA Program & PFET eligibility.'
       );
     }
-    if (this.tbProbability > 30) {
+    if (this.tbProbability > 30 || this.isNonTbSafetyNetTriggered() || this.isHyperinflationFlagged()) {
       return this.t(
-        'Semakan klinikal Pegawai Perubatan (MO): pertimbangkan Low-Dose CT (LDCT) jika ada nodul berterusan, pastikan ubat penyedut asma/COPD tepat (elak SABA tunggal), & pemulihan pernafasan jika perlu.',
-        'MO clinical correlation: consider Low-Dose CT (LDCT) for persistent nodules, optimise inhaled COPD/Asthma controller therapy (avoid SABA monotherapy), & offer Pulmonary Rehabilitation.'
+        'Semakan klinikal Pegawai Perubatan (MO): pertimbangkan Low-Dose CT (LDCT) jika ada nodul/ketulan/parut bukan-TB berterusan, optimumkan terapi penyedut COPD/asma berasaskan Spirometri, & pemulihan pernafasan jika perlu.',
+        'MO clinical correlation: consider Low-Dose CT (LDCT) for persistent nodules/mass/non-TB changes, optimise Spirometry-guided COPD/Asthma inhaler therapy, & offer Pulmonary Rehabilitation.'
+      );
+    }
+    if (this.isQaSuboptimal() || this.hasHighRiskProfile()) {
+      return this.t(
+        'Semakan klinikal Pegawai Perubatan (MO) tetap disyorkan (kualiti filem suboptimum / faktor risiko aktif), ulang CXR atau ujian fungsi paru-paru jika perlu, serta sokongan berhenti merokok (Akta 852).',
+        'Clinical Medical Officer (MO) correlation remains advised (suboptimal film quality / active risk factors), repeat CXR or lung function testing if indicated, alongside Act 852 cessation support.'
       );
     }
     return this.t(
@@ -1291,10 +1494,13 @@ export class HomePage implements OnInit, OnDestroy {
   }
 
   isEffusionDominant(): boolean {
+    if (this.spectraV2?.primary_risk_driver === 'non_tb_effusion') {
+      return true;
+    }
     const eff = this.detailScores?.['effusion'] ?? 0;
     const cav = this.detailScores?.['cavitation'] ?? 0;
     const nod = this.detailScores?.['nodules'] ?? 0;
-    return eff >= 35 && cav < 25 && nod < 25 && this.tbProbability > 30;
+    return eff >= 35 && cav < 50 && nod < 25 && this.tbProbability > 30;
   }
 
   getProbabilityDescription(): string {
@@ -1302,10 +1508,10 @@ export class HomePage implements OnInit, OnDestroy {
     const spn = this.spectraV2?.supported_classes_pct?.['CA_SPN_NODULE'] ?? 0;
     const mass = this.spectraV2?.supported_classes_pct?.['CA_MASS'] ?? 0;
 
-    if (ptx >= 35) {
+    if (ptx >= 20) {
       return this.t(
-        `AMARAN KECEMASAN AI (Pneumotoraks ${ptx.toFixed(1)}%): Dikesan tanda kecemasan pada ruang pleura. Sila dapatkan semakan segera Pegawai Perubatan (MO) sekarang.`,
-        `CRITICAL AI ALERT (Pneumothorax ${ptx.toFixed(1)}%): Acute pleural abnormality suspected. Obtain immediate bedside Medical Officer (MO) assessment.`
+        `AMARAN KECEMASAN [BS-1] (Pneumotoraks ${ptx.toFixed(1)}%): Dikesan tanda kecemasan pada ruang pleura. Sila dapatkan semakan segera Pegawai Perubatan (MO) sekarang.`,
+        `EMERGENCY ALERT [BS-1] (Pneumothorax ${ptx.toFixed(1)}%): Acute pleural abnormality suspected. Obtain immediate bedside Medical Officer (MO) assessment.`
       );
     }
     if (this.isEffusionDominant()) {
@@ -1324,10 +1530,47 @@ export class HomePage implements OnInit, OnDestroy {
         'Terdapat tompokan atau perubahan sederhana pada paru-paru. Padankan dengan gejala pesakit dan pertimbangkan ujian kahak AFB atau GeneXpert MTB/RIF.',
         'Indeterminate or moderate parenchymal changes detected. Correlate clinically with symptoms and consider Sputum AFB, GeneXpert MTB/RIF, or interval follow-up CXR.'
       );
-    } else if (spn >= 35 || mass >= 35) {
+    } else if (this.isNonTbSafetyNetTriggered()) {
+      const fib = this.spectraV2?.supported_classes_pct?.['TB_INACT_FIBROSIS'] ?? 0;
+      const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
+      const flagsMs: string[] = [];
+      const flagsEn: string[] = [];
+      if (fib >= 35) {
+        flagsMs.push(`Fibrosis/Parut (${fib.toFixed(1)}%)`);
+        flagsEn.push(`Fibrosis/Scarring (${fib.toFixed(1)}%)`);
+      }
+      if (mass >= 20) {
+        flagsMs.push(`Ketulan (${mass.toFixed(1)}%)`);
+        flagsEn.push(`Mass (${mass.toFixed(1)}%)`);
+      }
+      if (spn >= 22) {
+        flagsMs.push(`Nodul SPN (${spn.toFixed(1)}%)`);
+        flagsEn.push(`SPN Nodule (${spn.toFixed(1)}%)`);
+      }
+      if (ptx >= 25) {
+        flagsMs.push(`Pneumotoraks (${ptx.toFixed(1)}%)`);
+        flagsEn.push(`Pneumothorax (${ptx.toFixed(1)}%)`);
+      }
+      if (hyper >= 15 && this.isHyperinflationFlagged()) {
+        flagsMs.push(`Hiperinflasi/COPD (${hyper.toFixed(1)}%)`);
+        flagsEn.push(`Hyperinflation/COPD (${hyper.toFixed(1)}%)`);
+      }
+      const listMs = flagsMs.length ? flagsMs.join(', ') : `SPN ${spn.toFixed(1)}% / Ketulan ${mass.toFixed(1)}%`;
+      const listEn = flagsEn.length ? flagsEn.join(', ') : `SPN ${spn.toFixed(1)}% / Mass ${mass.toFixed(1)}%`;
       return this.t(
-        `Risiko TB rendah, namun SPECTRA-LHI v2 mengesan bintik/ketulan setempat (SPN ${spn.toFixed(1)}% / Ketulan ${mass.toFixed(1)}%). Disyorkan semakan Pegawai Perubatan & pertimbangan LDCT mengikut LHI 2025–2030.`,
-        `Low AI TB probability, but SPECTRA-LHI v2 flagged a focal nodular/mass signal (SPN ${spn.toFixed(1)}% / Mass ${mass.toFixed(1)}%). Clinical MO evaluation and LDCT workup advised under LHI 2025–2030.`
+        `Risiko TB aktif rendah, namun SPECTRA-LHI v2 mengesan perubahan radiologi bukan-TB ketara (${listMs}). Semakan klinikal Pegawai Perubatan (MO), penilaian LDCT mengikut LHI 2025–2030, atau ulangan CXR amat disyorkan.`,
+        `Low AI TB probability, but SPECTRA-LHI v2 flagged significant non-TB radiographic changes (${listEn}). Mandatory Medical Officer (MO) evaluation, interval CXR, or LHI 2025–2030 LDCT workup is advised.`
+      );
+    } else if (this.isHyperinflationFlagged()) {
+      const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
+      return this.t(
+        `Tiada tanda TB aktif dikesan, namun dikesan isyarat Hiperinflasi / Paru-paru Mengembang (${hyper.toFixed(1)}%) yang serasi dengan perubahan saluran udara atau COPD. Disyorkan ujian Spirometri (Tier 1) serta semakan Pegawai Perubatan (MO).`,
+        `No active TB infiltrate detected, however pulmonary hyperinflation (${hyper.toFixed(1)}%) compatible with airway disease / COPD was flagged. Tier 1 Spirometry and Medical Officer (MO) clinical review are advised.`
+      );
+    } else if (this.isQaSuboptimal()) {
+      return this.t(
+        'Skor TB AI rendah dalam imbasan ini, namun kualiti teknikal imej adalah Suboptimum (artifak / penanda anatomi terhalang). Semakan Pegawai Perubatan (MO) dan pertimbangan ulangan filem CXR tetap diperlukan sebelum menolak kelainan klinikal.',
+        'Low AI TB probability in this scan, however technical image quality is Suboptimal (artifact / obscured landmark). Formal Medical Officer (MO) review and consideration of a repeat CXR remain necessary before excluding pathology.'
       );
     } else {
       return this.t(
@@ -1471,6 +1714,21 @@ Jawapan anda mestilah:
         `Padankan keputusan X-Ray dengan gejala pesakit dan pertimbangkan ujian Kahak AFB / GeneXpert MTB/RIF atau ulangan CXR mengikut penilaian Pegawai Perubatan (MO).${ldctSuffix}`,
         `Correlate findings with clinical symptoms and consider Sputum AFB / GeneXpert MTB/RIF or interval follow-up CXR under Medical Officer (MO) guidance.${ldctSuffix}`
       );
+    } else if (this.isNonTbSafetyNetTriggered()) {
+      return this.t(
+        `Skor TB aktif rendah, namun perubahan radiologi bukan-TB ketara dikesan (${(this.spectraV2?.non_tb_safety_reasons ?? []).join(', ') || 'kelainan setempat'}). Semakan klinikal Pegawai Perubatan (MO) dan pertimbangan ulangan CXR / LDCT amat diperlukan.${ldctSuffix}`,
+        `Low active TB probability, but significant non-TB radiographic changes were detected. Formal Medical Officer (MO) assessment and interval CXR / LDCT correlation are mandatory.${ldctSuffix}`
+      );
+    } else if (this.isHyperinflationFlagged()) {
+      return this.t(
+        `Tiada tanda TB aktif dikesan, namun dikesan isyarat Hiperinflasi / COPD. Sila rujuk Pegawai Perubatan (MO) dan jalankan ujian Spirometri (Tier 1) mengikut penilaian klinikal LHI.${ldctSuffix}`,
+        `No active TB detected, however hyperinflation / COPD changes are present. Refer for Medical Officer (MO) review and Tier 1 Spirometry per LHI guidance.${ldctSuffix}`
+      );
+    } else if (this.isQaSuboptimal() || this.hasHighRiskProfile()) {
+      return this.t(
+        `Tiada tanda Tibi Paru-paru aktif dikesan dalam skop AI, namun oleh kerana kualiti imej suboptimum / faktor risiko atau gejala pesakit aktif, semakan Pegawai Perubatan (MO) dan pertimbangan ulangan CXR / ujian lanjut tetap perlu (atau jika batuk >= 2 minggu).${ldctSuffix}`,
+        `No active PTB lesion detected within AI scope, however given suboptimal film quality or active risk factors/symptoms, formal Medical Officer (MO) review and repeat CXR / targeted workup remain required (or if cough >= 2 weeks).${ldctSuffix}`
+      );
     } else {
       return this.t(
         `Tiada tanda Tibi Paru-paru aktif dikesan dalam skop AI. Semakan Pegawai Perubatan (MO) tetap perlu bagi saiz jantung (CTR), mediastinum, pneumotoraks kecil, atau jika pesakit mengalami batuk >= 2 minggu.${ldctSuffix}`,
@@ -1602,53 +1860,93 @@ Jawapan anda mestilah:
   // ==========================================================
   // Pembantu Telemetri SPECTRA-LHI v2 & Kalibrasi Bayes
   // ==========================================================
+  parsePatientAgeYears(): number | null {
+    const s = (this.patientAge || '').trim().toLowerCase();
+    if (!s) return null;
+    const m = s.match(/(\d+(?:\.\d+)?)/);
+    if (!m) return null;
+    const num = parseFloat(m[1]);
+    if (Number.isNaN(num) || num < 0) return null;
+    if (/(hari|day)/.test(s)) return num / 365;
+    if (/(minggu|week|wk)/.test(s)) return num / 52;
+    if (/(bulan|bln|month|mo)/.test(s) || /\d\s*m\b/.test(s)) return num / 12;
+    return num;
+  }
+
   getCtrDisplay(): string {
-    if (this.spectraV2?.ctr == null) return 'N/A';
+    if (!this.spectraV2 || this.spectraV2.ctr == null || this.spectraV2.ctr_valid === false) {
+      return this.t('T/D', 'N/A');
+    }
     return this.spectraV2.ctr.toFixed(2);
   }
 
   getCtrStatus(): { label: string; cssClass: string; note: string } {
     const v2 = this.spectraV2;
-    if (!v2 || v2.ctr == null) {
+    if (!v2 || v2.ctr == null || v2.ctr_valid === false) {
       return {
-        label: this.t('Tiada Data', 'No Data'),
-        cssClass: 'ctr-neutral',
-        note: this.t(
-          'Ukuran nisbah saiz jantung (CTR) automatik tidak dapat dilakukan bagi imej ini.',
-          'Automated cardiothoracic ratio (CTR) measurement is unavailable for this image.'
-        ),
-      };
-    }
-    if (v2.ctr_valid === false) {
-      return {
-        label: this.t('Perlu Semakan MO', 'Manual MO Review'),
+        label: this.t('Tidak Dapat Diukur (Sempadan Terlindung)', 'Not Measurable (Border Obscured)'),
         cssClass: 'ctr-warn',
         note: this.t(
-          `Anggaran CTR ialah ${v2.ctr.toFixed(2)}, namun kualiti tarikan nafas atau sudut AP rendah — sila sahkan secara manual oleh Pegawai Perubatan (MO).`,
-          `Measured CTR is ${v2.ctr.toFixed(2)}, but inspiratory depth or AP projection QA is low — verify manually.`
+          'Sempadan jantung atau hemidiafragma terlindung oleh kelegapan atau projeksi AP — sila sahkan saiz jantung secara manual oleh Pegawai Perubatan (MO).',
+          'Cardiac or hemidiaphragmatic silhouette is obscured by opacity or AP projection — manual Medical Officer (MO) review is required.'
         ),
       };
     }
-    if (v2.ctr > 0.5) {
+
+    const ageYears = this.parsePatientAgeYears();
+    const isInfant = ageYears !== null && ageYears < 1;
+    const isPediatric = ageYears !== null && ageYears < 18;
+    const ctrLimit = isInfant ? 0.6 : isPediatric ? 0.55 : 0.5;
+    const cardioPct = v2.supported_classes_pct?.['CARDIO_CARDIOMEGALY'];
+    const apCaveat = v2.ctr > ctrLimit && cardioPct !== undefined && cardioPct < 25;
+
+    const pedNote = isPediatric
+      ? this.t(
+          ' Julat normal CTR kanak-kanak lebih tinggi daripada dewasa; sahkan mengikut umur.',
+          ' Normal pediatric CTR ranges are higher than adult thresholds; correlate with patient age.'
+        )
+      : '';
+    const apNote = apCaveat
+      ? this.t(
+          ' Nilai CTR mungkin meningkat jika filem diambil secara pandangan AP atau kurang tarik nafas — sila sahkan secara klinikal.',
+          ' CTR may appear elevated on AP projections or with suboptimal inspiration — correlate clinically.'
+        )
+      : '';
+
+    if (v2.ctr > ctrLimit) {
       return {
-        label:
-          v2.ctr >= 0.55
+        label: isPediatric
+          ? this.t(`Melebihi Julat Pediatrik (> ${ctrLimit.toFixed(2)})`, `Above Pediatric Range (> ${ctrLimit.toFixed(2)})`)
+          : v2.ctr >= 0.55
             ? this.t('Jantung Membesar (Kardiomegali)', 'Marked Cardiomegaly')
             : this.t('Sempadan Membesar (> 0.50)', 'Borderline Cardiomegaly (> 0.50)'),
         cssClass: 'ctr-high',
-        note: this.t(
-          `Nisbah CTR ${v2.ctr.toFixed(2)} melebihi paras normal (> 0.50). Disyorkan semakan Pegawai Perubatan untuk menilai saiz jantung.`,
-          `CTR ${v2.ctr.toFixed(2)} exceeds the 0.50 upper PA threshold. Clinician correlation for cardiomegaly is advised.`
-        ),
+        note:
+          this.t(
+            `Nisbah CTR ${v2.ctr.toFixed(2)} melebihi paras rujukan ${ctrLimit.toFixed(2)}. Disyorkan semakan Pegawai Perubatan untuk menilai saiz jantung.`,
+            `CTR ${v2.ctr.toFixed(2)} exceeds the ${ctrLimit.toFixed(2)} upper threshold. Clinician correlation for cardiomegaly is advised.`
+          ) +
+          pedNote +
+          apNote,
       };
     }
+
+    const normalLabel = isInfant
+      ? this.t('Normal Bayi (≤ 0.60)', 'Normal Infant (≤ 0.60)')
+      : isPediatric
+        ? this.t('Normal Pediatrik (≤ 0.55)', 'Normal Pediatric (≤ 0.55)')
+        : 'Normal (≤ 0.50)';
+
     return {
-      label: 'Normal (≤ 0.50)',
+      label: normalLabel,
       cssClass: 'ctr-normal',
-      note: this.t(
-        `Nisbah CTR ${v2.ctr.toFixed(2)} berada dalam paras normal bagi X-Ray PA.`,
-        `CTR ${v2.ctr.toFixed(2)} lies within normal PA projection range (≤ 0.50).`
-      ),
+      note:
+        this.t(
+          `Nisbah CTR ${v2.ctr.toFixed(2)} berada dalam paras normal bagi julat rujukan (≤ ${ctrLimit.toFixed(2)}).`,
+          `CTR ${v2.ctr.toFixed(2)} lies within reference range (≤ ${ctrLimit.toFixed(2)}).`
+        ) +
+        pedNote +
+        apNote,
     };
   }
 
@@ -1664,9 +1962,14 @@ Jawapan anda mestilah:
     label: string;
     pct: number;
     statusClass: string;
+    isExperimental: boolean;
   }> {
     const supported = this.spectraV2?.supported_classes_pct;
     if (!supported) return [];
+    const isMedMass =
+      this.spectraV2?.mass_anatomical_compartment === 'MEDIASTINAL_HILAR' ||
+      (supported['TB_ACT_HILAR_ADENOPATHY'] ?? 0) >= 20 ||
+      (supported['CA_MEDIASTINAL_WIDENING'] ?? 0) >= 25;
     const labelMap: Record<string, string> =
       this.currentLang === 'en'
         ? {
@@ -1674,20 +1977,30 @@ Jawapan anda mestilah:
             TB_ACT_CONSOLIDATION: 'Alveolar / Lobar Consolidation',
             TB_INACT_FIBROSIS: 'Fibrotic Scarring / Apical Cap',
             CA_SPN_NODULE: 'Solitary Pulmonary Nodule (SPN)',
-            CA_MASS: 'Pulmonary Mass Lesion (≥ 3 cm)',
+            CA_MASS: isMedMass ? 'Mediastinal / Hilar Mass — MO Review' : 'Parenchymal Lung Mass',
             AIR_HYPERINFLATION: 'Pulmonary Hyperinflation (COPD)',
             CRIT_PNEUMOTHORAX: 'Pneumothorax (Critical Alert)',
             CARDIO_CARDIOMEGALY: 'Cardiomegaly (CTR > 0.50)',
+            PLEURA_EFFUSION_RIGHT: 'Right Pleural Effusion',
+            PLEURA_EFFUSION_LEFT: 'Left Pleural Effusion',
+            CA_MEDIASTINAL_WIDENING: 'Mediastinal Widening',
+            TB_ACT_HILAR_ADENOPATHY: 'Hilar Adenopathy',
+            ILD_RETICULAR: 'Reticular / Interstitial (ILD)',
           }
         : {
             TB_ACT_INFILTRATE: 'Tompokan / Infiltrat PTB Aktif',
             TB_ACT_CONSOLIDATION: 'Konsolidasi Paru-paru',
             TB_INACT_FIBROSIS: 'Parut Lama / Fibrosis',
             CA_SPN_NODULE: 'Nodul Paru-paru Tunggal (SPN)',
-            CA_MASS: 'Ketulan / Massa Paru-paru',
+            CA_MASS: isMedMass ? 'Massa Mediastinum / Hilar — Semakan MO' : 'Ketulan / Massa Parenkim Paru-paru',
             AIR_HYPERINFLATION: 'Paru-paru Mengembang (COPD)',
             CRIT_PNEUMOTHORAX: 'Pneumotoraks (Kecemasan)',
             CARDIO_CARDIOMEGALY: 'Jantung Membesar (Kardiomegali)',
+            PLEURA_EFFUSION_RIGHT: 'Efusi Pleura Kanan',
+            PLEURA_EFFUSION_LEFT: 'Efusi Pleura Kiri',
+            CA_MEDIASTINAL_WIDENING: 'Pelebaran Mediastinum',
+            TB_ACT_HILAR_ADENOPATHY: 'Pembesaran / Adenopati Hilar',
+            ILD_RETICULAR: 'Corak Retikular / ILD',
           };
 
     return Object.entries(supported)
@@ -1700,6 +2013,7 @@ Jawapan anda mestilah:
           label: labelMap[code] || code.replace(/_/g, ' '),
           pct: +val.toFixed(1),
           statusClass,
+          isExperimental: code === 'CRIT_PNEUMOTHORAX' || code === 'CA_SPN_NODULE',
         };
       })
       .sort((a, b) => b.pct - a.pct);
@@ -1767,7 +2081,7 @@ Jawapan anda mestilah:
   }
 
   buildSbarSummaryText(): string {
-    const nama = this.patientName?.trim() || this.t('Tiada Maklumat', 'Not Provided');
+    const nama = this.patientName?.trim() || this.t('Tidak Dinyatakan', 'Not Provided');
     const umur = this.displayPatientAge(this.patientAge);
     const jantina = this.displayPatientGender(this.patientGender);
     const kategori = this.displayCategoryLabel(this.patientCategory);
@@ -2054,6 +2368,17 @@ Jawapan anda mestilah:
     await sheet.present();
   }
 
+  async signOutUser(): Promise<void> {
+    await this.authService.logout();
+    await this.pendingAnalysis.clearPendingAnalysis();
+    await this.presentToast(
+      this.t(
+        'Anda telah log keluar daripada sesi Google anda.',
+        'You have been signed out of your session.'
+      )
+    );
+  }
+
   private async ensureAuthenticatedForReport(action: PendingReportAction): Promise<boolean> {
     if (!this.currentUser) {
       const signedIn = await this.openAuthModal(action, 'login');
@@ -2139,7 +2464,7 @@ Jawapan anda mestilah:
     if (!this.generatedReportHtml) return;
 
     const sbarText = this.buildSbarSummaryText();
-    const fallbackPatient = this.patientName || this.t('Tiada Maklumat', 'Not Provided');
+    const fallbackPatient = this.patientName || this.t('Tidak Dinyatakan', 'Not Provided');
     const sheet = await this.actionSheetController.create({
       header: this.t(
         'Kongsi Keputusan & Nota Rujukan SBAR',

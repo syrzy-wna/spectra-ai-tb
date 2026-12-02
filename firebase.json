@@ -1,0 +1,31 @@
+{
+  "hosting": {
+    "site": "spectrapkdkn",
+    "public": "app-movil/frontend/www",
+    "ignore": [
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
+    ],
+    "rewrites": [
+      {
+        "source": "/api/**",
+        "run": {
+          "serviceId": "spectrapkdkn",
+          "region": "asia-southeast1"
+        }
+      },
+      {
+        "source": "/{analyze-image,validate-xray,preview-image,recommendation,chat,ping,healthz}",
+        "run": {
+          "serviceId": "spectrapkdkn",
+          "region": "asia-southeast1"
+        }
+      },
+      {
+        "source": "**",
+        "destination": "/index.html"
+      }
+    ]
+  }
+}

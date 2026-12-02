@@ -1,0 +1,56 @@
+steps:
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "build"
+      - "-t"
+      - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn:$BUILD_ID"
+      - "-t"
+      - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn:latest"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    args:
+      - "push"
+      - "--all-tags"
+      - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn"
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    entrypoint: "gcloud"
+    args:
+      - "run"
+      - "deploy"
+      - "spectrapkdkn"
+      - "--image"
+      - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn:$BUILD_ID"
+      - "--region"
+      - "asia-southeast1"
+      - "--platform"
+      - "managed"
+      - "--allow-unauthenticated"
+      - "--port"
+      - "8080"
+      - "--memory"
+      - "4Gi"
+      - "--cpu"
+      - "2"
+      - "--cpu-boost"
+      - "--concurrency"
+      - "4"
+      - "--timeout"
+      - "300"
+      - "--min-instances"
+      - "0"
+      - "--max-instances"
+      - "5"
+      - "--no-cpu-throttling"
+      - "--update-env-vars"
+      - "OPENROUTER_MODEL=deepseek/deepseek-chat-v3.1,HF_HUB_OFFLINE=1,TRANSFORMERS_OFFLINE=1,GCS_ARCHIVE_BUCKET=spectrapkdkn-dev-archive,GCS_ARCHIVE_ENABLED=1,SPECTRA_ADMIN_EMAILS=zero4eleven@gmail.com,SPECTRA_AUTH_ENFORCE_REPORT=1,SPECTRA_FIREBASE_PROJECT_ID=gen-lang-client-0742709224,SPECTRA_MODEL_VERSION=v2_1"
+
+images:
+  - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn:$BUILD_ID"
+  - "asia-southeast1-docker.pkg.dev/$PROJECT_ID/spectrapkdkn-repo/spectrapkdkn:latest"
+
+options:
+  machineType: "E2_HIGHCPU_8"
+
+timeout: "1200s"
