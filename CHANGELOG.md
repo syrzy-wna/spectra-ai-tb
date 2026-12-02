@@ -2,6 +2,29 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.2.0-prep] — 2026-12-02 (Round 2: Clean Dataset Pipeline, Colab Pro Training & Calibration Prep)
+
+> **Training & Metrics Status:** `PENDING_GPU_RUN` (awaiting execution of `SPECTRA_v2_2_Train_Colab_Pro.ipynb` on Google Colab Pro L4/A100).  
+> **Governance Status:** Remains `NO-GO / PILOT ONLY` until Colab Pro training, post-training calibration/threshold locking, and Round 3 Frozen Tier-1 + Holdout validation pass.
+
+### Added / Changed (Pre-Training Pipeline)
+- **Leak-Free Multi-Source Dataset Builder (`deep-learning/spectra-lhi-v2_2/`):**
+  - Enforced strict **SHA-256 + 64-bit DCT pHash + 256-bit dHash** exclusion vault blocking all Frozen Tier-1 Validation images (Shenzhen 662 + Montgomery 138 = 800) and External Holdouts (Radiopaedia 30 + Radiology Masterclass 29), including hidden copies inside TBX11K, outputting `dedup_verification_report_v2.2.json`.
+  - Built patient-level 70% train / 15% val / 15% internal_test stratified splitter (`dataset_builder_v2_2.py`) with oversampling of Pneumothorax & SPN strictly inside `train` (`>= 1,500` target), explicit PTB hard-negative tagging (non-TB consolidation, fibrosis, mass), explicit documented CheXpert uncertainty policy (`multi_domain`), SIIM-ACR primary Pneumothorax labeling (avoiding NIH NLP chest-tube shortcut + `audit_nih_chest_tube_shortcut`), `dataset_manifest_v2.2.csv` (`label_source=single`), human double-read review package, and Colab Pro sharded `.tar` SSD packer (`colab_shard_packer_v2_2.py`).
+- **`v2.2` Architecture, Losses, Augmentation & Colab Notebook (`model_v2_2.py`, `losses_v2_2.py`, `augment_v2_2.py`, `train_v2_2.py`, `SPECTRA_v2_2_Train_Colab_Pro.ipynb`):**
+  - Added Colab Pro (L4/A100) notebook with Kaggle credential & direct Colab-SSD dataset downloader cell (keeping raw Kaggle datasets off local PC), sharded SSD extraction, zero-leakage gate, auto-resume, and validation-driven `768px` / `convnext_small` SPN fallback toggles.
+  - Separate per-class convolutional spatial heads over shared ConvNeXt-Tiny/Small + FPN multi-scale backbone + auxiliary 4-compartment anatomy head (`parenchyma`, `mediastinum`, `pleura`, `cardiac`), unfreezing last 2 backbone stages first.
+  - Removed model-level aggregate effusion head: trains per-side `PLEURA_EFFUSION_RIGHT` and `PLEURA_EFFUSION_LEFT` ONLY (`5-Sign Effusion = max(Right, Left)` deterministically in runtime).
+  - Weighted `BCEWithLogitsLoss` + Focal Loss (`gamma=2.0`) on `CRIT_PNEUMOTHORAX` & `CA_SPN_NODULE` + PTB hard-negative weighting.
+  - Safe horizontal flip (`p=0.5`) atomically swapping Left/Right effusion labels and lung/costophrenic segmentation masks, ±7° rotation, random CLAHE, and hard crop guard (`<= 15%`).
+  - Added Colab-resilient per-epoch atomic Drive/GCS persistence (`last.pt`, `best.pt`, `experiment_log.json` with seed & git hash) and `--resume`.
+- **Calibration, Threshold Locking, Anti-Saturation & Runtime Verification (`calibrate_and_export_v2_2.py`, `config/thresholds_v2.2.yaml`, Runtime):**
+  - Added per-class out-of-fold Platt vs Isotonic calibration comparator selecting lowest ECE (`target < 0.05`) and exporting `calibration_report_v2.2.csv` + `calibrator_v2_2.npz`.
+  - Added locked YAML threshold selector (`PTB`/`Pneumothorax` at val `sensitivity >= 0.90`; `banner_threshold_pneumo` at val `sensitivity >= 0.95`; other classes maximizing Youden's J at `specificity >= 0.80`).
+  - Removed hardcoded `88.0` / `99.0` display/inference score saturation clamps across runtime (`spectra_lhi_v2_runtime.py`), legacy server path, and `report_generator.py`, and verified end-to-end `v2.2` TorchScript loading inside `SpectraV2Engine`.
+
+---
+
 ## [v2.1.1] — 2026-11-28 (Round 1: Safety Rule Engine, Display Consistency & QA — NO Model Retraining)
 
 > **Regulatory / Pilot Status:** `NO-GO / PILOT ONLY (with 100% mandatory MO review)` pending Rounds 2 and 3.  

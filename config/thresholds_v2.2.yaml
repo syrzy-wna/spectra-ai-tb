@@ -1,0 +1,67 @@
+version: v2.2
+status: PENDING_GPU_RUN
+locked_at_utc: PENDING_GPU_RUN
+notes: >
+  Generated template for SPECTRA-LHI v2.2. Values below remain interim v2.1.1 defaults
+  until `calibrate_and_export_v2_2.py` populates them strictly from Colab Pro validation outputs.
+selection_policy:
+  ptb_and_pneumothorax_clinical: "validation sensitivity >= 0.90 (maximize specificity)"
+  banner_threshold_pneumo: "validation sensitivity >= 0.95 (replaces v2.1.1 interim 20% constant)"
+  all_other_classes: "maximize Youden J subject to validation specificity >= 0.80"
+safety_banners:
+  banner_threshold_pneumo: 0.20
+  banner_threshold_pneumo_pct: 20.0
+  val_sensitivity: PENDING_GPU_RUN
+  val_specificity: PENDING_GPU_RUN
+classes:
+  TB_ACT_INFILTRATE:
+    threshold: PENDING_GPU_RUN
+    rule: sens_ge_0.90
+  TB_ACT_CONSOLIDATION:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  TB_ACT_CAVITATION:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  TB_ACT_MILIARY:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  TB_ACT_HILAR_ADENOPATHY:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  TB_INACT_FIBROSIS:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  TB_INACT_CALCIFICATION:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  CA_SPN_NODULE:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  CA_MASS:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  CA_MEDIASTINAL_WIDENING:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  AIR_BRONCHIECTASIS:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  AIR_HYPERINFLATION:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  ILD_RETICULAR:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  CRIT_PNEUMOTHORAX:
+    threshold: PENDING_GPU_RUN
+    rule: sens_ge_0.90
+  PLEURA_EFFUSION_RIGHT:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  PLEURA_EFFUSION_LEFT:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80
+  CARDIO_CARDIOMEGALY:
+    threshold: PENDING_GPU_RUN
+    rule: youden_spec_ge_0.80

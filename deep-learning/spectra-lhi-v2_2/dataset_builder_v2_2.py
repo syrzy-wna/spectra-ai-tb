@@ -1,0 +1,910 @@
+"""SPECTRA-LHI v2.2 Leak-Free Dataset Builder (35k-45k target, >=1,500/class), Patient-Level Split & Double-Read Package."""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+import json
+from pathlib import Path
+import re
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import pandas as pd
+
+if __package__ in (None, ""):
+    from pathlib import Path as _P
+    import sys as _S
+    _S.path.insert(0, str(_P(__file__).resolve().parent))
+    import _bootstrap  # noqa: F401
+    __package__ = "spectra_lhi_v2_2"
+
+from spectra_lhi_v2.dataset_curate import SUPPORTED_IMAGE_EXTS
+from spectra_lhi_v2.dicom_windowing_and_cr_restore import letterbox_1to1
+from spectra_lhi_v2.ontology_v2 import (
+    ALL_LABELS,
+    LABEL_NEGATIVE,
+    LABEL_POSITIVE,
+    LABEL_UNANNOTATED,
+    LABEL_UNCERTAIN,
+    PATHOLOGY_LABELS,
+    QA_LABELS,
+)
+from spectra_lhi_v2.prepare_real_dataset import NIH_LABEL_MAP
+from . import (
+    ANATOMY_COMPARTMENTS,
+    CHEXPERT_UNCERTAINTY_POLICIES,
+    COMPARTMENT_TO_CLASSES,
+    V22_CLASS_MIN_TRAIN_POSITIVES,
+)
+from .anti_leakage_dedup_v2_2 import (
+    Tier1AndHoldoutExclusionVault,
+    compute_phash64,
+    compute_sha256,
+    filter_and_deduplicate_records,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _empty_targets(default_val: int = LABEL_UNANNOTATED) -> Dict[str, int]:
+    return {lbl: int(default_val) for lbl in ALL_LABELS}
+
+
+def derive_anatomy_targets(targets: Mapping[str, int]) -> Dict[str, int]:
+    """Derive 4-compartment auxiliary anatomy supervision from active pathology targets."""
+    out: Dict[str, int] = {}
+    for comp in ANATOMY_COMPARTMENTS:
+        cls_list = COMPARTMENT_TO_CLASSES[comp]
+        states = [int(targets.get(c, LABEL_UNANNOTATED)) for c in cls_list]
+        if any(s == LABEL_POSITIVE for s in states):
+            out[comp] = LABEL_POSITIVE
+        elif any(s == LABEL_NEGATIVE for s in states):
+            out[comp] = LABEL_NEGATIVE
+        else:
+            out[comp] = LABEL_UNANNOTATED
+    return out
+
+
+def compute_is_ptb_hard_negative(targets: Mapping[str, int]) -> bool:
+    """Flag non-TB lung pathologies (consolidation, fibrosis, mass) negative for active PTB."""
+    tb_act = int(targets.get("TB_ACT_INFILTRATE", LABEL_UNANNOTATED))
+    if tb_act != LABEL_NEGATIVE:
+        return False
+    return any(
+        int(targets.get(k, LABEL_UNANNOTATED)) == LABEL_POSITIVE
+        for k in ("TB_ACT_CONSOLIDATION", "TB_INACT_FIBROSIS", "CA_MASS")
+    )
+
+
+def _format_active_labels(targets: Mapping[str, int]) -> str:
+    pos = [lbl for lbl in PATHOLOGY_LABELS if int(targets.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE]
+    return "|".join(pos) if pos else "NO_FINDING_OR_UNANNOTATED"
+
+
+# ---------------------------------------------------------------------------
+# Multi-Source Loaders (Strict Anti-Leakage + Clinical Label Hygiene)
+# ---------------------------------------------------------------------------
+
+
+def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Collect TBX11K records while tagging Shenzhen/Montgomery candidates for vault rejection.
+
+    Maps active TB sub-labels (miliary, cavitation, infiltrate) and sets non-TB consolidation/fibrosis/mass
+    or sick-non-TB images as explicit PTB hard negatives.
+    """
+    if not tbx_dir.exists():
+        return []
+    meta_map: Dict[str, Dict[str, Any]] = {}
+    if csv_path and csv_path.exists():
+        df = pd.read_csv(csv_path)
+        for _, row in df.iterrows():
+            fn = str(row.get("fname") or row.get("file_name") or row.get("image_id") or "")
+            if fn:
+                meta_map[Path(fn).name] = dict(row)
+
+    records: List[Dict[str, Any]] = []
+    for p in sorted(tbx_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
+            continue
+        p_low = str(p).lower()
+        row_meta = meta_map.get(p.name, {})
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        # Note: Shenzhen/Montgomery sub-collections inside TBX11K are intentionally still passed through
+        # Tier1AndHoldoutExclusionVault which blocks them by filename + SHA-256 + pHash + dHash!
+        src_hint = str(row_meta.get("source") or row_meta.get("dataset") or p.parent.name)
+        notes = str(row_meta.get("findings") or row_meta.get("target") or p_low).lower()
+
+        is_hard_neg = False
+        if "sick" in p_low or "non_tb" in notes or "non-tb" in notes:
+            targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
+            targets["TB_ACT_CAVITATION"] = LABEL_NEGATIVE
+            targets["TB_ACT_MILIARY"] = LABEL_NEGATIVE
+            targets["TB_ACT_CONSOLIDATION"] = LABEL_POSITIVE
+            is_hard_neg = True
+        elif "health" in p_low or "normal" in notes:
+            for k in ("TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_ACT_CAVITATION", "TB_ACT_MILIARY"):
+                targets[k] = LABEL_NEGATIVE
+        elif "tb" in p_low or "active" in notes or "latent" in notes:
+            if "latent" in notes or "inactive" in notes:
+                targets["TB_INACT_FIBROSIS"] = LABEL_POSITIVE
+                targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
+                is_hard_neg = True
+            else:
+                targets["TB_ACT_INFILTRATE"] = LABEL_POSITIVE
+                if "miliar" in notes:
+                    targets["TB_ACT_MILIARY"] = LABEL_POSITIVE
+                if "cavit" in notes:
+                    targets["TB_ACT_CAVITATION"] = LABEL_POSITIVE
+
+        pid = str(row_meta.get("patient_id") or f"tbx_{p.stem}")
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": f"{src_hint}_{p.name}",
+                "source": "TBX11K",
+                "patient_id": pid,
+                "age_years": row_meta.get("age"),
+                "sex": row_meta.get("sex"),
+                "view_position": str(row_meta.get("view") or "PA"),
+                "targets": targets,
+                "is_ptb_hard_negative": is_hard_neg or compute_is_ptb_hard_negative(targets),
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": row_meta.get("bboxes") or [],
+            }
+        )
+    return records
+
+
+def collect_siim_acr_pneumothorax_v2_2(siim_dir: Path, meta_csv: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Collect SIIM-ACR Pneumothorax (primary source with radiologist masks; NO NIH NLP shortcut)."""
+    if not siim_dir.exists():
+        return []
+    mask_map: Dict[str, int] = {}
+    if meta_csv and meta_csv.exists():
+        df = pd.read_csv(meta_csv)
+        for _, row in df.iterrows():
+            iid = str(row.get("ImageId") or row.get("image_id") or "")
+            enc = str(row.get("EncodedPixels") or row.get("has_pneumothorax") or "").strip()
+            if iid:
+                is_pos = 0 if enc in ("", "-1", "0", "nan", "None") else 1
+                mask_map[iid] = max(mask_map.get(iid, 0), is_pos)
+
+    records: List[Dict[str, Any]] = []
+    for p in sorted(siim_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
+            continue
+        if "mask" in p.stem.lower():
+            continue
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        stem = p.stem
+        pos = mask_map.get(stem, 1 if "pos" in str(p).lower() else 0)
+        targets["CRIT_PNEUMOTHORAX"] = LABEL_POSITIVE if pos == 1 else LABEL_NEGATIVE
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "SIIM_ACR_Pneumothorax",
+                "patient_id": f"siim_{stem}",
+                "view_position": "PA",
+                "targets": targets,
+                "is_ptb_hard_negative": False,
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": [],
+            }
+        )
+    return records
+
+
+def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dict[str, Any]]:
+    """Collect VinDr-CXR radiologist consensus + bounding-box records (Pneumothorax, SPN/Nodule, Mass, Effusion)."""
+    if not vindr_csv.exists() or not image_dir.exists():
+        return []
+    df = pd.read_csv(vindr_csv)
+    vindr_map = {
+        "nodule/mass": "CA_SPN_NODULE",
+        "spn": "CA_SPN_NODULE",
+        "lung tumor": "CA_MASS",
+        "mass": "CA_MASS",
+        "pneumothorax": "CRIT_PNEUMOTHORAX",
+        "consolidation": "TB_ACT_CONSOLIDATION",
+        "infiltration": "TB_ACT_INFILTRATE",
+        "pulmonary fibrosis": "TB_INACT_FIBROSIS",
+        "cardiomegaly": "CARDIO_CARDIOMEGALY",
+        "mediastinal widening": "CA_MEDIASTINAL_WIDENING",
+        "ild": "ILD_RETICULAR",
+        "calcification": "TB_INACT_CALCIFICATION",
+        "no finding": "__NO_FINDING__",
+    }
+    covered = [
+        "CA_SPN_NODULE",
+        "CA_MASS",
+        "CRIT_PNEUMOTHORAX",
+        "TB_ACT_CONSOLIDATION",
+        "TB_ACT_INFILTRATE",
+        "TB_INACT_FIBROSIS",
+        "CARDIO_CARDIOMEGALY",
+        "CA_MEDIASTINAL_WIDENING",
+        "ILD_RETICULAR",
+        "PLEURA_EFFUSION_RIGHT",
+        "PLEURA_EFFUSION_LEFT",
+    ]
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for _, row in df.iterrows():
+        iid = str(row.get("image_id") or "")
+        if iid:
+            grouped[iid].append(dict(row))
+
+    records: List[Dict[str, Any]] = []
+    for iid, rows in sorted(grouped.items()):
+        p = None
+        for ext in (".png", ".jpg", ".jpeg", ".dcm"):
+            cand = image_dir / f"{iid}{ext}"
+            if cand.exists():
+                p = cand
+                break
+        if p is None:
+            continue
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        for c in covered:
+            targets[c] = LABEL_NEGATIVE
+        boxes: List[Dict[str, Any]] = []
+        for r in rows:
+            cname = str(r.get("class_name") or "").strip().lower()
+            w_img = float(r.get("img_width") or r.get("width") or 1024.0)
+            if cname == "pleural effusion":
+                xmin = float(r.get("x_min") or 0.0)
+                xmax = float(r.get("x_max") or xmin)
+                cx = 0.5 * (xmin + xmax) / max(w_img, 1.0)
+                side = "PLEURA_EFFUSION_RIGHT" if cx < 0.5 else "PLEURA_EFFUSION_LEFT"
+                targets[side] = LABEL_POSITIVE
+                boxes.append({"label": side, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
+            elif cname in vindr_map and vindr_map[cname] != "__NO_FINDING__":
+                v_lbl = vindr_map[cname]
+                targets[v_lbl] = LABEL_POSITIVE
+                if r.get("x_min") is not None and not pd.isna(r.get("x_min")):
+                    boxes.append({"label": v_lbl, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
+
+        pid = str(rows[0].get("patient_id") or f"vindr_{iid}")
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "VinDr_CXR",
+                "patient_id": pid,
+                "view_position": "PA",
+                "targets": targets,
+                "is_ptb_hard_negative": compute_is_ptb_hard_negative(targets),
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": boxes,
+            }
+        )
+    return records
+
+
+def collect_node21_records_v2_2(node21_csv: Path, image_dir: Path) -> List[Dict[str, Any]]:
+    """Optional NODE21 solitary pulmonary nodule (SPN) collector."""
+    if not node21_csv.exists() or not image_dir.exists():
+        return []
+    df = pd.read_csv(node21_csv)
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for _, row in df.iterrows():
+        img_name = str(row.get("img_name") or row.get("image_id") or "")
+        if img_name:
+            grouped[img_name].append(dict(row))
+
+    records: List[Dict[str, Any]] = []
+    for img_name, rows in sorted(grouped.items()):
+        p = image_dir / img_name
+        if not p.exists():
+            continue
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        has_nod = any(int(r.get("label", 0)) == 1 for r in rows)
+        targets["CA_SPN_NODULE"] = LABEL_POSITIVE if has_nod else LABEL_NEGATIVE
+        boxes = [
+            {"label": "CA_SPN_NODULE", "xywh": [r.get("x"), r.get("y"), r.get("width"), r.get("height")]}
+            for r in rows
+            if int(r.get("label", 0)) == 1 and r.get("x") is not None
+        ]
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "NODE21",
+                "patient_id": f"node21_{Path(img_name).stem}",
+                "view_position": "PA",
+                "targets": targets,
+                "is_ptb_hard_negative": False,
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": boxes,
+            }
+        )
+    return records
+
+
+def collect_nih14_relabeled_v2_2(
+    nih_meta: Path,
+    allow_nih_pneumothorax: bool = False,
+) -> List[Dict[str, Any]]:
+    """Collect NIH14 subset excluding NIH NLP pneumothorax by default (chest-tube shortcut prevention)."""
+    if not nih_meta.exists():
+        return []
+    records: List[Dict[str, Any]] = []
+    covered = {
+        "TB_ACT_INFILTRATE",
+        "TB_ACT_CONSOLIDATION",
+        "CA_SPN_NODULE",
+        "CA_MASS",
+        "CARDIO_CARDIOMEGALY",
+        "AIR_HYPERINFLATION",
+        "TB_INACT_FIBROSIS",
+        "PLEURA_EFFUSION_RIGHT",
+        "PLEURA_EFFUSION_LEFT",
+    }
+    if allow_nih_pneumothorax:
+        covered.add("CRIT_PNEUMOTHORAX")
+
+    for line in nih_meta.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        p = Path(r["local_path"])
+        if not p.exists():
+            continue
+        label_names = set(r.get("label_names") or [])
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        for c in covered:
+            targets[c] = LABEL_NEGATIVE
+        for nih_lbl, v2_lbl in NIH_LABEL_MAP.items():
+            if nih_lbl == "Pneumothorax" and not allow_nih_pneumothorax:
+                continue
+            if nih_lbl in label_names and v2_lbl in covered:
+                targets[v2_lbl] = LABEL_POSITIVE
+
+        # Note: NIH ChestX-ray14 is NOT active TB ground truth; treat Consolidation/Fibrosis/Mass as PTB hard negatives
+        if "TB_ACT_INFILTRATE" in targets and "Infiltration" not in label_names:
+            targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
+        if "Effusion" in label_names:
+            targets["PLEURA_EFFUSION_RIGHT"] = LABEL_UNCERTAIN
+            targets["PLEURA_EFFUSION_LEFT"] = LABEL_UNCERTAIN
+
+        txt_blob = " ".join(str(r.get(k, "") or "") for k in ("finding_text", "notes", "report_text")).lower()
+        has_tube = any(kw in txt_blob for kw in ("chest tube", "thoracostomy", "pigtail", "drain"))
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "NIH_ChestXray14_Relabeled",
+                "patient_id": f"nih_{r.get('patient_id')}",
+                "age_years": r.get("patient_age"),
+                "sex": r.get("patient_sex"),
+                "view_position": str(r.get("view_position") or "PA").upper(),
+                "targets": targets,
+                "is_ptb_hard_negative": compute_is_ptb_hard_negative(targets),
+                "has_chest_tube": has_tube,
+                "finding_text": txt_blob,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": r.get("bboxes") or [],
+            }
+        )
+    return records
+
+
+def collect_chexpert_records_v2_2(
+    chexpert_csv: Path,
+    root_dir: Path,
+    uncertainty_policy: str = "multi_domain",
+) -> List[Dict[str, Any]]:
+    """Collect CheXpert records with explicit documented uncertainty policy (`multi_domain` default)."""
+    if uncertainty_policy not in CHEXPERT_UNCERTAINTY_POLICIES:
+        raise ValueError(f"Unknown uncertainty_policy: {uncertainty_policy}")
+    if not chexpert_csv.exists():
+        return []
+    policy_cfg = CHEXPERT_UNCERTAINTY_POLICIES[uncertainty_policy]
+    unc_state = int(policy_cfg["default_target_state"])
+
+    col_map = {
+        "Consolidation": "TB_ACT_CONSOLIDATION",
+        "Cardiomegaly": "CARDIO_CARDIOMEGALY",
+        "Lung Lesion": "CA_SPN_NODULE",
+        "Pneumothorax": "CRIT_PNEUMOTHORAX",
+        "Lung Opacity": "TB_ACT_INFILTRATE",
+    }
+    df = pd.read_csv(chexpert_csv)
+    records: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        rel_p = str(row.get("Path") or row.get("path") or "")
+        if not rel_p:
+            continue
+        p = root_dir / rel_p
+        if not p.exists():
+            continue
+        if "lateral" in rel_p.lower():
+            continue
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        for chx_col, v2_lbl in col_map.items():
+            val = row.get(chx_col)
+            if pd.isna(val):
+                continue
+            v = float(val)
+            if v == 1.0:
+                targets[v2_lbl] = LABEL_POSITIVE
+            elif v == 0.0:
+                targets[v2_lbl] = LABEL_NEGATIVE
+            elif v == -1.0:
+                targets[v2_lbl] = unc_state
+
+        eff_val = row.get("Pleural Effusion")
+        if not pd.isna(eff_val):
+            ev = float(eff_val)
+            if ev == 0.0:
+                targets["PLEURA_EFFUSION_RIGHT"] = LABEL_NEGATIVE
+                targets["PLEURA_EFFUSION_LEFT"] = LABEL_NEGATIVE
+            elif ev == 1.0:
+                targets["PLEURA_EFFUSION_RIGHT"] = LABEL_UNCERTAIN
+                targets["PLEURA_EFFUSION_LEFT"] = LABEL_UNCERTAIN
+            elif ev == -1.0:
+                targets["PLEURA_EFFUSION_RIGHT"] = unc_state
+                targets["PLEURA_EFFUSION_LEFT"] = unc_state
+
+        m = re.search(r"(patient\d+)", rel_p)
+        pid = f"chx_{m.group(1)}" if m else f"chx_{p.stem}"
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "CheXpert",
+                "patient_id": pid,
+                "age_years": row.get("Age"),
+                "sex": row.get("Sex"),
+                "view_position": str(row.get("AP/PA") or row.get("Frontal/Lateral") or "PA").upper(),
+                "targets": targets,
+                "is_ptb_hard_negative": compute_is_ptb_hard_negative(targets),
+                "has_chest_tube": bool(str(row.get("Support Devices") or "") == "1.0"),
+                "label_source": "single",
+                "chexpert_uncertainty_policy": uncertainty_policy,
+                "bboxes": [],
+            }
+        )
+    return records
+
+
+def collect_padchest_records_v2_2(padchest_csv: Path, image_dir: Path) -> List[Dict[str, Any]]:
+    """Collect PadChest filtered frontal subset (PTB/Pneumothorax/SPN/Fibrosis/Effusion/COPD/Cardiomegaly)."""
+    if not padchest_csv.exists() or not image_dir.exists():
+        return []
+    df = pd.read_csv(padchest_csv)
+    kw_map = {
+        "pneumothorax": "CRIT_PNEUMOTHORAX",
+        "pulmonary fibrosis": "TB_INACT_FIBROSIS",
+        "fibrosis": "TB_INACT_FIBROSIS",
+        "nodule": "CA_SPN_NODULE",
+        "mass": "CA_MASS",
+        "consolidation": "TB_ACT_CONSOLIDATION",
+        "cardiomegaly": "CARDIO_CARDIOMEGALY",
+        "hyperinflation": "AIR_HYPERINFLATION",
+        "copd": "AIR_HYPERINFLATION",
+        "emphysema": "AIR_HYPERINFLATION",
+        "miliary": "TB_ACT_MILIARY",
+        "cavitation": "TB_ACT_CAVITATION",
+        "tuberculosis": "TB_ACT_INFILTRATE",
+    }
+    records: List[Dict[str, Any]] = []
+    for _, row in df.iterrows():
+        img_id = str(row.get("ImageID") or row.get("image_id") or "")
+        if not img_id:
+            continue
+        p = image_dir / img_id
+        if not p.exists():
+            continue
+        proj = str(row.get("Projection") or "PA").upper()
+        if proj.startswith("L"):
+            continue
+        labels_raw = str(row.get("Labels") or "").lower()
+        loc_raw = str(row.get("Localizations") or "").lower()
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        if "normal" in labels_raw:
+            for c in ("TB_ACT_INFILTRATE", "CRIT_PNEUMOTHORAX", "CA_SPN_NODULE", "CA_MASS", "TB_INACT_FIBROSIS", "CARDIO_CARDIOMEGALY", "PLEURA_EFFUSION_RIGHT", "PLEURA_EFFUSION_LEFT"):
+                targets[c] = LABEL_NEGATIVE
+        else:
+            for kw, v2_lbl in kw_map.items():
+                if kw in labels_raw:
+                    targets[v2_lbl] = LABEL_POSITIVE
+            if "pleural effusion" in labels_raw:
+                if "right" in loc_raw:
+                    targets["PLEURA_EFFUSION_RIGHT"] = LABEL_POSITIVE
+                if "left" in loc_raw:
+                    targets["PLEURA_EFFUSION_LEFT"] = LABEL_POSITIVE
+                if "right" not in loc_raw and "left" not in loc_raw:
+                    targets["PLEURA_EFFUSION_RIGHT"] = LABEL_UNCERTAIN
+                    targets["PLEURA_EFFUSION_LEFT"] = LABEL_UNCERTAIN
+
+        pid = f"pc_{row.get('PatientID') or img_id}"
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "PadChest",
+                "patient_id": pid,
+                "view_position": proj,
+                "targets": targets,
+                "is_ptb_hard_negative": compute_is_ptb_hard_negative(targets),
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": [],
+            }
+        )
+    return records
+
+
+# ---------------------------------------------------------------------------
+# Patient-Level Stratified Split (70% train / 15% val / 15% internal_test)
+# ---------------------------------------------------------------------------
+
+
+def split_patients_70_15_15(
+    records: Sequence[Dict[str, Any]],
+    seed: int = 42,
+) -> List[Dict[str, Any]]:
+    """Assign records deterministically at the `(source, patient_id)` level to 70% train / 15% val / 15% internal_test.
+
+    Guarantees ZERO patient overlap across splits and stratifies by rarest positive class + source.
+    """
+    rng = np.random.default_rng(seed)
+    patient_groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        pkey = f"{rec.get('source', 'src')}::{rec.get('patient_id', rec.get('image_id'))}"
+        patient_groups[pkey].append(rec)
+
+    # Identify global positive counts to order strata rarest-first
+    cls_counts = Counter()
+    for rec in records:
+        t = rec.get("targets") or {}
+        for lbl in PATHOLOGY_LABELS:
+            if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                cls_counts[lbl] += 1
+
+    strata_patients: Dict[str, List[str]] = defaultdict(list)
+    for pkey, recs in sorted(patient_groups.items()):
+        pos_labels = set()
+        for r in recs:
+            t = r.get("targets") or {}
+            for lbl in PATHOLOGY_LABELS:
+                if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                    pos_labels.add(lbl)
+        if pos_labels:
+            rarest_lbl = min(pos_labels, key=lambda l: (cls_counts[l], l))
+        else:
+            rarest_lbl = "NEGATIVE_ONLY"
+        src = str(recs[0].get("source", "src"))
+        strata_patients[f"{src}|{rarest_lbl}"].append(pkey)
+
+    patient_to_split: Dict[str, str] = {}
+    for _, pkeys in sorted(strata_patients.items()):
+        arr = list(pkeys)
+        rng.shuffle(arr)
+        n = len(arr)
+        if n == 1:
+            patient_to_split[arr[0]] = "train"
+            continue
+        if n == 2:
+            patient_to_split[arr[0]] = "train"
+            patient_to_split[arr[1]] = "val"
+            continue
+
+        n_val = max(1, int(round(0.15 * n)))
+        n_test = max(1, int(round(0.15 * n)))
+        while n_val + n_test >= n and (n_val > 1 or n_test > 1):
+            if n_test >= n_val and n_test > 1:
+                n_test -= 1
+            elif n_val > 1:
+                n_val -= 1
+        n_train = n - n_val - n_test
+        if n_train < 1:
+            n_train = 1
+            n_val = max(0, n - 1)
+            n_test = 0
+
+        for k in arr[:n_train]:
+            patient_to_split[k] = "train"
+        for k in arr[n_train : n_train + n_val]:
+            patient_to_split[k] = "val"
+        for k in arr[n_train + n_val :]:
+            patient_to_split[k] = "internal_test"
+
+    out: List[Dict[str, Any]] = []
+    for rec in records:
+        pkey = f"{rec.get('source', 'src')}::{rec.get('patient_id', rec.get('image_id'))}"
+        r_copy = dict(rec)
+        r_copy["split"] = patient_to_split[pkey]
+        r_copy["patient_key"] = pkey
+        r_copy["anatomy_targets"] = derive_anatomy_targets(r_copy.get("targets") or {})
+        out.append(r_copy)
+
+    # Assert zero patient overlap across splits
+    split_patients: Dict[str, set[str]] = defaultdict(set)
+    for r in out:
+        split_patients[r["split"]].add(r["patient_key"])
+    for s1 in ("train", "val", "internal_test"):
+        for s2 in ("train", "val", "internal_test"):
+            if s1 < s2:
+                overlap = split_patients[s1] & split_patients[s2]
+                if overlap:
+                    raise RuntimeError(f"Patient overlap between {s1} and {s2}: {len(overlap)} patients")
+    return out
+
+
+def compute_train_oversampling_factors(
+    train_records: Sequence[Mapping[str, Any]],
+    target_min_train_pos: int = V22_CLASS_MIN_TRAIN_POSITIVES,
+    focus_classes: Sequence[str] = ("CRIT_PNEUMOTHORAX", "CA_SPN_NODULE", "TB_ACT_MILIARY", "TB_ACT_CAVITATION"),
+    max_repeat: int = 8,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Compute per-sample oversampling repeat counts strictly inside the TRAIN split (>= 1,500 target)."""
+    pos_counts = Counter()
+    for r in train_records:
+        t = r.get("targets") or {}
+        for lbl in PATHOLOGY_LABELS:
+            if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                pos_counts[lbl] += 1
+
+    oversampled_rows: List[Dict[str, Any]] = []
+    for r in train_records:
+        t = r.get("targets") or {}
+        repeat = 1
+        for lbl in focus_classes:
+            if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                cur_n = max(1, pos_counts[lbl])
+                if cur_n < target_min_train_pos:
+                    need = int(np.ceil(target_min_train_pos / float(cur_n)))
+                    repeat = max(repeat, min(max_repeat, need))
+        r_copy = dict(r)
+        r_copy["train_repeat_factor"] = repeat
+        oversampled_rows.append(r_copy)
+
+    effective_pos = Counter()
+    for r in oversampled_rows:
+        t = r.get("targets") or {}
+        rep = int(r.get("train_repeat_factor", 1))
+        for lbl in PATHOLOGY_LABELS:
+            if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                effective_pos[lbl] += rep
+
+    summary = {
+        "target_min_train_positives": int(target_min_train_pos),
+        "raw_train_positives": dict(pos_counts),
+        "effective_oversampled_train_positives": dict(effective_pos),
+    }
+    return oversampled_rows, summary
+
+
+# ---------------------------------------------------------------------------
+# Manifest, Double-Read Review Package & Curation Entry Point
+# ---------------------------------------------------------------------------
+
+
+def build_dataset_v2_2(
+    raw_records: Sequence[Dict[str, Any]],
+    output_dir: Path,
+    vault: Tier1AndHoldoutExclusionVault,
+    seed: int = 42,
+    target_min_train_pos: int = V22_CLASS_MIN_TRAIN_POSITIVES,
+    materialise_512_pngs: bool = False,
+) -> Dict[str, Any]:
+    """Run full dedup + patient-level 70/15/15 split + manifest CSV/JSONL + double-read package export."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    clean_records, dedup_report = filter_and_deduplicate_records(raw_records, vault=vault)
+    if not dedup_report["passed"]:
+        raise RuntimeError(f"Tier-1 / Holdout leakage detected! {dedup_report}")
+
+    split_records = split_patients_70_15_15(clean_records, seed=seed)
+
+    train_only = [r for r in split_records if r["split"] == "train"]
+    train_oversampled, oversample_summary = compute_train_oversampling_factors(
+        train_only, target_min_train_pos=target_min_train_pos
+    )
+    train_rep_map = {r["image_id"]: r["train_repeat_factor"] for r in train_oversampled}
+
+    csv_path = output_dir / "dataset_manifest_v2.2.csv"
+    jsonl_path = output_dir / "dataset_manifest_v2.2.jsonl"
+    dedup_path = output_dir / "dedup_verification_report_v2.2.json"
+    double_read_csv = output_dir / "double_read_review_package_v2.2.csv"
+    double_read_json = output_dir / "double_read_summary_v2.2.json"
+
+    img_out_dir = output_dir / "images_512"
+    csv_cols = ["image_id", "patient_id", "source", "labels", "label_source", "split", "sha256", "phash"]
+    double_read_rows: List[Dict[str, Any]] = []
+
+    with open(csv_path, "w", newline="", encoding="utf-8") as cf, open(
+        jsonl_path, "w", encoding="utf-8"
+    ) as jf:
+        writer = csv.DictWriter(cf, fieldnames=csv_cols)
+        writer.writeheader()
+
+        for rec in split_records:
+            src_img = Path(rec["raw_path"])
+            final_img_path = src_img
+            if materialise_512_pngs:
+                gray = cv2.imread(str(src_img), cv2.IMREAD_GRAYSCALE)
+                if gray is not None:
+                    lb = letterbox_1to1(gray, target_size=512, pad_value=0)
+                    out_png = img_out_dir / f"{rec['image_id']}.png"
+                    out_png.parent.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(out_png), lb)
+                    final_img_path = out_png
+
+            labels_str = _format_active_labels(rec.get("targets") or {})
+            label_source = "single"  # Enforced: remains 'single' until human reviewers mark 'double-read'
+            writer.writerow(
+                {
+                    "image_id": rec["image_id"],
+                    "patient_id": rec["patient_id"],
+                    "source": rec["source"],
+                    "labels": labels_str,
+                    "label_source": label_source,
+                    "split": rec["split"],
+                    "sha256": rec["sha256"],
+                    "phash": rec["phash"],
+                }
+            )
+
+            jsonl_rec = {
+                "image_id": rec["image_id"],
+                "patient_id": rec["patient_id"],
+                "patient_key": rec["patient_key"],
+                "source": rec["source"],
+                "image_path": str(final_img_path),
+                "raw_path": str(src_img),
+                "split": rec["split"],
+                "label_source": label_source,
+                "labels": labels_str,
+                "sha256": rec["sha256"],
+                "phash": rec["phash"],
+                "dhash256": rec["dhash256"],
+                "targets": rec["targets"],
+                "anatomy_targets": rec["anatomy_targets"],
+                "is_ptb_hard_negative": bool(rec.get("is_ptb_hard_negative", False)),
+                "has_chest_tube": bool(rec.get("has_chest_tube", False)),
+                "chexpert_uncertainty_policy": rec.get("chexpert_uncertainty_policy", "n/a"),
+                "view_position": rec.get("view_position", "PA"),
+                "train_repeat_factor": int(train_rep_map.get(rec["image_id"], 1)),
+            }
+            jf.write(json.dumps(jsonl_rec) + "\n")
+
+            if rec["split"] in ("val", "internal_test"):
+                double_read_rows.append(
+                    {
+                        "image_id": rec["image_id"],
+                        "patient_id": rec["patient_id"],
+                        "source": rec["source"],
+                        "split": rec["split"],
+                        "proposed_labels_single": labels_str,
+                        "current_label_source": "single",
+                        "reviewer_1_status": "PENDING",
+                        "reviewer_1_labels": "",
+                        "reviewer_2_status": "PENDING",
+                        "reviewer_2_labels": "",
+                        "adjudicated_consensus_labels": "",
+                        "label_source_after_review": "single",
+                    }
+                )
+
+    dr_cols = [
+        "image_id",
+        "patient_id",
+        "source",
+        "split",
+        "proposed_labels_single",
+        "current_label_source",
+        "reviewer_1_status",
+        "reviewer_1_labels",
+        "reviewer_2_status",
+        "reviewer_2_labels",
+        "adjudicated_consensus_labels",
+        "label_source_after_review",
+    ]
+    with open(double_read_csv, "w", newline="", encoding="utf-8") as df_out:
+        dr_writer = csv.DictWriter(df_out, fieldnames=dr_cols)
+        dr_writer.writeheader()
+        dr_writer.writerows(double_read_rows)
+
+    split_counts = Counter(r["split"] for r in split_records)
+    dr_summary = {
+        "version": "v2.2",
+        "total_clean_images": len(split_records),
+        "split_counts": dict(split_counts),
+        "double_read_queue_count": len(double_read_rows),
+        "label_source_status": "ALL_SINGLE_PENDING_HUMAN_DOUBLE_READ",
+        "oversampling_summary": oversample_summary,
+        "chexpert_uncertainty_policy_doc": CHEXPERT_UNCERTAINTY_POLICIES["multi_domain"],
+    }
+    double_read_json.write_text(json.dumps(dr_summary, indent=2), encoding="utf-8")
+    dedup_path.write_text(json.dumps(dedup_report, indent=2), encoding="utf-8")
+
+    return {
+        "manifest_csv": str(csv_path),
+        "manifest_jsonl": str(jsonl_path),
+        "dedup_report_json": str(dedup_path),
+        "double_read_csv": str(double_read_csv),
+        "double_read_json": str(double_read_json),
+        "dedup_report": dedup_report,
+        "summary": dr_summary,
+    }
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.2 manifest & dedup report")
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--shenzhen-dir", type=Path, default=None)
+    parser.add_argument("--montgomery-dir", type=Path, default=None)
+    parser.add_argument("--radiopaedia-dir", type=Path, default=None)
+    parser.add_argument("--rm-audit-dir", type=Path, default=None)
+    parser.add_argument("--tbx11k-dir", type=Path, default=None)
+    parser.add_argument("--tbx11k-csv", type=Path, default=None)
+    parser.add_argument("--siim-dir", type=Path, default=None)
+    parser.add_argument("--siim-csv", type=Path, default=None)
+    parser.add_argument("--vindr-csv", type=Path, default=None)
+    parser.add_argument("--vindr-dir", type=Path, default=None)
+    parser.add_argument("--node21-csv", type=Path, default=None)
+    parser.add_argument("--node21-dir", type=Path, default=None)
+    parser.add_argument("--nih-meta", type=Path, default=None)
+    parser.add_argument("--chexpert-csv", type=Path, default=None)
+    parser.add_argument("--chexpert-root", type=Path, default=None)
+    parser.add_argument("--padchest-csv", type=Path, default=None)
+    parser.add_argument("--padchest-dir", type=Path, default=None)
+    parser.add_argument("--chexpert-policy", type=str, default="multi_domain")
+    parser.add_argument("--allow-nih-pneumothorax", action="store_true")
+    parser.add_argument("--materialise-512", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args()
+
+    vault = Tier1AndHoldoutExclusionVault()
+    if args.shenzhen_dir:
+        vault.add_directory(args.shenzhen_dir, tier="tier1_shenzhen_montgomery")
+    if args.montgomery_dir:
+        vault.add_directory(args.montgomery_dir, tier="tier1_shenzhen_montgomery")
+    if args.radiopaedia_dir:
+        vault.add_directory(args.radiopaedia_dir, tier="external_holdout")
+    if args.rm_audit_dir:
+        vault.add_directory(args.rm_audit_dir, tier="external_holdout")
+
+    raw: List[Dict[str, Any]] = []
+    if args.tbx11k_dir:
+        raw.extend(collect_tbx11k_records_v2_2(args.tbx11k_dir, args.tbx11k_csv))
+    if args.siim_dir:
+        raw.extend(collect_siim_acr_pneumothorax_v2_2(args.siim_dir, args.siim_csv))
+    if args.vindr_csv and args.vindr_dir:
+        raw.extend(collect_vindr_cxr_records_v2_2(args.vindr_csv, args.vindr_dir))
+    if args.node21_csv and args.node21_dir:
+        raw.extend(collect_node21_records_v2_2(args.node21_csv, args.node21_dir))
+    if args.nih_meta:
+        raw.extend(collect_nih14_relabeled_v2_2(args.nih_meta, allow_nih_pneumothorax=args.allow_nih_pneumothorax))
+    if args.chexpert_csv and args.chexpert_root:
+        raw.extend(collect_chexpert_records_v2_2(args.chexpert_csv, args.chexpert_root, args.chexpert_policy))
+    if args.padchest_csv and args.padchest_dir:
+        raw.extend(collect_padchest_records_v2_2(args.padchest_csv, args.padchest_dir))
+
+    res = build_dataset_v2_2(
+        raw_records=raw,
+        output_dir=args.output_dir,
+        vault=vault,
+        seed=args.seed,
+        materialise_512_pngs=args.materialise_512,
+    )
+    print(json.dumps({"dedup": res["dedup_report"], "summary": res["summary"]}, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()

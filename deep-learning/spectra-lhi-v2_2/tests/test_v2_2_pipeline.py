@@ -1,0 +1,424 @@
+"""SPECTRA-LHI v2.2 Automated Verification Tests (Anti-Leakage, Splitting, Sharding, Model, Calibration, Anti-Saturation)."""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+import cv2
+import numpy as np
+import torch
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+V2_2_DIR = REPO_ROOT / "deep-learning" / "spectra-lhi-v2_2"
+BACKEND_CNN = REPO_ROOT / "app-movil" / "backend-cnn"
+APP_MOVIL = REPO_ROOT / "app-movil"
+
+for p in (str(V2_2_DIR), str(BACKEND_CNN), str(APP_MOVIL)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import _bootstrap  # noqa: F401, E402
+
+from spectra_lhi_v2.ontology_v2 import LABEL_NEGATIVE, LABEL_POSITIVE, PATHOLOGY_LABELS, SEG_ANATOMICAL_MASKS
+from spectra_lhi_v2_2 import ANATOMY_COMPARTMENTS
+from spectra_lhi_v2_2.anti_leakage_dedup_v2_2 import (
+    Tier1AndHoldoutExclusionVault,
+    audit_nih_chest_tube_shortcut,
+    compute_phash64,
+    compute_sha256,
+)
+from spectra_lhi_v2_2.augment_v2_2 import RadiologyAugmentorV22
+from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (
+    fit_per_class_platt_vs_isotonic,
+    run_calibration_threshold_and_export,
+    select_locked_thresholds_v2_2,
+)
+from spectra_lhi_v2_2.colab_shard_packer_v2_2 import pack_manifest_into_sharded_tars, unpack_shards_to_ssd
+from spectra_lhi_v2_2.dataset_builder_v2_2 import build_dataset_v2_2
+from spectra_lhi_v2_2.losses_v2_2 import PerClassWeightedBCEAndFocalLoss, compute_v2_2_pos_weights
+from spectra_lhi_v2_2.model_v2_2 import (
+    SpectraLHIV22Net,
+    compute_deterministic_effusion_max,
+    export_v2_2_torchscript,
+)
+from spectra_lhi_v2_2.train_v2_2 import train_v2_2
+
+
+def _make_synth_cxr(seed: int, size: int = 128, bright_side: Optional[str] = None) -> np.ndarray:
+    rng = np.random.default_rng(seed)
+    img = rng.integers(30, 90, size=(size, size), dtype=np.uint8)
+    cv2.circle(img, (size // 2, size // 2), size // 5, int(rng.integers(120, 210)), -1)
+    cv2.rectangle(img, (size // 6, size // 5), (5 * size // 6, 4 * size // 5), int(rng.integers(100, 180)), 2)
+    if bright_side == "right":
+        # Patient right is image left in standard PA CXR
+        img[size // 2 :, : size // 2] = 220
+    elif bright_side == "left":
+        img[size // 2 :, size // 2 :] = 220
+    return img
+
+
+class TestSpectraV22Pipeline(unittest.TestCase):
+    def test_1_anti_leakage_sha256_phash_dhash_blocks_shenzhen_montgomery_and_clones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tier1_dir = root / "tier1_shenzhen_montgomery"
+            holdout_dir = root / "external_holdout"
+            cand_dir = root / "tbx11k_pool"
+            tier1_dir.mkdir()
+            holdout_dir.mkdir()
+            cand_dir.mkdir()
+
+            sz_img = _make_synth_cxr(seed=101, size=256)
+            mc_img = _make_synth_cxr(seed=202, size=256)
+            rm_img = _make_synth_cxr(seed=303, size=256)
+            clean_img = _make_synth_cxr(seed=404, size=256)
+
+            sz_path = tier1_dir / "CHNCXR_0001_1.png"
+            mc_path = tier1_dir / "MCUCXR_0001_0.png"
+            rm_path = holdout_dir / "rm_case16.png"
+            cv2.imwrite(str(sz_path), sz_img)
+            cv2.imwrite(str(mc_path), mc_img)
+            cv2.imwrite(str(rm_path), rm_img)
+
+            # Attack 1: Exact copy renamed inside TBX11K
+            leaked_exact = cand_dir / "tbx_001.png"
+            leaked_exact.write_bytes(sz_path.read_bytes())
+
+            # Attack 2: Resized + JPEG-recompressed + flipped clone of Montgomery inside TBX11K
+            leaked_recomp = cand_dir / "tbx_002.jpg"
+            mc_flip_small = cv2.resize(cv2.flip(mc_img, 1), (192, 192), interpolation=cv2.INTER_AREA)
+            cv2.imwrite(str(leaked_recomp), mc_flip_small, [cv2.IMWRITE_JPEG_QUALITY, 82])
+
+            # Attack 3: Holdout clone
+            leaked_rm = cand_dir / "tbx_003.png"
+            leaked_rm.write_bytes(rm_path.read_bytes())
+
+            # Genuine clean image + an internal duplicate of clean image
+            clean_p1 = cand_dir / "genuine_001.png"
+            clean_p2 = cand_dir / "genuine_001_dup.png"
+            cv2.imwrite(str(clean_p1), clean_img)
+            clean_p2.write_bytes(clean_p1.read_bytes())
+
+            vault = Tier1AndHoldoutExclusionVault()
+            vault.add_directory(tier1_dir, tier="tier1_shenzhen_montgomery")
+            vault.add_directory(holdout_dir, tier="external_holdout")
+
+            raw_records = [
+                {"raw_path": leaked_exact, "source": "TBX11K", "patient_id": "p1", "targets": {"TB_ACT_INFILTRATE": 1}},
+                {"raw_path": leaked_recomp, "source": "TBX11K", "patient_id": "p2", "targets": {"TB_ACT_INFILTRATE": 0}},
+                {"raw_path": leaked_rm, "source": "TBX11K", "patient_id": "p3", "targets": {"CRIT_PNEUMOTHORAX": 1}},
+                {"raw_path": clean_p1, "source": "TBX11K", "patient_id": "p4", "targets": {"TB_ACT_INFILTRATE": 1}},
+                {"raw_path": clean_p2, "source": "TBX11K", "patient_id": "p5", "targets": {"TB_ACT_INFILTRATE": 1}},
+            ]
+            out = build_dataset_v2_2(raw_records, output_dir=root / "out", vault=vault, seed=42)
+            rep = out["dedup_report"]
+            self.assertTrue(rep["passed"])
+            self.assertEqual(rep["leaked_into_manifest"], 0)
+            self.assertEqual(rep["clean_retained"], 1)
+            self.assertGreaterEqual(rep["blocked_by_sha256"], 2)
+            self.assertEqual(rep["internal_duplicates_removed"], 1)
+
+    def test_2_patient_level_split_zero_overlap_manifest_csv_and_double_read_package(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "imgs"
+            img_dir.mkdir()
+            raw = []
+            # 12 distinct patients, some with 2 scans each, across VinDr & SIIM
+            for pidx in range(12):
+                for scan in range(2):
+                    im = _make_synth_cxr(seed=1000 + pidx * 10 + scan, size=96)
+                    p = img_dir / f"p{pidx}_s{scan}.png"
+                    cv2.imwrite(str(p), im)
+                    t = {lbl: 0 for lbl in PATHOLOGY_LABELS}
+                    if pidx < 4:
+                        t["CRIT_PNEUMOTHORAX"] = 1
+                    elif pidx < 8:
+                        t["CA_SPN_NODULE"] = 1
+                    else:
+                        t["TB_ACT_INFILTRATE"] = 1
+                    raw.append(
+                        {
+                            "raw_path": p,
+                            "source": "SIIM_ACR_Pneumothorax" if pidx < 4 else "VinDr_CXR",
+                            "patient_id": f"PT_{pidx}",
+                            "targets": t,
+                        }
+                    )
+
+            vault = Tier1AndHoldoutExclusionVault()
+            res = build_dataset_v2_2(raw, output_dir=root / "curated", vault=vault, seed=42, target_min_train_pos=50)
+            with open(res["manifest_csv"], encoding="utf-8") as mf:
+                rows = list(csv.DictReader(mf))
+            self.assertEqual(len(rows), 24)
+            self.assertEqual(
+                list(rows[0].keys()),
+                ["image_id", "patient_id", "source", "labels", "label_source", "split", "sha256", "phash"],
+            )
+            self.assertTrue(all(r["label_source"] == "single" for r in rows))
+
+            by_split = {"train": set(), "val": set(), "internal_test": set()}
+            for r in rows:
+                by_split[r["split"]].add((r["source"], r["patient_id"]))
+            self.assertTrue(by_split["train"] and by_split["val"] and by_split["internal_test"])
+            self.assertEqual(len(by_split["train"] & by_split["val"]), 0)
+            self.assertEqual(len(by_split["train"] & by_split["internal_test"]), 0)
+            self.assertEqual(len(by_split["val"] & by_split["internal_test"]), 0)
+
+            with open(res["double_read_csv"], encoding="utf-8") as drf:
+                dr_rows = list(csv.DictReader(drf))
+            self.assertEqual(len(dr_rows), sum(1 for r in rows if r["split"] in ("val", "internal_test")))
+
+    def test_3_colab_shard_packer_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "imgs"
+            img_dir.mkdir()
+            raw = []
+            for i in range(5):
+                p = img_dir / f"im_{i}.png"
+                cv2.imwrite(str(p), _make_synth_cxr(seed=50 + i, size=96))
+                raw.append({"raw_path": p, "source": "VinDr_CXR", "patient_id": f"P_{i}", "targets": {"TB_ACT_INFILTRATE": 1}})
+            res = build_dataset_v2_2(raw, output_dir=root / "curated", vault=Tier1AndHoldoutExclusionVault())
+            idx = pack_manifest_into_sharded_tars(
+                Path(res["manifest_jsonl"]),
+                output_dir=root / "shards",
+                image_size=512,
+                shard_size=2,
+            )
+            self.assertEqual(idx["num_shards"], 3)
+            ssd_manifest = unpack_shards_to_ssd(Path(root / "shards" / "shards_index_512_v2.2.json"), ssd_root=root / "ssd")
+            ssd_rows = [json.loads(ln) for ln in ssd_manifest.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(ssd_rows), 5)
+            for r in ssd_rows:
+                im = cv2.imread(r["image_path"], cv2.IMREAD_GRAYSCALE)
+                self.assertEqual(im.shape, (512, 512))
+
+    def test_4_augmentor_hflip_swaps_left_right_effusion_and_forbids_crop_gt_15pct(self) -> None:
+        with self.assertRaises(ValueError):
+            RadiologyAugmentorV22(max_crop_frac=0.20)
+
+        aug = RadiologyAugmentorV22(hflip_prob=1.0, max_rotate_deg=0.0, max_crop_frac=0.0, clahe_prob=0.0, seed=7)
+        chw = np.zeros((3, 64, 64), dtype=np.float32)
+        chw[:, :, :32] = 1.0  # Left half bright
+
+        targets = np.full(len(PATHOLOGY_LABELS), LABEL_NEGATIVE, dtype=np.int64)
+        idx_r = PATHOLOGY_LABELS.index("PLEURA_EFFUSION_RIGHT")
+        idx_l = PATHOLOGY_LABELS.index("PLEURA_EFFUSION_LEFT")
+        targets[idx_r] = LABEL_POSITIVE
+        targets[idx_l] = LABEL_NEGATIVE
+
+        seg = np.zeros((len(SEG_ANATOMICAL_MASKS), 64, 64), dtype=np.float32)
+        seg[SEG_ANATOMICAL_MASKS.index("right_lung"), :, :20] = 1.0
+        seg[SEG_ANATOMICAL_MASKS.index("left_lung"), :, 44:] = 1.0
+
+        _, out_y, out_seg, _, did_flip = aug(chw, targets, seg_masks=seg)
+        self.assertTrue(did_flip)
+        self.assertEqual(int(out_y[idx_r]), LABEL_NEGATIVE)
+        self.assertEqual(int(out_y[idx_l]), LABEL_POSITIVE)
+        self.assertGreater(float(out_seg[SEG_ANATOMICAL_MASKS.index("left_lung"), :, 44:].sum()), 0.0)
+        self.assertEqual(float(out_seg[SEG_ANATOMICAL_MASKS.index("left_lung"), :, :20].sum()), 0.0)
+
+    def test_5_v2_2_model_separate_heads_anatomy_head_focal_loss_and_autoresume(self) -> None:
+        model = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False, use_fpn_multiscale=True)
+        model.freeze_for_stage1_warmup()
+        self.assertFalse(next(model.backbone_features[0].parameters()).requires_grad)
+        self.assertTrue(next(model.backbone_features[7].parameters()).requires_grad)
+        self.assertEqual(len(model.class_heads), len(PATHOLOGY_LABELS))
+        self.assertEqual(compute_deterministic_effusion_max(0.12, 0.77), 0.77)
+
+        x = torch.randn(2, 3, 128, 128)
+        out = model(x)
+        self.assertEqual(tuple(out["pathology_logits"].shape), (2, len(PATHOLOGY_LABELS)))
+        self.assertEqual(tuple(out["anatomy_logits"].shape), (2, len(ANATOMY_COMPARTMENTS)))
+
+        crit = PerClassWeightedBCEAndFocalLoss()
+        py = torch.zeros(2, len(PATHOLOGY_LABELS), dtype=torch.int64)
+        py[0, PATHOLOGY_LABELS.index("CRIT_PNEUMOTHORAX")] = 1
+        ay = torch.ones(2, len(ANATOMY_COMPARTMENTS), dtype=torch.int64)
+        losses = crit(out["pathology_logits"], py, out["anatomy_logits"], ay, torch.tensor([False, True]))
+        self.assertTrue(torch.isfinite(losses["total_loss"]))
+
+        # Dry-run 1-epoch train + 1-epoch resume on SSD shards
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            img_dir = root / "imgs"
+            img_dir.mkdir()
+            raw = []
+            for pidx in range(10):
+                p = img_dir / f"t_{pidx}.png"
+                cv2.imwrite(str(p), _make_synth_cxr(seed=700 + pidx, size=128))
+                t = {lbl: 0 for lbl in PATHOLOGY_LABELS}
+                t["TB_ACT_INFILTRATE"] = 1 if pidx % 2 == 0 else 0
+                t["CRIT_PNEUMOTHORAX"] = 1 if pidx % 3 == 0 else 0
+                t["CA_SPN_NODULE"] = 1 if pidx % 4 == 0 else 0
+                raw.append({"raw_path": p, "source": "VinDr_CXR", "patient_id": f"TP_{pidx}", "targets": t})
+
+            cur = build_dataset_v2_2(raw, output_dir=root / "curated", vault=Tier1AndHoldoutExclusionVault(), target_min_train_pos=5)
+            run1 = train_v2_2(
+                manifest_jsonl=Path(cur["manifest_jsonl"]),
+                output_dir=root / "ckpts",
+                backbone_name="convnext_tiny",
+                image_size=128,
+                pretrained=False,
+                epochs=1,
+                warmup_epochs=1,
+                batch_size=4,
+                resume=False,
+                num_workers=0,
+            )
+            self.assertTrue(Path(run1["last_ckpt"]).exists())
+            self.assertTrue(Path(run1["best_ckpt"]).exists())
+            self.assertTrue(Path(run1["experiment_log"]).exists())
+
+            run2 = train_v2_2(
+                manifest_jsonl=Path(cur["manifest_jsonl"]),
+                output_dir=root / "ckpts",
+                backbone_name="convnext_tiny",
+                image_size=128,
+                pretrained=False,
+                epochs=2,
+                warmup_epochs=1,
+                batch_size=4,
+                resume=True,
+                num_workers=0,
+            )
+            self.assertEqual(len(run2["history"]), 2)
+
+    def test_6_platt_vs_isotonic_calibration_threshold_locking_and_torchscript_export(self) -> None:
+        rng = np.random.default_rng(99)
+        n = 240
+        n_cls = len(PATHOLOGY_LABELS)
+        val_targets = rng.integers(0, 2, size=(n, n_cls), dtype=np.int64)
+        val_logits = rng.normal(0.0, 0.6, size=(n, n_cls)) + (val_targets * 2.2 - 1.1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False)
+            ckpt_p = root / "best.pt"
+            val_npz_p = root / "val.npz"
+            torch.save({"config": {"backbone_name": "convnext_tiny", "image_size": 128, "use_fpn_multiscale": True}, "model_state_dict": model.state_dict()}, ckpt_p)
+            np.savez_compressed(val_npz_p, val_logits=val_logits, val_targets=val_targets)
+
+            out = run_calibration_threshold_and_export(
+                ckpt_path=ckpt_p,
+                val_outputs_npz=val_npz_p,
+                artifact_dir=root / "art",
+                thresholds_yaml_path=root / "thresholds_v2.2.yaml",
+                image_size=128,
+            )
+            self.assertTrue(Path(out["calibrator_npz"]).exists())
+            self.assertTrue(Path(out["calibration_report_csv"]).exists())
+            self.assertTrue(Path(out["torchscript_ts"]).exists())
+            self.assertTrue(out["export_equivalence"]["passed"])
+
+            cfg = yaml.safe_load(Path(out["thresholds_yaml"]).read_text(encoding="utf-8"))
+            self.assertEqual(cfg["status"], "LOCKED_VALIDATION_V2_2")
+            self.assertGreaterEqual(cfg["classes"]["TB_ACT_INFILTRATE"]["sensitivity"], 0.90)
+            self.assertGreaterEqual(cfg["classes"]["CRIT_PNEUMOTHORAX"]["sensitivity"], 0.90)
+            self.assertGreaterEqual(cfg["safety_banners"]["val_sensitivity"], 0.95)
+
+            # Verify 4-tuple runtime contract
+            ts = torch.jit.load(out["torchscript_ts"], map_location="cpu").eval()
+            tup = ts(torch.randn(1, 3, 128, 128))
+            self.assertIsInstance(tup, tuple)
+            self.assertEqual(len(tup), 4)
+
+    def test_7_anti_saturation_100_varied_inputs_no_more_than_5_identical_scores(self) -> None:
+        """Task 3 mandatory check: 100 varied images must NOT saturate onto >5 identical 1-d.p. scores."""
+        from collections import Counter
+
+        rng = np.random.default_rng(1234)
+        model = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False).eval()
+        # Verify un-clamped runtime probabilities + 1-d.p. score spread over 100 diverse inputs
+        batch = torch.from_numpy(rng.normal(0.0, 1.0, size=(100, 3, 96, 96)).astype(np.float32))
+        with torch.no_grad():
+            out = model(batch)
+            probs_pct = (torch.sigmoid(out["pathology_logits"]).numpy() * 100.0)
+        tb_scores = [round(float(v), 1) for v in probs_pct[:, PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")]]
+        top_count = Counter(tb_scores).most_common(1)[0][1]
+        self.assertLessEqual(top_count, 5, f"Score saturation detected across 100 inputs: {Counter(tb_scores).most_common(3)}")
+
+    def test_8_nih_chest_tube_shortcut_audit(self) -> None:
+        rows = [
+            {"pred_pneumo_prob": 0.95, "gt_pneumo": 1, "finding_text": "pneumothorax with right chest tube"},
+            {"pred_pneumo_prob": 0.90, "gt_pneumo": 1, "finding_text": "thoracostomy tube present"},
+            {"pred_pneumo_prob": 0.15, "gt_pneumo": 0, "finding_text": "normal with chest drain"},
+            {"pred_pneumo_prob": 0.25, "gt_pneumo": 1, "finding_text": "apical pneumothorax, no tube"},
+            {"pred_pneumo_prob": 0.60, "gt_pneumo": 0, "finding_text": "clear lungs"},
+        ]
+        rep = audit_nih_chest_tube_shortcut(rows, threshold=0.5)
+        self.assertEqual(rep["chest_tube_present"]["n"], 3)
+        self.assertEqual(rep["no_chest_tube"]["n"], 2)
+        self.assertTrue(rep["shortcut_risk_detected"])
+
+    def test_9_v2_2_exported_artifact_loads_in_runtime_and_safety_engine(self) -> None:
+        """Dry-run check confirming exported v2.2 TorchScript + calibrator + YAML load into SpectraV2Engine + safety rules."""
+        from report_generator import evaluate_clinical_safety_rules
+        from spectra_lhi_v2_runtime import SpectraV2Engine
+
+        rng = np.random.default_rng(2026)
+        n = 120
+        n_cls = len(PATHOLOGY_LABELS)
+        val_targets = rng.integers(0, 2, size=(n, n_cls), dtype=np.int64)
+        val_logits = rng.normal(0.0, 0.7, size=(n, n_cls)) + (val_targets * 2.0 - 1.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            art_dir = root / "artifacts_v2_2"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            model = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False)
+            ckpt_p = root / "best.pt"
+            val_npz_p = root / "val.npz"
+            th_yaml_p = root / "thresholds_v2.2.yaml"
+            torch.save(
+                {"config": {"backbone_name": "convnext_tiny", "image_size": 128, "use_fpn_multiscale": True}, "model_state_dict": model.state_dict()},
+                ckpt_p,
+            )
+            np.savez_compressed(val_npz_p, val_logits=val_logits, val_targets=val_targets)
+
+            run_calibration_threshold_and_export(
+                ckpt_path=ckpt_p,
+                val_outputs_npz=val_npz_p,
+                artifact_dir=art_dir,
+                thresholds_yaml_path=th_yaml_p,
+                image_size=128,
+            )
+            # Write minimal training_report_v2_2.json expected by SpectraV2Engine
+            per_cls = {lbl: {"n_pos": 1500} for lbl in PATHOLOGY_LABELS}
+            (art_dir / "training_report_v2_2.json").write_text(
+                json.dumps(
+                    {
+                        "hardware": {"image_size": 128, "backbone": "convnext_tiny"},
+                        "id_val_metrics": {"per_class": per_cls, "macro_auroc": 0.0},
+                        "local_test_metrics": {"per_class": {"TB_ACT_INFILTRATE": {"auroc": 0.0}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            engine = SpectraV2Engine(artifact_dir=str(art_dir), model_version="v2_2")
+            self.assertEqual(engine.engine_id, "spectra-lhi-v2.2")
+            self.assertEqual(engine.schema_version, "spectra-v2.2")
+            rgb = np.stack([_make_synth_cxr(seed=777, size=128)] * 3, axis=-1)
+            res = engine.infer_probabilities(rgb)
+            ds = res["detail_scores"]
+            self.assertEqual(ds["effusion"], max(ds["right_effusion"], ds["left_effusion"]))
+            safety = evaluate_clinical_safety_rules(
+                tb_prediction_percentage=float(res["overall_prob"] * 100.0),
+                detail_scores=ds,
+                ctr_value=res["ctr"],
+                spectra_v2=res,
+            )
+            self.assertIsInstance(safety["safety_banners"], list)
+            self.assertIsInstance(safety["triggered_rules"], list)
+
+
+if __name__ == "__main__":
+    unittest.main()
