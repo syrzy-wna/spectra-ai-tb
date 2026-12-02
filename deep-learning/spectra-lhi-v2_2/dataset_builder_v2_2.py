@@ -8,7 +8,7 @@ import csv
 import json
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -160,36 +160,126 @@ def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) 
     return records
 
 
-def collect_siim_acr_pneumothorax_v2_2(siim_dir: Path, meta_csv: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Collect SIIM-ACR Pneumothorax (primary source with radiologist masks; NO NIH NLP shortcut)."""
+def _strip_med_ext(name: str) -> str:
+    """Strip common medical/image extensions without truncating dotted DICOM UIDs."""
+    return re.sub(r"\.(?:dcm|dicom|png|jpe?g)$", "", name.strip(), flags=re.IGNORECASE)
+
+
+def _parse_siim_row_label(norm_row: Mapping[str, Any]) -> Optional[int]:
+    """Parse binary pneumothorax label from vbookshelf CSV or legacy RLE CSV columns."""
+    for col in ("has_pneumo", "has_pneumothorax", "pneumothorax", "target", "label"):
+        if col in norm_row:
+            val = norm_row[col]
+            if not pd.isna(val):
+                s = str(val).strip().lower()
+                if s != "" and s not in ("nan", "none"):
+                    if s in ("1", "1.0", "true", "yes", "pos", "positive"):
+                        return 1
+                    if s in ("0", "0.0", "false", "no", "neg", "negative"):
+                        return 0
+                    return 1 if float(s) != 0.0 else 0
+
+    if "encodedpixels" in norm_row:
+        val = norm_row["encodedpixels"]
+        if pd.isna(val):
+            return 0
+        s = str(val).strip().lower()
+        return 0 if s in ("", "-1", "0", "nan", "none") else 1
+    return None
+
+
+def collect_siim_acr_pneumothorax_v2_2(
+    siim_dir: Path,
+    meta_csv: Optional[Union[Path, Sequence[Path]]] = None,
+    include_stage1_test: bool = True,
+) -> List[Dict[str, Any]]:
+    """Collect SIIM-ACR / vbookshelf Pneumothorax PNGs preserving positives & negatives (NO NIH NLP shortcut)."""
     if not siim_dir.exists():
         return []
-    mask_map: Dict[str, int] = {}
-    if meta_csv and meta_csv.exists():
-        df = pd.read_csv(meta_csv)
+
+    csv_paths: List[Path] = []
+    if meta_csv is not None:
+        raw_list = [meta_csv] if isinstance(meta_csv, (Path, str)) else list(meta_csv)
+        csv_paths = [Path(c) for c in raw_list if c is not None and Path(c).exists()]
+    else:
+        train_csvs = sorted(siim_dir.rglob("stage_1_train_images.csv"))
+        test_csvs = sorted(siim_dir.rglob("stage_1_test_images.csv")) if include_stage1_test else []
+        csv_paths = train_csvs + test_csvs
+        if not csv_paths:
+            rle_csvs = sorted(siim_dir.rglob("train-rle.csv"))
+            csv_paths = rle_csvs if rle_csvs else sorted(siim_dir.rglob("*pneumo*.csv"))
+
+    label_map: Dict[str, Dict[str, Any]] = {}
+    for csv_p in csv_paths:
+        df = pd.read_csv(csv_p)
         for _, row in df.iterrows():
-            iid = str(row.get("ImageId") or row.get("image_id") or "")
-            enc = str(row.get("EncodedPixels") or row.get("has_pneumothorax") or "").strip()
-            if iid:
-                is_pos = 0 if enc in ("", "-1", "0", "nan", "None") else 1
-                mask_map[iid] = max(mask_map.get(iid, 0), is_pos)
+            norm_row = {str(k).strip().lower(): v for k, v in row.items()}
+            pos = _parse_siim_row_label(norm_row)
+            if pos is None:
+                continue
+
+            raw_new_fn = norm_row.get("new_filename") or norm_row.get("filename") or norm_row.get("file_name") or norm_row.get("png_filename")
+            new_fn = "" if raw_new_fn is None or pd.isna(raw_new_fn) else str(raw_new_fn).strip()
+            if new_fn.lower() in ("nan", "none"):
+                new_fn = ""
+
+            raw_orig_id = norm_row.get("imageid") or norm_row.get("image_id") or norm_row.get("orig_filename")
+            orig_id = "" if raw_orig_id is None or pd.isna(raw_orig_id) else str(raw_orig_id).strip()
+            if orig_id.lower() in ("nan", "none"):
+                orig_id = ""
+
+            orig_stem = _strip_med_ext(orig_id) if orig_id else ""
+            new_base = Path(new_fn).name if new_fn else ""
+            entry_orig_id = orig_stem or (_strip_med_ext(new_base) if new_base else "")
+
+            keys: List[str] = []
+            if new_base:
+                keys.extend([new_base, _strip_med_ext(new_base)])
+            if orig_id:
+                keys.extend([orig_id, Path(orig_id).name, orig_stem])
+
+            for key in dict.fromkeys(k for k in keys if k):
+                prev = label_map.get(key)
+                merged_pos = max(int(prev["pos"]), int(pos)) if prev else int(pos)
+                label_map[key] = {
+                    "pos": merged_pos,
+                    "orig_id": (prev["orig_id"] if prev and prev.get("orig_id") else entry_orig_id),
+                    "new_filename": new_base or (prev.get("new_filename", "") if prev else ""),
+                    "source_csv": csv_p.name,
+                }
 
     records: List[Dict[str, Any]] = []
     for p in sorted(siim_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
             continue
-        if "mask" in p.stem.lower():
+        rel_parts = [part.lower() for part in p.relative_to(siim_dir).parts]
+        if any("mask" in part for part in rel_parts[:-1]) or "mask" in p.stem.lower():
             continue
+
+        stem_clean = _strip_med_ext(p.name)
+        meta = label_map.get(p.name) or label_map.get(stem_clean)
+        if label_map and meta is None:
+            continue
+
+        if meta is not None:
+            pos = int(meta["pos"])
+            patient_uid = str(meta.get("orig_id") or stem_clean)
+        else:
+            m_fn = re.search(r"_(?:train|test)_([01])_?$", p.stem.lower())
+            if m_fn:
+                pos = int(m_fn.group(1))
+            else:
+                pos = 1 if "pos" in str(p).lower() else 0
+            patient_uid = stem_clean
+
         targets = _empty_targets(LABEL_UNANNOTATED)
-        stem = p.stem
-        pos = mask_map.get(stem, 1 if "pos" in str(p).lower() else 0)
         targets["CRIT_PNEUMOTHORAX"] = LABEL_POSITIVE if pos == 1 else LABEL_NEGATIVE
         records.append(
             {
                 "raw_path": p,
                 "raw_filename": p.name,
                 "source": "SIIM_ACR_Pneumothorax",
-                "patient_id": f"siim_{stem}",
+                "patient_id": f"siim_{patient_uid}",
                 "view_position": "PA",
                 "targets": targets,
                 "is_ptb_hard_negative": False,
@@ -207,6 +297,16 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
     if not vindr_csv.exists() or not image_dir.exists():
         return []
     df = pd.read_csv(vindr_csv)
+    meta_width_map: Dict[str, float] = {}
+    meta_csv_p = vindr_csv.parent / "train_meta.csv"
+    if meta_csv_p.exists():
+        mdf = pd.read_csv(meta_csv_p)
+        for _, mrow in mdf.iterrows():
+            miid = str(mrow.get("image_id") or "")
+            dim1 = mrow.get("dim1")
+            if miid and dim1 is not None and not pd.isna(dim1):
+                meta_width_map[miid] = float(dim1)
+
     vindr_map = {
         "nodule/mass": "CA_SPN_NODULE",
         "spn": "CA_SPN_NODULE",
@@ -244,10 +344,15 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
     records: List[Dict[str, Any]] = []
     for iid, rows in sorted(grouped.items()):
         p = None
-        for ext in (".png", ".jpg", ".jpeg", ".dcm"):
-            cand = image_dir / f"{iid}{ext}"
-            if cand.exists():
-                p = cand
+        for base_dir in (image_dir, image_dir / "train"):
+            if not base_dir.exists():
+                continue
+            for ext in (".png", ".jpg", ".jpeg", ".dcm"):
+                cand = base_dir / f"{iid}{ext}"
+                if cand.exists():
+                    p = cand
+                    break
+            if p is not None:
                 break
         if p is None:
             continue
@@ -257,7 +362,7 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
         boxes: List[Dict[str, Any]] = []
         for r in rows:
             cname = str(r.get("class_name") or "").strip().lower()
-            w_img = float(r.get("img_width") or r.get("width") or 1024.0)
+            w_img = float(r.get("img_width") or r.get("width") or meta_width_map.get(iid) or 1024.0)
             if cname == "pleural effusion":
                 xmin = float(r.get("x_min") or 0.0)
                 xmax = float(r.get("x_max") or xmin)
@@ -854,7 +959,7 @@ def _cli() -> None:
     parser.add_argument("--tbx11k-dir", type=Path, default=None)
     parser.add_argument("--tbx11k-csv", type=Path, default=None)
     parser.add_argument("--siim-dir", type=Path, default=None)
-    parser.add_argument("--siim-csv", type=Path, default=None)
+    parser.add_argument("--siim-csv", type=Path, nargs="+", default=None)
     parser.add_argument("--vindr-csv", type=Path, default=None)
     parser.add_argument("--vindr-dir", type=Path, default=None)
     parser.add_argument("--node21-csv", type=Path, default=None)

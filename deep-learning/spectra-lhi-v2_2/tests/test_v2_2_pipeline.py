@@ -25,7 +25,13 @@ for p in (str(V2_2_DIR), str(BACKEND_CNN), str(APP_MOVIL)):
 
 import _bootstrap  # noqa: F401, E402
 
-from spectra_lhi_v2.ontology_v2 import LABEL_NEGATIVE, LABEL_POSITIVE, PATHOLOGY_LABELS, SEG_ANATOMICAL_MASKS
+from spectra_lhi_v2.ontology_v2 import (
+    LABEL_NEGATIVE,
+    LABEL_POSITIVE,
+    LABEL_UNANNOTATED,
+    PATHOLOGY_LABELS,
+    SEG_ANATOMICAL_MASKS,
+)
 from spectra_lhi_v2_2 import ANATOMY_COMPARTMENTS
 from spectra_lhi_v2_2.anti_leakage_dedup_v2_2 import (
     Tier1AndHoldoutExclusionVault,
@@ -40,7 +46,7 @@ from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (
     select_locked_thresholds_v2_2,
 )
 from spectra_lhi_v2_2.colab_shard_packer_v2_2 import pack_manifest_into_sharded_tars, unpack_shards_to_ssd
-from spectra_lhi_v2_2.dataset_builder_v2_2 import build_dataset_v2_2
+from spectra_lhi_v2_2.dataset_builder_v2_2 import build_dataset_v2_2, collect_siim_acr_pneumothorax_v2_2
 from spectra_lhi_v2_2.losses_v2_2 import PerClassWeightedBCEAndFocalLoss, compute_v2_2_pos_weights
 from spectra_lhi_v2_2.model_v2_2 import (
     SpectraLHIV22Net,
@@ -418,6 +424,97 @@ class TestSpectraV22Pipeline(unittest.TestCase):
             )
             self.assertIsInstance(safety["safety_banners"], list)
             self.assertIsInstance(safety["triggered_rules"], list)
+
+    def test_10_vbookshelf_siim_pneumothorax_parser_and_public_notebook_audit(self) -> None:
+        """Verify vbookshelf CSV/PNG parser maps pos & neg cases cleanly, excludes png_masks/, and notebook uses public mirrors."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ds_root = root / "siim_acr" / "siim-acr-pneumothorax"
+            png_dir = ds_root / "png_images"
+            mask_dir = ds_root / "png_masks"
+            png_dir.mkdir(parents=True)
+            mask_dir.mkdir(parents=True)
+
+            # 3 train + 2 test images with identical filenames in png_masks/
+            files_spec = [
+                ("0_train_0_.png", "1.2.276.0.7230010.3.1.4.1000", 0, "train"),
+                ("1_train_1_.png", "1.2.276.0.7230010.3.1.4.1001", 1, "train"),
+                ("2_train_0_.png", "1.2.276.0.7230010.3.1.4.1002", 0, "train"),
+                ("0_test_1_.png", "1.2.276.0.7230010.3.1.4.2000", 1, "test"),
+                ("1_test_0_.png", "1.2.276.0.7230010.3.1.4.2001", 0, "test"),
+            ]
+            for idx, (fname, _, _, _) in enumerate(files_spec):
+                img = _make_synth_cxr(seed=900 + idx, size=96)
+                cv2.imwrite(str(png_dir / fname), img)
+                cv2.imwrite(str(mask_dir / fname), np.zeros((96, 96), dtype=np.uint8))
+
+            train_csv = ds_root / "stage_1_train_images.csv"
+            test_csv = ds_root / "stage_1_test_images.csv"
+            with open(train_csv, "w", newline="", encoding="utf-8") as tf:
+                w = csv.writer(tf)
+                w.writerow(["new_filename", "ImageId", "has_pneumo"])
+                for fname, uid, lbl, sp in files_spec:
+                    if sp == "train":
+                        w.writerow([fname, uid, lbl])
+            with open(test_csv, "w", newline="", encoding="utf-8") as tf:
+                w = csv.writer(tf)
+                w.writerow(["new_filename", "ImageId", "has_pneumo"])
+                for fname, uid, lbl, sp in files_spec:
+                    if sp == "test":
+                        w.writerow([fname, uid, lbl])
+
+            # 1) Auto-discovery mode: loads both stage_1_train/test CSVs and ignores png_masks/
+            recs = collect_siim_acr_pneumothorax_v2_2(root / "siim_acr")
+            self.assertEqual(len(recs), 5)
+            self.assertTrue(all("png_masks" not in str(r["raw_path"]) for r in recs))
+            pos_names = {r["raw_filename"] for r in recs if r["targets"]["CRIT_PNEUMOTHORAX"] == LABEL_POSITIVE}
+            neg_names = {r["raw_filename"] for r in recs if r["targets"]["CRIT_PNEUMOTHORAX"] == LABEL_NEGATIVE}
+            self.assertEqual(pos_names, {"1_train_1_.png", "0_test_1_.png"})
+            self.assertEqual(neg_names, {"0_train_0_.png", "2_train_0_.png", "1_test_0_.png"})
+            for r in recs:
+                for lbl in PATHOLOGY_LABELS:
+                    if lbl != "CRIT_PNEUMOTHORAX":
+                        self.assertEqual(r["targets"][lbl], LABEL_UNANNOTATED)
+            by_name = {r["raw_filename"]: r for r in recs}
+            self.assertEqual(by_name["1_train_1_.png"]["patient_id"], "siim_1.2.276.0.7230010.3.1.4.1001")
+
+            # 2) Explicit single-CSV mode does not mislabel stage_1_test PNGs
+            recs_train_only = collect_siim_acr_pneumothorax_v2_2(root / "siim_acr", meta_csv=train_csv)
+            self.assertEqual(len(recs_train_only), 3)
+            self.assertEqual(
+                {r["raw_filename"] for r in recs_train_only if r["targets"]["CRIT_PNEUMOTHORAX"] == LABEL_POSITIVE},
+                {"1_train_1_.png"},
+            )
+
+            # 3) Legacy RLE CSV with leading space in column name (' EncodedPixels')
+            rle_dir = root / "legacy_rle"
+            (rle_dir / "imgs").mkdir(parents=True)
+            cv2.imwrite(str(rle_dir / "imgs" / "1.2.3.4.png"), _make_synth_cxr(seed=950, size=64))
+            cv2.imwrite(str(rle_dir / "imgs" / "1.2.3.5.png"), _make_synth_cxr(seed=951, size=64))
+            rle_csv = rle_dir / "train-rle.csv"
+            rle_csv.write_text("ImageId, EncodedPixels\n1.2.3.4,10 5 20 3\n1.2.3.5,-1\n", encoding="utf-8")
+            recs_rle = collect_siim_acr_pneumothorax_v2_2(rle_dir)
+            rle_by_name = {r["raw_filename"]: r for r in recs_rle}
+            self.assertEqual(rle_by_name["1.2.3.4.png"]["targets"]["CRIT_PNEUMOTHORAX"], LABEL_POSITIVE)
+            self.assertEqual(rle_by_name["1.2.3.5.png"]["targets"]["CRIT_PNEUMOTHORAX"], LABEL_NEGATIVE)
+
+            # 4) End-to-end build_dataset_v2_2 preserves pos/neg pneumothorax targets and pleura anatomy targets
+            built = build_dataset_v2_2(recs, output_dir=root / "curated", vault=Tier1AndHoldoutExclusionVault(), seed=42)
+            rows = [json.loads(ln) for ln in Path(built["manifest_jsonl"]).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(sum(1 for row in rows if row["targets"]["CRIT_PNEUMOTHORAX"] == 1), 2)
+            self.assertEqual(sum(1 for row in rows if row["targets"]["CRIT_PNEUMOTHORAX"] == 0), 3)
+            self.assertEqual(sum(1 for row in rows if row["anatomy_targets"]["pleura"] == 1), 2)
+            self.assertEqual(sum(1 for row in rows if row["anatomy_targets"]["pleura"] == 0), 3)
+
+        # 5) Notebook audit: zero closed-competition CLI pulls; public Dataset mirrors & Zenodo present
+        nb_path = V2_2_DIR / "SPECTRA_v2_2_Train_Colab_Pro.ipynb"
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
+        self.assertNotIn("kaggle competitions download", nb_text)
+        self.assertIn("vbookshelf/pneumothorax-chest-xray-images-and-masks", nb_text)
+        self.assertIn("xhlulu/vinbigdata-chest-xray-resized-png-1024x1024", nb_text)
+        self.assertIn("zenodo.org/records/5548363", nb_text)
 
 
 if __name__ == "__main__":
