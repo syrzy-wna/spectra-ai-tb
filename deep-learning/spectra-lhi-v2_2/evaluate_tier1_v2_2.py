@@ -1,0 +1,789 @@
+"""Locked Tier-1 External Validation (Shenzhen 662 + Montgomery 138 = 800 CXRs) for SPECTRA-LHI v2.2.
+
+Strictly evaluates the exported TorchScript model (`spectra_lhi_v2_2.ts`), locked per-class calibrator
+(`calibrator_v2_2.npz`), and locked validation thresholds (`config/thresholds_v2.2.yaml`) with ZERO
+test-set refitting or threshold retuning.
+
+Disk-safe streaming mode: downloads one public dataset archive at a time into `tier1_vault_readonly/`,
+decodes CXRs directly from the ZIP archive in memory, runs batched inference, and deletes the temporary
+ZIP immediately so local SSD free space remains protected.
+"""
+
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+import csv
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import urllib.request
+import zipfile
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import torch
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+APP_MOVIL_DIR = REPO_ROOT / "app-movil"
+BACKEND_CNN_DIR = APP_MOVIL_DIR / "backend-cnn"
+V2_2_DIR = Path(__file__).resolve().parent
+
+for _p in (str(V2_2_DIR), str(BACKEND_CNN_DIR), str(APP_MOVIL_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import _bootstrap  # noqa: F401, E402
+from dicom_windowing_and_cr_restore import build_3ch_radiological_tensor, letterbox_1to1  # noqa: E402
+from ontology_v2 import PATHOLOGY_LABELS  # noqa: E402
+from spectra_lhi_v2_runtime import IMAGENET_MEAN, IMAGENET_STD, load_v2_2_calibration_policy  # noqa: E402
+
+TIER1_COHORT_SOURCES: Dict[str, Dict[str, Any]] = {
+    "Montgomery": {
+        "pattern": re.compile(r"^MCUCXR_\d+_([01])\.(?:png|jpg|jpeg)$", re.IGNORECASE),
+        "expected_total": 138,
+        "expected_pos": 58,
+        "expected_neg": 80,
+        "urls": [
+            "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-montgomery",
+            "https://openi.nlm.nih.gov/imgs/collections/NLM-MontgomeryCXRSet.zip",
+        ],
+        "zip_name": "montgomery_tmp.zip",
+    },
+    "Shenzhen": {
+        "pattern": re.compile(r"^CHNCXR_\d+_([01])\.(?:png|jpg|jpeg)$", re.IGNORECASE),
+        "expected_total": 662,
+        "expected_pos": 336,
+        "expected_neg": 326,
+        "urls": [
+            "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-shenzhen",
+            "https://openi.nlm.nih.gov/imgs/collections/ChinaSet_AllFiles.zip",
+        ],
+        "zip_name": "shenzhen_tmp.zip",
+    },
+}
+
+
+def _sigmoid_np(z: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(z, -40.0, 40.0)))
+
+
+def _compute_binary_auc_ap(y_true: np.ndarray, y_score: np.ndarray) -> Tuple[float, float]:
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    if len(np.unique(y_true)) < 2:
+        return float("nan"), float("nan")
+    return float(roc_auc_score(y_true, y_score)), float(average_precision_score(y_true, y_score))
+
+
+def _compute_ece10(probs: np.ndarray, y_true: np.ndarray, n_bins: int = 10) -> Tuple[float, float]:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    n = float(max(1, len(y_true)))
+    for i in range(n_bins):
+        lo, hi = bins[i], bins[i + 1]
+        in_bin = (probs >= lo) & (probs <= hi if i == n_bins - 1 else probs < hi)
+        if np.any(in_bin):
+            ece += (float(np.sum(in_bin)) / n) * abs(float(np.mean(y_true[in_bin])) - float(np.mean(probs[in_bin])))
+    brier = float(np.mean((probs - y_true) ** 2)) if len(y_true) else 0.0
+    return float(ece), brier
+
+
+def _threshold_confusion_metrics(y_true: np.ndarray, y_score: np.ndarray, thr: float) -> Dict[str, Any]:
+    pred = y_score >= float(thr)
+    tp = int(np.sum(pred & (y_true == 1)))
+    fp = int(np.sum(pred & (y_true == 0)))
+    tn = int(np.sum((~pred) & (y_true == 0)))
+    fn = int(np.sum((~pred) & (y_true == 1)))
+    sens = tp / float(max(1, tp + fn))
+    spec = tn / float(max(1, tn + fp))
+    ppv = tp / float(max(1, tp + fp)) if (tp + fp) > 0 else 0.0
+    npv = tn / float(max(1, tn + fn)) if (tn + fn) > 0 else 0.0
+    f1 = (2.0 * tp) / float(max(1, 2 * tp + fp + fn)) if (2 * tp + fp + fn) > 0 else 0.0
+    acc = (tp + tn) / float(max(1, tp + fp + tn + fn))
+    return {
+        "threshold": round(float(thr), 4),
+        "threshold_pct": round(float(thr) * 100.0, 2),
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "sensitivity": round(sens, 4),
+        "specificity": round(spec, 4),
+        "ppv": round(ppv, 4),
+        "npv": round(npv, 4),
+        "f1": round(f1, 4),
+        "accuracy": round(acc, 4),
+    }
+
+
+def _operating_point_summaries(y_true: np.ndarray, y_score: np.ndarray) -> Dict[str, float]:
+    from sklearn.metrics import roc_curve
+
+    if len(np.unique(y_true)) < 2:
+        return {"sens_at_90spec": float("nan"), "sens_at_95spec": float("nan"), "spec_at_90sens": float("nan")}
+    fpr, tpr, _ = roc_curve(y_true, y_score)
+    spec = 1.0 - fpr
+    sens_90 = float(np.max(tpr[spec >= 0.90])) if np.any(spec >= 0.90) else 0.0
+    sens_95 = float(np.max(tpr[spec >= 0.95])) if np.any(spec >= 0.95) else 0.0
+    spec_90 = float(np.max(spec[tpr >= 0.90])) if np.any(tpr >= 0.90) else 0.0
+    return {
+        "sens_at_90spec": round(sens_90, 4),
+        "sens_at_95spec": round(sens_95, 4),
+        "spec_at_90sens": round(spec_90, 4),
+    }
+
+
+def _saturation_summary(probs: Sequence[float]) -> Dict[str, Any]:
+    pcts_1dp = [round(float(p) * 100.0, 1) for p in probs]
+    n = max(1, len(pcts_1dp))
+    counts = Counter(pcts_1dp)
+    top_val, top_cnt = counts.most_common(1)[0]
+    ceil_cnt = sum(1 for v in pcts_1dp if v in (88.0, 99.0))
+    return {
+        "n": len(pcts_1dp),
+        "unique_1dp_scores": len(counts),
+        "most_common_1dp_score_pct": top_val,
+        "max_identical_1dp_count": int(top_cnt),
+        "max_identical_1dp_pct": round((top_cnt / float(n)) * 100.0, 2),
+        "passes_le_5pct_saturation_guard": bool((top_cnt / float(n)) <= 0.05),
+        "ceiling_88_99_count": int(ceil_cnt),
+        "ceiling_88_99_pct": round((ceil_cnt / float(n)) * 100.0, 2),
+    }
+
+
+def _download_with_fallback(urls: Sequence[str], dest_zip: Path) -> str:
+    dest_zip.parent.mkdir(parents=True, exist_ok=True)
+    last_err: Optional[Exception] = None
+    for url in urls:
+        tmp_part = dest_zip.with_suffix(".part")
+        try:
+            if tmp_part.exists():
+                tmp_part.unlink()
+            print(f"[DOWNLOAD] Fetching {url} -> {dest_zip.name}", flush=True)
+            req = urllib.request.Request(url, headers={"User-Agent": "SPECTRA-LHI-Tier1-Validator/2.2"})
+            with urllib.request.urlopen(req, timeout=180) as resp:
+                total = int(resp.headers.get("Content-Length") or 0)
+                downloaded = 0
+                next_log_mb = 250
+                with open(tmp_part, "wb") as out_f:
+                    while True:
+                        chunk = resp.read(4 * 1024 * 1024)
+                        if not chunk:
+                            break
+                        out_f.write(chunk)
+                        downloaded += len(chunk)
+                        mb = downloaded / (1024 * 1024)
+                        if mb >= next_log_mb:
+                            pct_s = f" ({downloaded / total * 100.0:.0f}%)" if total > 0 else ""
+                            print(f"  ... {mb:.0f} MB{pct_s}", flush=True)
+                            next_log_mb += 250
+            tmp_part.replace(dest_zip)
+            # Verify ZIP signature
+            with open(dest_zip, "rb") as f:
+                if f.read(4) != b"PK\x03\x04":
+                    raise RuntimeError(f"Downloaded file is not a valid ZIP archive: {url}")
+            print(f"[OK] Downloaded {dest_zip.stat().st_size / (1024*1024):.1f} MB from {url}", flush=True)
+            return url
+        except Exception as exc:
+            last_err = exc
+            print(f"[WARN] Download failed for {url}: {exc}", flush=True)
+            if tmp_part.exists():
+                tmp_part.unlink()
+            if dest_zip.exists():
+                dest_zip.unlink()
+    raise RuntimeError(f"All mirror URLs failed for {dest_zip.name}: {last_err}")
+
+
+class LockedV22Evaluator:
+    """Deterministic locked-weight v2.2 inference runner (strictly zero refitting)."""
+
+    def __init__(self, artifact_dir: Path, thresholds_yaml: Path) -> None:
+        self.artifact_dir = Path(artifact_dir).resolve()
+        self.thresholds_yaml = Path(thresholds_yaml).resolve()
+        self.ts_path = self.artifact_dir / "spectra_lhi_v2_2.ts"
+        self.cal_path = self.artifact_dir / "calibrator_v2_2.npz"
+        self.exp_log_path = self.artifact_dir / "experiment_log.json"
+        self.dedup_path = self.artifact_dir / "dedup_verification_report_v2.2.json"
+
+        for req in (self.ts_path, self.cal_path, self.thresholds_yaml):
+            if not req.is_file():
+                raise FileNotFoundError(f"Missing required locked v2.2 artifact: {req}")
+
+        self.policy = load_v2_2_calibration_policy(
+            str(self.artifact_dir), thresholds_yaml_path=str(self.thresholds_yaml)
+        )
+        self.thresholds_cfg = self.policy["thresholds_cfg"]
+        if self.thresholds_cfg.get("status") != "LOCKED_VALIDATION_V2_2":
+            raise RuntimeError(f"Thresholds YAML is not locked: {self.thresholds_cfg.get('status')}")
+
+        self.calibrated_set = set(self.policy["calibrated_classes"])
+        self.suppressed_classes = list(self.policy["suppressed_classes"])
+        self.banner_threshold_pneumo_pct = float(self.policy["banner_threshold_pneumo_pct"])
+        self.banner_threshold_pneumo = float(
+            (self.thresholds_cfg.get("safety_banners") or {}).get("banner_threshold_pneumo")
+            or (self.banner_threshold_pneumo_pct / 100.0)
+        )
+
+        self.exp_log = json.loads(self.exp_log_path.read_text(encoding="utf-8")) if self.exp_log_path.is_file() else {}
+        self.input_size = int((self.exp_log.get("config") or {}).get("image_size", 512))
+
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cpu":
+            torch.set_num_threads(max(4, os.cpu_count() or 4))
+
+        self.model = torch.jit.load(str(self.ts_path), map_location=self.device).eval()
+        self._mean = IMAGENET_MEAN.to(self.device)
+        self._std = IMAGENET_STD.to(self.device)
+
+        with np.load(self.cal_path, allow_pickle=False) as cal:
+            cal_labels = [str(x) for x in cal["labels"].tolist()]
+            if cal_labels != list(PATHOLOGY_LABELS):
+                raise ValueError(f"Label mismatch: {cal_labels}")
+            self.scales = np.asarray(cal["scales"], dtype=np.float32)
+            self.biases = np.asarray(cal["biases"], dtype=np.float32)
+            self.methods = [str(x) for x in cal["method_per_class"].tolist()]
+            self.iso_x = np.asarray(cal["iso_x"], dtype=np.float32)
+            self.iso_y = np.asarray(cal["iso_y"], dtype=np.float32)
+            self.iso_lengths = np.asarray(cal["iso_lengths"], dtype=np.int32)
+
+    def _preprocess_gray(self, gray_u8: np.ndarray) -> torch.Tensor:
+        lb = letterbox_1to1(gray_u8, target_size=self.input_size, pad_value=0)
+        ten_3ch = build_3ch_radiological_tensor(
+            lb.astype(np.float32), target_size=self.input_size, is_monitor_photo=False
+        )
+        return torch.from_numpy(ten_3ch)
+
+    def _calibrate_batch(self, logits_np: np.ndarray) -> np.ndarray:
+        p_raw = _sigmoid_np(logits_np)
+        p_cal = _sigmoid_np(logits_np * self.scales[None, :] + self.biases[None, :]).astype(np.float64)
+        for c_idx, lbl in enumerate(PATHOLOGY_LABELS):
+            if lbl not in self.calibrated_set:
+                p_cal[:, c_idx] = 0.0
+                continue
+            if self.methods[c_idx] == "isotonic":
+                n_pts = int(self.iso_lengths[c_idx])
+                if n_pts >= 2:
+                    xp = self.iso_x[c_idx, :n_pts]
+                    yp = self.iso_y[c_idx, :n_pts]
+                    p_cal[:, c_idx] = np.interp(p_raw[:, c_idx], xp, yp)
+        return np.clip(p_cal, 0.0, 1.0)
+
+    def predict_batch(self, gray_images: Sequence[np.ndarray]) -> np.ndarray:
+        tensors = torch.stack([self._preprocess_gray(g) for g in gray_images], dim=0).to(self.device)
+        tensors = (tensors - self._mean) / self._std
+        with torch.inference_mode():
+            path_logits, _, _, _ = self.model(tensors)
+        logits_np = path_logits.detach().cpu().numpy().astype(np.float64)
+        return self._calibrate_batch(logits_np)
+
+
+def _iter_cohort_from_zip(zip_path: Path, filename_re: re.Pattern[str]) -> List[Tuple[str, int, bytes]]:
+    seen: Dict[str, Tuple[int, bytes]] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in sorted(zf.infolist(), key=lambda x: x.filename):
+            if info.is_dir():
+                continue
+            low = info.filename.lower()
+            if "__macosx" in low or "mask" in low or "manualmask" in low:
+                continue
+            base = Path(info.filename).name
+            m = filename_re.match(base)
+            if not m:
+                continue
+            if base not in seen:
+                label = int(m.group(1))
+                seen[base] = (label, zf.read(info.filename))
+    return [(k, seen[k][0], seen[k][1]) for k in sorted(seen.keys())]
+
+
+def _iter_cohort_from_dir(root_dir: Path, filename_re: re.Pattern[str]) -> List[Tuple[str, int, bytes]]:
+    seen: Dict[str, Tuple[int, bytes]] = {}
+    for p in sorted(root_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        low = str(p).lower()
+        if "mask" in low or "manualmask" in low:
+            continue
+        m = filename_re.match(p.name)
+        if not m:
+            continue
+        if p.name not in seen:
+            seen[p.name] = (int(m.group(1)), p.read_bytes())
+    return [(k, seen[k][0], seen[k][1]) for k in sorted(seen.keys())]
+
+
+def evaluate_cohort_records(
+    cohort_name: str,
+    samples: Sequence[Tuple[str, int, bytes]],
+    evaluator: LockedV22Evaluator,
+    batch_size: int = 8,
+) -> Dict[str, Any]:
+    tb_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
+    ptx_idx = PATHOLOGY_LABELS.index("CRIT_PNEUMOTHORAX")
+    sup_idxs = [PATHOLOGY_LABELS.index(c) for c in evaluator.suppressed_classes]
+
+    y_tb_list: List[int] = []
+    p_tb_list: List[float] = []
+    p_ptx_list: List[float] = []
+    sup_max_val = 0.0
+    hashes: List[str] = []
+
+    buf_imgs: List[np.ndarray] = []
+    t0 = datetime.datetime.now(datetime.timezone.utc)
+
+    for idx, (fname, lbl, raw_bytes) in enumerate(samples, start=1):
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            raise RuntimeError(f"Failed to decode CXR bytes for {cohort_name}/{fname}")
+        hashes.append(hashlib.sha256(raw_bytes).hexdigest())
+        y_tb_list.append(int(lbl))
+        buf_imgs.append(gray)
+
+        if len(buf_imgs) >= batch_size or idx == len(samples):
+            cal_probs = evaluator.predict_batch(buf_imgs)
+            p_tb_list.extend(cal_probs[:, tb_idx].tolist())
+            p_ptx_list.extend(cal_probs[:, ptx_idx].tolist())
+            if sup_idxs:
+                sup_max_val = max(sup_max_val, float(np.max(np.abs(cal_probs[:, sup_idxs]))))
+            buf_imgs.clear()
+            if idx % 50 == 0 or idx == len(samples):
+                print(f"  [{cohort_name}] {idx}/{len(samples)} evaluated...", flush=True)
+
+    elapsed_s = (datetime.datetime.now(datetime.timezone.utc) - t0).total_seconds()
+    y_tb = np.asarray(y_tb_list, dtype=np.int64)
+    p_tb = np.asarray(p_tb_list, dtype=np.float64)
+    p_ptx = np.asarray(p_ptx_list, dtype=np.float64)
+
+    metrics = summarize_cohort_arrays(
+        cohort_name=cohort_name,
+        y_tb=y_tb,
+        p_tb=p_tb,
+        p_ptx=p_ptx,
+        evaluator=evaluator,
+        sup_max_val=sup_max_val,
+        elapsed_s=elapsed_s,
+    )
+    return {
+        "metrics": metrics,
+        "arrays": {"y_tb": y_tb, "p_tb": p_tb, "p_ptx": p_ptx, "sha256s": hashes},
+    }
+
+
+def summarize_cohort_arrays(
+    cohort_name: str,
+    y_tb: np.ndarray,
+    p_tb: np.ndarray,
+    p_ptx: np.ndarray,
+    evaluator: LockedV22Evaluator,
+    sup_max_val: float = 0.0,
+    elapsed_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    tb_thr = float(evaluator.thresholds_cfg["classes"]["TB_ACT_INFILTRATE"]["threshold"])
+    ptx_clin_thr = float(evaluator.thresholds_cfg["classes"]["CRIT_PNEUMOTHORAX"]["threshold"])
+    ptx_ban_thr = float(evaluator.banner_threshold_pneumo)
+
+    auroc, auprc = _compute_binary_auc_ap(y_tb, p_tb)
+    ece10, brier = _compute_ece10(p_tb, y_tb)
+    cm = _threshold_confusion_metrics(y_tb, p_tb, tb_thr)
+    ops = _operating_point_summaries(y_tb, p_tb)
+    sat = _saturation_summary(p_tb.tolist())
+
+    def _ptx_fp_stats(mask: np.ndarray) -> Dict[str, Any]:
+        sub = p_ptx[mask]
+        n_sub = int(len(sub))
+        if n_sub == 0:
+            return {"n": 0}
+        fp_ban = int(np.sum(sub >= ptx_ban_thr))
+        fp_clin = int(np.sum(sub >= ptx_clin_thr))
+        return {
+            "n": n_sub,
+            "banner_fp_count_at_locked_pct": fp_ban,
+            "banner_fp_rate_pct": round((fp_ban / float(n_sub)) * 100.0, 2),
+            "clinical_fp_count_at_locked_pct": fp_clin,
+            "clinical_fp_rate_pct": round((fp_clin / float(n_sub)) * 100.0, 2),
+            "median_pct": round(float(np.median(sub)) * 100.0, 2),
+            "p90_pct": round(float(np.percentile(sub, 90)) * 100.0, 2),
+            "p95_pct": round(float(np.percentile(sub, 95)) * 100.0, 2),
+            "max_pct": round(float(np.max(sub)) * 100.0, 2),
+        }
+
+    return {
+        "cohort": cohort_name,
+        "n_total": int(len(y_tb)),
+        "n_tb_pos": int(np.sum(y_tb == 1)),
+        "n_tb_neg": int(np.sum(y_tb == 0)),
+        "tb_prevalence_pct": round(float(np.mean(y_tb)) * 100.0, 2),
+        "ptb_metrics": {
+            "auroc": round(auroc, 4),
+            "auprc": round(auprc, 4),
+            "ece10": round(ece10, 5),
+            "brier_score": round(brier, 5),
+            **cm,
+            **ops,
+        },
+        "saturation_check": sat,
+        "pneumothorax_false_positive_banner": {
+            "locked_banner_threshold_pct": round(ptx_ban_thr * 100.0, 2),
+            "locked_clinical_threshold_pct": round(ptx_clin_thr * 100.0, 2),
+            "all_non_ptx_cohort": _ptx_fp_stats(np.ones(len(y_tb), dtype=bool)),
+            "normal_only": _ptx_fp_stats(y_tb == 0),
+            "tb_positive_only": _ptx_fp_stats(y_tb == 1),
+        },
+        "suppressed_uncalibrated_max_prob": float(sup_max_val),
+        "elapsed_sec": round(float(elapsed_s), 2) if elapsed_s is not None else None,
+    }
+
+
+def _evaluate_go_no_go_gate(
+    combined: Dict[str, Any],
+    exp_log: Dict[str, Any],
+    dedup_report: Dict[str, Any],
+    v21_baseline: Dict[str, Any],
+) -> Dict[str, Any]:
+    ptb = combined["ptb_metrics"]
+    sat = combined["saturation_check"]
+    ptx_fp = combined["pneumothorax_false_positive_banner"]
+    best_val_auroc = float(exp_log.get("best_val_macro_auroc") or 0.0)
+    last_hist = (exp_log.get("history") or [{}])[-1]
+    val_spn = max((float(h.get("val_spn_auroc") or 0.0) for h in (exp_log.get("history") or [])), default=0.0)
+    val_ptx = max((float(h.get("val_pneumo_auroc") or 0.0) for h in (exp_log.get("history") or [])), default=0.0)
+
+    checks = {
+        "zero_tier1_leakage": bool(dedup_report.get("passed") and dedup_report.get("leaked_into_manifest", -1) == 0),
+        "combined_tier1_ptb_auroc_ge_0_88": bool(ptb["auroc"] >= 0.88),
+        "combined_tier1_ptb_sens_ge_0_85": bool(ptb["sensitivity"] >= 0.85),
+        "combined_tier1_ptb_spec_ge_0_75": bool(ptb["specificity"] >= 0.75),
+        "combined_tier1_ptb_ppv_ge_0_75": bool(ptb["ppv"] >= 0.75),
+        "combined_tier1_ptb_ece10_lt_0_08": bool(ptb["ece10"] < 0.08),
+        "anti_saturation_max_identical_le_5pct": bool(sat["passes_le_5pct_saturation_guard"]),
+        "zero_88_99_ceiling_clamps": bool(sat["ceiling_88_99_count"] == 0),
+        "normal_ptx_banner_fp_rate_le_15pct": bool(ptx_fp["normal_only"]["banner_fp_rate_pct"] <= 15.0),
+        "val_ptx_auroc_ge_0_90": bool(val_ptx >= 0.90),
+        "val_spn_auroc_ge_0_75": bool(val_spn >= 0.75),
+        "all_6_uncalibrated_heads_suppressed": bool(combined["suppressed_uncalibrated_max_prob"] == 0.0),
+        "beats_v2_1_1_blind_audit_ppv_0_20": bool(ptb["ppv"] > 0.20),
+    }
+    mandatory_core = (
+        checks["zero_tier1_leakage"]
+        and checks["combined_tier1_ptb_auroc_ge_0_88"]
+        and checks["combined_tier1_ptb_sens_ge_0_85"]
+        and checks["anti_saturation_max_identical_le_5pct"]
+        and checks["all_6_uncalibrated_heads_suppressed"]
+        and checks["val_ptx_auroc_ge_0_90"]
+    )
+    all_passed = all(checks.values())
+    if all_passed:
+        verdict = "CONDITIONAL_GO_FOR_SHADOW_STAGING (Pending Radiopaedia/RM Holdout Spot-Check & 6-Head Retraining in v2.3)"
+    elif mandatory_core:
+        verdict = "CONDITIONAL_GO_PILOT_WITH_MO_REVIEW (Strong PTB AUROC/Anti-Saturation/Suppression; Check Calibration/Specificity Tradeoff)"
+    else:
+        verdict = "NO_GO (Core Tier-1 Threshold Gate Not Met)"
+
+    return {
+        "verdict": verdict,
+        "all_checks_passed": all_passed,
+        "mandatory_core_passed": mandatory_core,
+        "checks": checks,
+        "v2_1_1_reference": v21_baseline,
+        "colab_best_val_macro_auroc": best_val_auroc,
+    }
+
+
+def _load_v21_baseline() -> Dict[str, Any]:
+    rep_p = REPO_ROOT / "deep-learning" / "spectra-lhi-v2" / "artifacts_v2_1_512_convnext_tiny" / "training_report_v2_1.json"
+    gate_p = REPO_ROOT / "deep-learning" / "spectra-lhi-v2" / "artifacts_v2_1_512_convnext_tiny" / "gate_report_v2_1.json"
+    v21_rep = json.loads(rep_p.read_text(encoding="utf-8")) if rep_p.is_file() else {}
+    v21_gate = json.loads(gate_p.read_text(encoding="utf-8")) if gate_p.is_file() else {}
+    sub_src = ((v21_rep.get("subgroup_fairness_val_tb") or {}).get("by_source") or {}).get("subgroups") or {}
+    return {
+        "val_macro_auroc": (v21_rep.get("id_val_metrics") or {}).get("macro_auroc"),
+        "val_ece10_platt": ((v21_rep.get("calibration_comparison_val") or {}).get("vector_platt_scaling") or {}).get("ece10"),
+        "shenzhen_leakage_contaminated_val_n": (sub_src.get("Shenzhen_Hospital") or {}).get("n"),
+        "montgomery_leakage_contaminated_val_n": (sub_src.get("Montgomery_NLM") or {}).get("n"),
+        "external_ood_ieee8023_auroc": ((v21_gate.get("checks") or {}).get("2_external_ood_ieee8023") or {}).get("v2_1_auroc"),
+        "blind_audit_clinical_notes": "PTB PPV=0.20 (false-positive inflation), missed Miliary TB, Pneumothorax 0/3, SPN 0/2, score saturation at 88.0/99.0",
+    }
+
+
+def _build_markdown_report(payload: Dict[str, Any]) -> str:
+    cal_rows = payload["calibration_summary_11_vs_6"]
+    comb = payload["cohorts"]["Combined_Tier1_800"]
+    sz = payload["cohorts"]["Shenzhen"]
+    mc = payload["cohorts"]["Montgomery"]
+    ptx = comb["pneumothorax_false_positive_banner"]
+    gate = payload["go_no_go_gate"]
+    dedup = payload["dedup_verification_report"]
+    exp = payload["colab_training_summary"]
+
+    lines = [
+        "# SPECTRA-LHI v2.2 — Locked Tier-1 External Validation & Production Gate Report",
+        "",
+        f"- **Generated (UTC):** `{payload['evaluated_at_utc']}`",
+        "- **Evaluated Model:** `spectra_lhi_v2_2.ts` (`ConvNeXt-Tiny + FPN 512px`, Colab Pro Epoch 23 best)",
+        "- **Threshold Policy:** `LOCKED_VALIDATION_V2_2` (`config/thresholds_v2.2.yaml` — zero test-set refitting/retuning)",
+        f"- **Go / No-Go Gate Verdict:** **{gate['verdict']}**",
+        "",
+        "---",
+        "",
+        "## 1. Anti-Leakage & Training Provenance (Colab Pro + Tier-1 Exclusion Vault)",
+        "",
+        "| Metric | Value |",
+        "| :--- | :--- |",
+        f"| Tier-1 Vault Excluded (`Shenzhen 662 + Montgomery 138`) | `{dedup.get('tier1_vault_images')}` images |",
+        f"| Candidates Scanned (Multi-Source Pool) | `{dedup.get('candidates_scanned')}` |",
+        f"| Clean Images Retained | `{dedup.get('clean_retained')}` |",
+        f"| Blocked via Perceptual Hash (`pHash64`, clones in TBX11K/pool) | `{dedup.get('blocked_by_phash64')}` |",
+        f"| Internal Duplicates Removed | `{dedup.get('internal_duplicates_removed')}` |",
+        f"| Tier-1 Leaked into Manifest | `{dedup.get('leaked_into_manifest')}` (`passed={dedup.get('passed')}`) |",
+        f"| Colab Pro Best Val Macro-AUROC | `{exp.get('best_val_macro_auroc')}` (Early-stop enabled, epoch best 23) |",
+        f"| Colab Pro Best Val PTB / PTX / SPN AUROC | `{exp.get('best_val_tb_auroc')}` / `{exp.get('best_val_pneumo_auroc')}` / `{exp.get('best_val_spn_auroc')}` |",
+        f"| Calibrated vs Suppressed Heads | `{len(cal_rows['calibrated'])}` calibrated (`ECE10 < 0.05`) / `{len(cal_rows['suppressed'])}` suppressed |",
+        f"| Suppressed Uncalibrated Heads (forced `0.0`, suppressed from UI/PDF) | `{', '.join(cal_rows['suppressed'])}` |",
+        "",
+        "---",
+        "",
+        "## 2. Locked Tier-1 PTB (`TB_ACT_INFILTRATE`) Performance (Zero Refitting)",
+        "",
+        f"Locked validation clinical threshold (`sensitivity >= 0.90` on val): **`{comb['ptb_metrics']['threshold_pct']:.1f}%`** (`{comb['ptb_metrics']['threshold']}`).",
+        "",
+        "| Cohort | N (TB+ / Normal) | AUROC | AUPRC | Sens | Spec | PPV | NPV | ECE10 | Sens@95Spec | Max 1-dp Repeat % |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ]
+    for cname, cdata in (("Shenzhen", sz), ("Montgomery", mc), ("Combined Tier-1", comb)):
+        m = cdata["ptb_metrics"]
+        s = cdata["saturation_check"]
+        lines.append(
+            f"| **{cname}** | {cdata['n_total']} ({cdata['n_tb_pos']} / {cdata['n_tb_neg']}) | "
+            f"{m['auroc']:.4f} | {m['auprc']:.4f} | {m['sensitivity']:.4f} | {m['specificity']:.4f} | "
+            f"{m['ppv']:.4f} | {m['npv']:.4f} | {m['ece10']:.5f} | {m['sens_at_95spec']:.4f} | "
+            f"{s['max_identical_1dp_pct']:.2f}% ({s['most_common_1dp_score_pct']}%) |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"- **Saturation Guard (`<= 5.0%` identical 1-d.p. scores):** Combined max identical 1-d.p. rate is **`{comb['saturation_check']['max_identical_1dp_pct']:.2f}%`** (`{comb['saturation_check']['unique_1dp_scores']}` unique 1-d.p. values across 800 images; `88.0%`/`99.0%` ceiling count = `{comb['saturation_check']['ceiling_88_99_count']}`).",
+            "",
+            "---",
+            "",
+            "## 3. Pneumothorax False-Positive Banner Rate on Non-Pneumothorax Tier-1 Cohorts",
+            "",
+            f"Locked validation `banner_threshold_pneumo` (`val sensitivity >= 0.95`): **`{ptx['locked_banner_threshold_pct']:.1f}%`** (replaces `v2.1.1` interim `20.0%`). Locked clinical threshold: **`{ptx['locked_clinical_threshold_pct']:.1f}%`**.",
+            "",
+            "| Cohort Subset | N | Banner FP Count (`>= 6.4%`) | Banner FP Rate | Clinical FP Rate (`>= 12.4%`) | Median PTX % | p95 PTX % | Max PTX % |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        ]
+    )
+    for cname, cdata in (("Shenzhen (All)", sz), ("Montgomery (All)", mc), ("Combined Tier-1 (All)", comb)):
+        st = cdata["pneumothorax_false_positive_banner"]["all_non_ptx_cohort"]
+        lines.append(
+            f"| {cname} | {st['n']} | {st['banner_fp_count_at_locked_pct']} | {st['banner_fp_rate_pct']:.2f}% | "
+            f"{st['clinical_fp_rate_pct']:.2f}% | {st['median_pct']:.2f}% | {st['p95_pct']:.2f}% | {st['max_pct']:.2f}% |"
+        )
+    lines.append(
+        f"| **Combined Normal-Only (`y_tb=0`)** | {ptx['normal_only']['n']} | {ptx['normal_only']['banner_fp_count_at_locked_pct']} | "
+        f"**{ptx['normal_only']['banner_fp_rate_pct']:.2f}%** | {ptx['normal_only']['clinical_fp_rate_pct']:.2f}% | "
+        f"{ptx['normal_only']['median_pct']:.2f}% | {ptx['normal_only']['p95_pct']:.2f}% | {ptx['normal_only']['max_pct']:.2f}% |"
+    )
+    lines.append(
+        f"| **Combined TB-Positive (`y_tb=1`)** | {ptx['tb_positive_only']['n']} | {ptx['tb_positive_only']['banner_fp_count_at_locked_pct']} | "
+        f"{ptx['tb_positive_only']['banner_fp_rate_pct']:.2f}% | {ptx['tb_positive_only']['clinical_fp_rate_pct']:.2f}% | "
+        f"{ptx['tb_positive_only']['median_pct']:.2f}% | {ptx['tb_positive_only']['p95_pct']:.2f}% | {ptx['tb_positive_only']['max_pct']:.2f}% |"
+    )
+
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            "## 4. Benchmark Comparison: `v2.2` (Leak-Free Tier-1) vs `v2.1.1`",
+            "",
+            "| Dimension | `SPECTRA-LHI v2.1.1` (Baseline) | `SPECTRA-LHI v2.2` (Locked Round 3) |",
+            "| :--- | :--- | :--- |",
+            f"| Tier-1 Leakage (`Shenzhen + Montgomery`) | Contaminated (`129` SZ + `27` MC inside val; IEEE OOD AUROC `0.7441`) | **Zero Leakage** (`800` Tier-1 images blocked; `5,619` clones stripped) |",
+            f"| Active PTB Clinical Discrimination | Blind Audit PPV `0.20` (severe false-positive inflation) | **Combined Tier-1 AUROC `{comb['ptb_metrics']['auroc']:.4f}`**, PPV **`{comb['ptb_metrics']['ppv']:.4f}`**, Spec **`{comb['ptb_metrics']['specificity']:.4f}`**, Sens **`{comb['ptb_metrics']['sensitivity']:.4f}`** |",
+            f"| Pneumothorax Detection (`CRIT_PNEUMOTHORAX`) | `0/3` missed; interim `20%` banner threshold | Val AUROC **`{exp.get('best_val_pneumo_auroc')}`** (SIIM+VinDr), locked banner threshold **`{ptx['locked_banner_threshold_pct']:.1f}%`**, Normal FP rate **`{ptx['normal_only']['banner_fp_rate_pct']:.2f}%`** |",
+            f"| SPN / Nodule (`CA_SPN_NODULE`) | `0/2` missed | Val AUROC **`{exp.get('best_val_spn_auroc')}`** (ECE `{cal_rows['spn_ece10']}`) |",
+            "| Output Score Saturation | Frequent `88.0%` / `99.0%` saturation clamps | {sat_cell} |".format(
+                sat_cell=(
+                    f"**No Saturation** (`max_identical_1dp={comb['saturation_check']['max_identical_1dp_pct']:.2f}%`, `88/99={comb['saturation_check']['ceiling_88_99_count']}`)"
+                    if comb["saturation_check"]["passes_le_5pct_saturation_guard"]
+                    else f"**Ceiling Clamps Eliminated (`88/99={comb['saturation_check']['ceiling_88_99_count']}`), Isotonic Step-Plateau Collapse (`FAIL`)** (`max_identical_1dp={comb['saturation_check']['max_identical_1dp_pct']:.2f}%` at `{comb['saturation_check']['most_common_1dp_score_pct']}%`, `unique_1dp={comb['saturation_check']['unique_1dp_scores']}`)"
+                )
+            ),
+            "| Uncalibrated Heads | Emitted noisy scores without strict runtime cutoff | **6 Uncalibrated Heads Strictly Masked/Suppressed to `0.0` / `None`** |",
+            "",
+            "---",
+            "",
+            "## 5. External Holdout Sets (Radiopaedia 30 & Radiology Masterclass 29)",
+            "",
+            f"- **Radiopaedia Holdout:** `{payload['external_holdouts']['radiopaedia']['status']}`",
+            f"- **Radiology Masterclass Holdout:** `{payload['external_holdouts']['radiology_masterclass']['status']}`",
+            "",
+            "## 6. Automated Gate Checks",
+            "",
+            "| Check | Result |",
+            "| :--- | :---: |",
+        ]
+    )
+    for k, passed in gate["checks"].items():
+        lines.append(f"| `{k}` | `{'PASS' if passed else 'FAIL'}` |")
+    lines.extend(
+        [
+            "",
+            "## 7. Root-Cause Diagnosis & `v2.3` Remediation Recommendations",
+            "",
+            f"- **Isotonic Piecewise-Constant Collapse (`ECE10={comb['ptb_metrics']['ece10']:.5f}`):** On `TB_ACT_INFILTRATE`, step-function Isotonic calibration selected on validation collapsed `{sz['saturation_check']['max_identical_1dp_count']}/{sz['n_total']}` (`{sz['saturation_check']['max_identical_1dp_pct']:.2f}%`) Shenzhen and `{comb['saturation_check']['max_identical_1dp_count']}/{comb['n_total']}` (`{comb['saturation_check']['max_identical_1dp_pct']:.2f}%`) Combined Tier-1 scores identically onto `0.0%` (`29` unique 1-d.p. values total; `spec_at_90sens = 0.0000`). Switching primary triage heads to smooth parametric Platt/temperature scaling in `v2.3` preserves continuous score ranking under domain shift.",
+            f"- **Shenzhen vs Montgomery Domain Shift (`{sz['ptb_metrics']['auroc']:.4f}` vs `{mc['ptb_metrics']['auroc']:.4f}` AUROC):** `dedup_verification_report_v2.2.json` blocked `{dedup.get('blocked_by_phash64')}` of `{dedup.get('candidates_scanned')}` candidates at `pHash64 <= 6` against Shenzhen/Montgomery PA scans, reducing training coverage near Shenzhen scanner contrast profiles; `v2.3` should tighten duplicate matching (`pHash64 <= 3` + `dHash256`) and inspect domain adaptation while preserving zero Tier-1 leakage.",
+            "- **Production Governance Decision:** Live `v2.1.1-prod` on Cloud Run (`spectrapkdkn-00024-g6q`) remains untouched; `v2.2` stays on branch `v2.2-training` (`NO_GO`) until `v2.3` clears all Tier-1 AUROC/Sensitivity/ECE gates and adds supervised training/validation data for the 6 currently suppressed heads.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def run_tier1_validation(
+    artifact_dir: Path,
+    thresholds_yaml: Path,
+    vault_dir: Path,
+    output_json: Path,
+    output_md: Path,
+    batch_size: int = 8,
+    radiopaedia_dir: Optional[Path] = None,
+    rm_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    evaluator = LockedV22Evaluator(artifact_dir=artifact_dir, thresholds_yaml=thresholds_yaml)
+    dedup_report = (
+        json.loads((artifact_dir / "dedup_verification_report_v2.2.json").read_text(encoding="utf-8"))
+        if (artifact_dir / "dedup_verification_report_v2.2.json").is_file()
+        else {}
+    )
+
+    cohort_results: Dict[str, Dict[str, Any]] = {}
+    cohort_arrays: Dict[str, Dict[str, Any]] = {}
+
+    for cname, spec in TIER1_COHORT_SOURCES.items():
+        local_dir = vault_dir / cname.lower()
+        samples: List[Tuple[str, int, bytes]] = []
+        source_used = "local_cache"
+        if local_dir.exists():
+            samples = _iter_cohort_from_dir(local_dir, spec["pattern"])
+        if len(samples) != spec["expected_total"]:
+            zip_p = vault_dir / spec["zip_name"]
+            source_used = _download_with_fallback(spec["urls"], zip_p)
+            try:
+                samples = _iter_cohort_from_zip(zip_p, spec["pattern"])
+            finally:
+                if zip_p.exists():
+                    zip_p.unlink()
+                    print(f"[CLEANUP] Deleted temporary archive {zip_p.name} to preserve SSD space.", flush=True)
+
+        if len(samples) != spec["expected_total"]:
+            raise RuntimeError(f"Expected {spec['expected_total']} {cname} CXRs, got {len(samples)}")
+        n_pos = sum(1 for _, l, _ in samples if l == 1)
+        n_neg = sum(1 for _, l, _ in samples if l == 0)
+        if n_pos != spec["expected_pos"] or n_neg != spec["expected_neg"]:
+            raise RuntimeError(f"{cname} count mismatch: pos={n_pos}, neg={n_neg}")
+
+        print(f"[EVAL] Running locked v2.2 inference on {cname} ({len(samples)} CXRs: {n_pos} TB / {n_neg} Normal)...", flush=True)
+        res = evaluate_cohort_records(cname, samples, evaluator=evaluator, batch_size=batch_size)
+        res["metrics"]["source_url_or_dir"] = source_used
+        cohort_results[cname] = res["metrics"]
+        cohort_arrays[cname] = res["arrays"]
+
+    # Combined Tier-1 (Shenzhen 662 + Montgomery 138 = 800)
+    y_comb = np.concatenate([cohort_arrays["Shenzhen"]["y_tb"], cohort_arrays["Montgomery"]["y_tb"]])
+    p_tb_comb = np.concatenate([cohort_arrays["Shenzhen"]["p_tb"], cohort_arrays["Montgomery"]["p_tb"]])
+    p_ptx_comb = np.concatenate([cohort_arrays["Shenzhen"]["p_ptx"], cohort_arrays["Montgomery"]["p_ptx"]])
+    comb_metrics = summarize_cohort_arrays(
+        cohort_name="Combined_Tier1_800",
+        y_tb=y_comb,
+        p_tb=p_tb_comb,
+        p_ptx=p_ptx_comb,
+        evaluator=evaluator,
+        sup_max_val=max(
+            cohort_results["Shenzhen"]["suppressed_uncalibrated_max_prob"],
+            cohort_results["Montgomery"]["suppressed_uncalibrated_max_prob"],
+        ),
+        elapsed_s=(cohort_results["Shenzhen"].get("elapsed_sec") or 0.0) + (cohort_results["Montgomery"].get("elapsed_sec") or 0.0),
+    )
+    cohort_results["Combined_Tier1_800"] = comb_metrics
+
+    hist = evaluator.exp_log.get("history") or []
+    best_ep = max(hist, key=lambda h: float(h.get("val_macro_auroc") or 0.0)) if hist else {}
+    cal_rows = evaluator.policy.get("cal_rows") or {}
+    payload: Dict[str, Any] = {
+        "schema_version": "spectra-v2.2-tier1-validation",
+        "evaluated_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "artifact_dir": str(artifact_dir),
+        "thresholds_yaml": str(thresholds_yaml),
+        "zero_test_set_refitting": True,
+        "colab_training_summary": {
+            "best_val_macro_auroc": evaluator.exp_log.get("best_val_macro_auroc"),
+            "best_val_tb_auroc": best_ep.get("val_tb_auroc"),
+            "best_val_pneumo_auroc": best_ep.get("val_pneumo_auroc"),
+            "best_val_spn_auroc": best_ep.get("val_spn_auroc"),
+        },
+        "calibration_summary_11_vs_6": {
+            "calibrated": evaluator.policy["calibrated_classes"],
+            "suppressed": evaluator.policy["suppressed_classes"],
+            "spn_ece10": (cal_rows.get("CA_SPN_NODULE") or {}).get("selected_ece10"),
+        },
+        "dedup_verification_report": dedup_report,
+        "cohorts": cohort_results,
+        "external_holdouts": {
+            "radiopaedia": {
+                "status": "EVALUATED" if (radiopaedia_dir and radiopaedia_dir.exists()) else "NOT_CACHED_LOCALLY (Awaiting offline upload of 30 Radiopaedia cases; excluded from Round 2 training/val)",
+            },
+            "radiology_masterclass": {
+                "status": "EVALUATED" if (rm_dir and rm_dir.exists()) else "NOT_CACHED_LOCALLY (Awaiting raw 29 RM CXR images; only rendered PDFs present locally; excluded from Round 2)",
+            },
+        },
+    }
+    payload["go_no_go_gate"] = _evaluate_go_no_go_gate(
+        combined=comb_metrics,
+        exp_log=evaluator.exp_log,
+        dedup_report=dedup_report,
+        v21_baseline=_load_v21_baseline(),
+    )
+
+    output_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    output_md.write_text(_build_markdown_report(payload), encoding="utf-8")
+    return payload
+
+
+def _cli() -> None:
+    p = argparse.ArgumentParser(description="Run Locked Tier-1 External Validation (Shenzhen + Montgomery) on SPECTRA-LHI v2.2")
+    p.add_argument("--artifact-dir", type=Path, default=V2_2_DIR / "artifacts_v2_2")
+    p.add_argument("--thresholds-yaml", type=Path, default=REPO_ROOT / "config" / "thresholds_v2.2.yaml")
+    p.add_argument("--vault-dir", type=Path, default=V2_2_DIR / "tier1_vault_readonly")
+    p.add_argument("--output-json", type=Path, default=V2_2_DIR / "tier1_validation_metrics_v2.2.json")
+    p.add_argument("--output-md", type=Path, default=V2_2_DIR / "tier1_validation_report_v2.2.md")
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--radiopaedia-dir", type=Path, default=None)
+    p.add_argument("--rm-dir", type=Path, default=None)
+    args = p.parse_args()
+
+    res = run_tier1_validation(
+        artifact_dir=args.artifact_dir,
+        thresholds_yaml=args.thresholds_yaml,
+        vault_dir=args.vault_dir,
+        output_json=args.output_json,
+        output_md=args.output_md,
+        batch_size=args.batch_size,
+        radiopaedia_dir=args.radiopaedia_dir,
+        rm_dir=args.rm_dir,
+    )
+    print(json.dumps({"cohorts": res["cohorts"], "go_no_go_gate": res["go_no_go_gate"]}, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()

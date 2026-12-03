@@ -63,6 +63,73 @@ BANNER_THRESHOLD_PNEUMO = (
     float(_LOCKED_PNEUMO_BANNER) if _LOCKED_PNEUMO_BANNER is not None else 20.0
 )  # INTERIM v2.1.1 — automatically overridden once config/thresholds_v2.2.yaml is LOCKED_VALIDATION_V2_2
 
+def get_v2_2_uncalibrated_classes(
+    config_path: Optional[str] = None,
+    cal_csv_path: Optional[str] = None,
+) -> List[str]:
+    """Return ordered list of pathology classes lacking valid v2.2 calibration (ECE < 0.05 & valid val split)."""
+    import csv as _csv
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    cfg = _TH_CFG_V2_2 if config_path is None else load_thresholds_config_v2_2(config_path)
+    cfg_locked = isinstance(cfg, dict) and cfg.get("status") == "LOCKED_VALIDATION_V2_2"
+    cfg_classes = (cfg.get("classes") or {}) if cfg_locked else {}
+
+    csv_candidates = [
+        cal_csv_path,
+        os.path.join(repo_root, "deep-learning", "spectra-lhi-v2_2", "artifacts_v2_2", "calibration_report_v2.2.csv"),
+        os.path.join(os.path.dirname(__file__), "deep-learning", "spectra-lhi-v2_2", "artifacts_v2_2", "calibration_report_v2.2.csv"),
+    ]
+    cal_rows: Dict[str, Dict[str, Any]] = {}
+    for cand in csv_candidates:
+        if cand and os.path.isfile(cand):
+            with open(cand, "r", encoding="utf-8", newline="") as cf:
+                for row in _csv.DictReader(cf):
+                    cname = str(row.get("class") or "").strip()
+                    if cname:
+                        cal_rows[cname] = dict(row)
+            break
+
+    suppressed: List[str] = []
+    all_names = list(cfg_classes.keys()) if cfg_classes else list(cal_rows.keys())
+    for lbl in all_names:
+        is_ok = True
+        if cfg_classes:
+            c_info = cfg_classes.get(lbl)
+            if not isinstance(c_info, dict) or c_info.get("sensitivity") is None or c_info.get("rule") == "default_unannotated":
+                is_ok = False
+        if cal_rows:
+            r_info = cal_rows.get(lbl)
+            if not isinstance(r_info, dict) or str(r_info.get("meets_ece_lt_0_05") or "").strip().lower() != "true":
+                is_ok = False
+        if not is_ok and lbl not in suppressed:
+            suppressed.append(lbl)
+    return suppressed
+
+
+def _is_v2_2_context(spectra_v2: Optional[Dict[str, Any]], model_version: str = "") -> bool:
+    sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
+    tokens = [
+        str(model_version or ""),
+        str(sv2.get("model_version") or ""),
+        str(sv2.get("schema_version") or ""),
+        str(sv2.get("engine_id") or ""),
+    ]
+    return any(("v2.2" in t.lower() or "v2_2" in t.lower()) for t in tokens if t)
+
+
+def _resolve_suppressed_classes(
+    spectra_v2: Optional[Dict[str, Any]],
+    model_version: str = "",
+) -> set[str]:
+    sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
+    if "suppressed_uncalibrated_classes" in sv2 and sv2.get("suppressed_uncalibrated_classes") is not None:
+        return {str(c) for c in (sv2.get("suppressed_uncalibrated_classes") or []) if str(c).strip()}
+    if _is_v2_2_context(sv2, model_version=model_version):
+        return set(get_v2_2_uncalibrated_classes())
+    return set()
+
+
 EXPERIMENTAL_WARNING_MS = "EKSPERIMEN — sensitiviti belum terbukti; nilai rendah TIDAK menyingkirkan penyakit ini"
 EXPERIMENTAL_WARNING_EN = "EXPERIMENTAL — sensitivity unproven; low values do NOT exclude this condition"
 EXPERIMENTAL_CLASSES = ("CRIT_PNEUMOTHORAX", "CA_SPN_NODULE")
@@ -248,17 +315,34 @@ def evaluate_clinical_safety_rules(
     nod_score = float(ds.get("nodules", 0.0) or 0.0)
 
     sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
-    sup = sv2.get("supported_classes_pct") if isinstance(sv2.get("supported_classes_pct"), dict) else {}
+    suppressed = _resolve_suppressed_classes(sv2)
+    is_v2_2_payload = _is_v2_2_context(sv2) or ("suppressed_uncalibrated_classes" in sv2)
+    active_pneumo_thr = float(
+        sv2.get("banner_threshold_pneumo_pct")
+        if sv2.get("banner_threshold_pneumo_pct") is not None
+        else (BANNER_THRESHOLD_PNEUMO if is_v2_2_payload else 20.0)
+    )
+    sup_raw = sv2.get("supported_classes_pct") if isinstance(sv2.get("supported_classes_pct"), dict) else {}
+    sup = {k: v for k, v in sup_raw.items() if k not in suppressed}
 
-    pneumo_pct = float(sup.get("CRIT_PNEUMOTHORAX", 0.0) or 0.0)
-    mass_pct = float(sup.get("CA_MASS", 0.0) or 0.0)
-    hyper_pct = float(sup.get("AIR_HYPERINFLATION", 0.0) or 0.0)
-    cardio_pct = float(sup.get("CARDIO_CARDIOMEGALY", sv2.get("cardiomegaly_pct", 0.0)) or 0.0)
-    med_pct = float(sup.get("CA_MEDIASTINAL_WIDENING", 0.0) or 0.0)
-    hilar_pct = float(sup.get("TB_ACT_HILAR_ADENOPATHY", 0.0) or 0.0)
-    ild_pct = float(sup.get("ILD_RETICULAR", 0.0) or 0.0)
-    infiltrate_pct = float(sup.get("TB_ACT_INFILTRATE", 0.0) or 0.0)
-    miliary_pct = float(sup.get("TB_ACT_MILIARY", sv2.get("miliary_pct", ds.get("miliary", 0.0))) or 0.0)
+    if "TB_ACT_CONSOLIDATION" in suppressed:
+        con_score = 0.0
+    if "TB_ACT_CAVITATION" in suppressed:
+        cav_score = 0.0
+    if "TB_INACT_FIBROSIS" in suppressed:
+        fib_score = 0.0
+    if "CA_SPN_NODULE" in suppressed:
+        nod_score = 0.0
+
+    pneumo_pct = 0.0 if "CRIT_PNEUMOTHORAX" in suppressed else float(sup.get("CRIT_PNEUMOTHORAX", 0.0) or 0.0)
+    mass_pct = 0.0 if "CA_MASS" in suppressed else float(sup.get("CA_MASS", 0.0) or 0.0)
+    hyper_pct = 0.0 if "AIR_HYPERINFLATION" in suppressed else float(sup.get("AIR_HYPERINFLATION", 0.0) or 0.0)
+    cardio_pct = 0.0 if "CARDIO_CARDIOMEGALY" in suppressed else float(sup.get("CARDIO_CARDIOMEGALY", sv2.get("cardiomegaly_pct", 0.0)) or 0.0)
+    med_pct = 0.0 if "CA_MEDIASTINAL_WIDENING" in suppressed else float(sup.get("CA_MEDIASTINAL_WIDENING", 0.0) or 0.0)
+    hilar_pct = 0.0 if "TB_ACT_HILAR_ADENOPATHY" in suppressed else float(sup.get("TB_ACT_HILAR_ADENOPATHY", 0.0) or 0.0)
+    ild_pct = 0.0 if "ILD_RETICULAR" in suppressed else float(sup.get("ILD_RETICULAR", 0.0) or 0.0)
+    infiltrate_pct = 0.0 if "TB_ACT_INFILTRATE" in suppressed else float(sup.get("TB_ACT_INFILTRATE", 0.0) or 0.0)
+    miliary_pct = 0.0 if "TB_ACT_MILIARY" in suppressed else float(sup.get("TB_ACT_MILIARY", sv2.get("miliary_pct", ds.get("miliary", 0.0))) or 0.0)
 
     eff_r_raw = sv2.get("right_effusion_pct", sup.get("PLEURA_EFFUSION_RIGHT", ds.get("right_effusion")))
     eff_l_raw = sv2.get("left_effusion_pct", sup.get("PLEURA_EFFUSION_LEFT", ds.get("left_effusion")))
@@ -379,15 +463,18 @@ def evaluate_clinical_safety_rules(
                 "Output contradiction detected: Effusion >= 50% paired with all 8 class scores < 5%. Standard report blocked; mandatory MO review required.",
             )
 
-    # BS-1 (interim v2.1.1): Pneumotoraks >= 20%
-    if pneumo_pct >= BANNER_THRESHOLD_PNEUMO:  # INTERIM v2.1.1 — replace with locked validation banner_threshold_pneumo in v2.2
+    # BS-1: Pneumotoraks >= active_pneumo_thr (6.4% terkunci v2.2 / 20% interim v2.1.1)
+    if pneumo_pct >= active_pneumo_thr:
+        _thr_lbl = f"{active_pneumo_thr:.1f}%" if is_v2_2_payload else f"{active_pneumo_thr:.0f}%"
+        _thr_note_ms = "ambang terkunci v2.2" if is_v2_2_payload else "ambang interim"
+        _thr_note_en = "locked v2.2 threshold" if is_v2_2_payload else "interim threshold"
         _add_banner(
             "BS-1",
             "EMERGENCY",
             "AMARAN KECEMASAN (Disyaki Pneumotoraks)",
             "EMERGENCY ALERT (Suspected Pneumothorax)",
-            f"Isyarat Pneumotoraks dikesan pada {pneumo_pct:.1f}% (>= {BANNER_THRESHOLD_PNEUMO:.0f}% ambang interim). Semak garisan pleura dan pesakit dengan segera oleh Pegawai Perubatan (MO).",
-            f"Pneumothorax signal detected at {pneumo_pct:.1f}% (>= {BANNER_THRESHOLD_PNEUMO:.0f}% interim threshold). Immediate Medical Officer bedside and pleural line review required.",
+            f"Isyarat Pneumotoraks dikesan pada {pneumo_pct:.1f}% (>= {_thr_lbl} {_thr_note_ms}). Semak garisan pleura dan pesakit dengan segera oleh Pegawai Perubatan (MO).",
+            f"Pneumothorax signal detected at {pneumo_pct:.1f}% (>= {_thr_lbl} {_thr_note_en}). Immediate Medical Officer bedside and pleural line review required.",
         )
 
     # BS-2: Corak pneumotoraks ketegangan disalahlabel sebagai efusi
@@ -402,7 +489,7 @@ def evaluate_clinical_safety_rules(
         )
 
     # BS-2b (WAJIB untuk pola RM-16): Asimetri/kolaps hemitoraks ketara dengan skor efusi & pneumotoraks rendah
-    if asym_flag and max_side_eff < BANNER_THRESHOLD_PNEUMO and pneumo_pct < BANNER_THRESHOLD_PNEUMO:
+    if asym_flag and max_side_eff < active_pneumo_thr and pneumo_pct < active_pneumo_thr:
         _add_banner(
             "BS-2b",
             "EMERGENCY",
@@ -465,7 +552,9 @@ def evaluate_clinical_safety_rules(
 
     has_emergency_banner = any(b["severity"] == "EMERGENCY" for b in banners)
     has_safety_banner = len(banners) > 0
-    mass_compartment = _infer_mass_compartment(sv2, detected_zones)
+    sv2_mass = dict(sv2)
+    sv2_mass["supported_classes_pct"] = sup
+    mass_compartment = _infer_mass_compartment(sv2_mass, detected_zones)
 
     return {
         "triggered_rules": triggered_rules,
@@ -476,6 +565,7 @@ def evaluate_clinical_safety_rules(
         "block_reason": block_reason,
         "mass_anatomical_compartment": mass_compartment,
         "effusion_consistency_max_side": round(max_side_eff, 1),
+        "suppressed_uncalibrated_classes": sorted(suppressed),
         "experimental_warnings": {
             "CRIT_PNEUMOTHORAX": {
                 "ms": EXPERIMENTAL_WARNING_MS,
@@ -760,35 +850,48 @@ def generate_tb_report(
         age_gender_en = "—"
 
     # ─── Single Source of Truth (tiada override buatan ke atas skor AI pelayan) ───
-    _ds_init = detail_scores or {}
+    _sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
+    _suppressed_rep = _resolve_suppressed_classes(_sv2, model_version=model_version)
+    _is_v2_2_rep = _is_v2_2_context(_sv2, model_version=model_version) or ("suppressed_uncalibrated_classes" in _sv2)
+    active_pneumo_thr_rep = float(
+        _sv2.get("banner_threshold_pneumo_pct")
+        if _sv2.get("banner_threshold_pneumo_pct") is not None
+        else (BANNER_THRESHOLD_PNEUMO if _is_v2_2_rep else 20.0)
+    )
+
+    _ds_init = dict(detail_scores or {})
+    if "TB_ACT_CAVITATION" in _suppressed_rep:
+        _ds_init["cavitation"] = None
+    if "TB_ACT_MILIARY" in _suppressed_rep:
+        _ds_init["miliary"] = None
     eff_score = float(_ds_init.get("effusion", 0.0) or 0.0)
-    con_score = float(_ds_init.get("consolidation", 0.0) or 0.0)
-    cav_score = float(_ds_init.get("cavitation", 0.0) or 0.0)
+    con_score = 0.0 if "TB_ACT_CONSOLIDATION" in _suppressed_rep else float(_ds_init.get("consolidation", 0.0) or 0.0)
+    cav_score = 0.0 if "TB_ACT_CAVITATION" in _suppressed_rep else float(_ds_init.get("cavitation", 0.0) or 0.0)
     score_str = f"{score:.1f}%"
 
-    _nod_score = float(_ds_init.get("nodules", 0.0) or 0.0)
-    _fib_score = float(_ds_init.get("fibrosis", 0.0) or 0.0)
+    _nod_score = 0.0 if "CA_SPN_NODULE" in _suppressed_rep else float(_ds_init.get("nodules", 0.0) or 0.0)
+    _fib_score = 0.0 if "TB_INACT_FIBROSIS" in _suppressed_rep else float(_ds_init.get("fibrosis", 0.0) or 0.0)
 
     # ─── Telemetri Saiz Jantung (CTR), Kalibrasi Bayes & SPECTRA-LHI v2.1.1 ──
-    _sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
-    _supported_pct = _sv2.get("supported_classes_pct") if isinstance(_sv2.get("supported_classes_pct"), dict) else {}
+    _supported_pct_raw = _sv2.get("supported_classes_pct") if isinstance(_sv2.get("supported_classes_pct"), dict) else {}
+    _supported_pct = {k: v for k, v in _supported_pct_raw.items() if k not in _suppressed_rep}
     _rps = _sv2.get("raw_pathology_summary") if isinstance(_sv2.get("raw_pathology_summary"), dict) else {}
     _bi_map = bayes_info if isinstance(bayes_info, dict) else {}
     _ppv_raw = _bi_map.get("posterior_ppv_pct")
     _platt_raw = _bi_map.get("platt_balanced_pct")
     _prev_raw = _bi_map.get("assumed_prevalence_pct")
 
-    _pneumo_pct = float(_supported_pct.get("CRIT_PNEUMOTHORAX", 0.0) or 0.0)
-    _spn_pct = float(_supported_pct.get("CA_SPN_NODULE", 0.0) or 0.0)
-    _mass_pct = float(_supported_pct.get("CA_MASS", 0.0) or 0.0)
-    _mass_sig_pct = float((_rps.get("CA_MASS") or {}).get("sigmoid", 0.0) or 0.0) * 100.0
-    _hyper_pct = float(_supported_pct.get("AIR_HYPERINFLATION", 0.0) or 0.0)
-    _infiltrate_pct = float(_supported_pct.get("TB_ACT_INFILTRATE", 0.0) or 0.0)
-    _miliary_pct = float(_supported_pct.get("TB_ACT_MILIARY", _sv2.get("miliary_pct", _ds_init.get("miliary", 0.0))) or 0.0)
-    _med_pct = float(_supported_pct.get("CA_MEDIASTINAL_WIDENING", 0.0) or 0.0)
-    _hilar_pct = float(_supported_pct.get("TB_ACT_HILAR_ADENOPATHY", 0.0) or 0.0)
-    _ild_pct = float(_supported_pct.get("ILD_RETICULAR", 0.0) or 0.0)
-    _calc_pct = float(_supported_pct.get("TB_INACT_CALCIFICATION", 0.0) or 0.0)
+    _pneumo_pct = 0.0 if "CRIT_PNEUMOTHORAX" in _suppressed_rep else float(_supported_pct.get("CRIT_PNEUMOTHORAX", 0.0) or 0.0)
+    _spn_pct = 0.0 if "CA_SPN_NODULE" in _suppressed_rep else float(_supported_pct.get("CA_SPN_NODULE", 0.0) or 0.0)
+    _mass_pct = 0.0 if "CA_MASS" in _suppressed_rep else float(_supported_pct.get("CA_MASS", 0.0) or 0.0)
+    _mass_sig_pct = 0.0 if "CA_MASS" in _suppressed_rep else float((_rps.get("CA_MASS") or {}).get("sigmoid", 0.0) or 0.0) * 100.0
+    _hyper_pct = 0.0 if "AIR_HYPERINFLATION" in _suppressed_rep else float(_supported_pct.get("AIR_HYPERINFLATION", 0.0) or 0.0)
+    _infiltrate_pct = 0.0 if "TB_ACT_INFILTRATE" in _suppressed_rep else float(_supported_pct.get("TB_ACT_INFILTRATE", 0.0) or 0.0)
+    _miliary_pct = 0.0 if "TB_ACT_MILIARY" in _suppressed_rep else float(_supported_pct.get("TB_ACT_MILIARY", _sv2.get("miliary_pct", _ds_init.get("miliary", 0.0))) or 0.0)
+    _med_pct = 0.0 if "CA_MEDIASTINAL_WIDENING" in _suppressed_rep else float(_supported_pct.get("CA_MEDIASTINAL_WIDENING", 0.0) or 0.0)
+    _hilar_pct = 0.0 if "TB_ACT_HILAR_ADENOPATHY" in _suppressed_rep else float(_supported_pct.get("TB_ACT_HILAR_ADENOPATHY", 0.0) or 0.0)
+    _ild_pct = 0.0 if "ILD_RETICULAR" in _suppressed_rep else float(_supported_pct.get("ILD_RETICULAR", 0.0) or 0.0)
+    _calc_pct = 0.0 if "TB_INACT_CALCIFICATION" in _suppressed_rep else float(_supported_pct.get("TB_INACT_CALCIFICATION", 0.0) or 0.0)
     _eff_r_raw = _sv2.get("right_effusion_pct", _supported_pct.get("PLEURA_EFFUSION_RIGHT", _ds_init.get("right_effusion")))
     _eff_l_raw = _sv2.get("left_effusion_pct", _supported_pct.get("PLEURA_EFFUSION_LEFT", _ds_init.get("left_effusion")))
     _eff_r_pct = float(_eff_r_raw or 0.0)
@@ -885,7 +988,7 @@ def generate_tb_report(
         or _has_rule_banner
         or (_fib_score >= 35.0)
         or _perihilar_mass_flag
-        or (_pneumo_pct >= BANNER_THRESHOLD_PNEUMO)
+        or (_pneumo_pct >= active_pneumo_thr_rep)
         or (_nod_score >= 22.0 and (age_years is None or age_years >= 40.0 or _has_smoke_occ))
         or (_nod_score >= 28.0)
         or _med_flag
@@ -946,7 +1049,9 @@ def generate_tb_report(
     model_version_clean = str(model_version or "SPECTRA-LHI v2.1.1 (ConvNeXt-Tiny 512px)").strip()
     model_version_esc = _html.escape(model_version_clean)
     _mv_low = model_version_clean.lower()
-    if "v2.1.1" in _mv_low:
+    if "v2.2" in _mv_low or "v2_2" in _mv_low:
+        model_short_tag = "SPECTRA-LHI v2.2"
+    elif "v2.1.1" in _mv_low:
         model_short_tag = "SPECTRA-LHI v2.1.1"
     elif "v2.1" in _mv_low:
         model_short_tag = "SPECTRA-LHI v2.1.1"
@@ -1122,7 +1227,7 @@ def generate_tb_report(
             ms_txt = f"Terdapat tanda <strong>Parut Paru-paru / Fibrosis ({_fib_score:.1f}%)</strong>, sama ada kesan jangkitan lama atau jangkitan aktif."
             en_txt = f"Reticular-linear architectural distortion suggestive of <strong>Fibrotic Scarring ({_fib_score:.1f}%)</strong> (consider chronic post-infective sequelae vs active fibrocavitary disease)."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if _pneumo_pct >= BANNER_THRESHOLD_PNEUMO:  # INTERIM v2.1.1 — replace with locked validation banner_threshold_pneumo in v2.2
+        if _pneumo_pct >= active_pneumo_thr_rep:
             ms_txt = (
                 f"<strong>AMARAN KECEMASAN [BS-1] (Disyaki Pneumotoraks: {_pneumo_pct:.1f}%):</strong> "
                 f"Semak pesakit dan garisan pleura dengan segera. ({EXPERIMENTAL_WARNING_MS})"
@@ -1140,7 +1245,7 @@ def generate_tb_report(
             ms_txt = f"Saringan AI mengesan perubahan radiologi {tag_ms} (Skor Risiko: {score:.1f}%) pada paru-paru yang memerlukan semakan Pegawai Perubatan (MO)."
             en_txt = f"AI triage identified {tag_en} thoracic radiological changes (Risk Score: {score:.1f}%) requiring direct Medical Officer review."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if eff_score >= 45.0 and cav_score < 50.0 and _miliary_pct < 25.0:
+        if eff_score >= 45.0 and cav_score < 50.0 and _miliary_pct < 25.0 and "TB_ACT_CAVITATION" not in _suppressed_rep and "TB_ACT_MILIARY" not in _suppressed_rep:
             ms_txt = f"Tiada tanda jelas bagi rongga (<em>cavitation</em>) di bahagian atas paru-paru ({cav_score:.1f}%) atau bintik nodul tibi miliar ({_miliary_pct:.1f}%)."
             en_txt = f"No dominant apical cavitary lesion ({cav_score:.1f}%) or prominent diffuse miliary nodular pattern ({_miliary_pct:.1f}%) identified."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
@@ -1350,7 +1455,7 @@ def generate_tb_report(
         if cardiomegaly_flag:
             _trig_ms.append(f"Kardiomegali: {_cardio_pct:.1f}% (CTR {ctr_display_ms})")
             _trig_en.append(f"Cardiomegaly: {_cardio_pct:.1f}% (CTR {ctr_display_en})")
-        if _pneumo_pct >= BANNER_THRESHOLD_PNEUMO:
+        if _pneumo_pct >= active_pneumo_thr_rep:
             _trig_ms.append(f"Pneumotoraks: {_pneumo_pct:.1f}%")
             _trig_en.append(f"Pneumothorax: {_pneumo_pct:.1f}%")
         if _asym_flag and not _trig_ms:
@@ -1762,7 +1867,17 @@ def generate_tb_report(
             "nodules": round(min(100.0, p_norm * 60.0), 1),
         }
 
-    _ds = detail_scores or {}
+    _ds = dict(detail_scores or {})
+    if "TB_ACT_CAVITATION" in _suppressed_rep:
+        _ds["cavitation"] = None
+    if "TB_ACT_MILIARY" in _suppressed_rep:
+        _ds["miliary"] = None
+    if "TB_ACT_CONSOLIDATION" in _suppressed_rep:
+        _ds["consolidation"] = None
+    if "TB_INACT_FIBROSIS" in _suppressed_rep:
+        _ds["fibrosis"] = None
+    if "CA_SPN_NODULE" in _suppressed_rep:
+        _ds["nodules"] = None
 
     def _fmt(key: str) -> str:
         val = _ds.get(key)
@@ -2063,11 +2178,15 @@ def generate_tb_report(
         ("CRIT_PNEUMOTHORAX", "Pneumotoraks", "Pneumothorax"),
         ("AIR_HYPERINFLATION", "Hiperinflasi", "Hyperinflation"),
     ]
+    _effective_withheld: List[str] = []
+    for _wc in (list(WITHHELD_CLASSES) + sorted(_suppressed_rep)):
+        if _wc not in _effective_withheld:
+            _effective_withheld.append(_wc)
     _page1_cdss_box = (
         '<div class="cdss-page1-box" data-testid="page1-cdss-disclaimer">'
         f'<div><strong>{_bi("EKSPERIMEN (Pneumotoraks &amp; Nodul SPN):", "EXPERIMENTAL (Pneumothorax &amp; SPN):")}</strong> '
         f'{_bi(EXPERIMENTAL_WARNING_MS, EXPERIMENTAL_WARNING_EN)} '
-        f'| <strong>{_bi("Kelas Tidak Aktif / Dikecualikan:", "Withheld / Inactive Classes:")}</strong> {", ".join(WITHHELD_CLASSES)} '
+        f'| <strong>{_bi("Kelas Tidak Aktif / Dikecualikan:", "Withheld / Inactive Classes:")}</strong> {", ".join(_effective_withheld)} '
         f'({_bi("Ketiadaan bendera bukan bermakna normal", "Absence of flag does NOT indicate normal")}).</div>'
         f'<div class="cdss-page1-box__disc">&#9888;&#65039; <strong>{_bi("PENAFIAN CDSS:", "CDSS DISCLAIMER:")}</strong> '
         f'{_bi(CDSS_DISCLAIMER_MS, CDSS_DISCLAIMER_EN)}</div>'

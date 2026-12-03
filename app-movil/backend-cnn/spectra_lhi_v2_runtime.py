@@ -338,6 +338,93 @@ def detect_pleural_effusion_v2(gray_lb01: np.ndarray, seg_probs: np.ndarray) -> 
     return round(l_score, 1), "Left (Kiri)"
 
 
+def _parse_bool_flag(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    return str(raw or "").strip().lower() in {"1", "true", "yes"}
+
+
+def load_v2_2_calibration_policy(
+    artifact_dir: str,
+    thresholds_yaml_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Load v2.2 per-class calibration report & locked thresholds YAML to identify valid vs suppressed heads."""
+    art_abs = os.path.abspath(str(artifact_dir))
+    cal_csv_path = os.path.join(art_abs, "calibration_report_v2.2.csv")
+    cal_rows: Dict[str, Dict[str, Any]] = {}
+    if os.path.isfile(cal_csv_path):
+        import csv
+
+        with open(cal_csv_path, "r", encoding="utf-8", newline="") as cf:
+            for row in csv.DictReader(cf):
+                cls_name = str(row.get("class") or "").strip()
+                if cls_name:
+                    cal_rows[cls_name] = dict(row)
+
+    local_yaml = os.path.join(art_abs, "thresholds_v2.2.yaml")
+    repo_yaml = os.path.join(_REPO_ROOT, "config", "thresholds_v2.2.yaml")
+    resolved_yaml = None
+    for cand in (
+        thresholds_yaml_path,
+        local_yaml,
+        repo_yaml if (not os.path.isfile(cal_csv_path) or art_abs == os.path.abspath(DEFAULT_V2_2_ARTIFACT_DIR)) else None,
+    ):
+        if cand and os.path.isfile(cand):
+            resolved_yaml = cand
+            break
+
+    th_cfg: Dict[str, Any] = {}
+    if resolved_yaml:
+        try:
+            import yaml  # type: ignore
+
+            with open(resolved_yaml, "r", encoding="utf-8") as yf:
+                loaded = yaml.safe_load(yf) or {}
+            if isinstance(loaded, dict):
+                th_cfg = loaded
+        except Exception:
+            th_cfg = {}
+
+    yaml_locked = isinstance(th_cfg, dict) and th_cfg.get("status") == "LOCKED_VALIDATION_V2_2"
+    yaml_classes = (th_cfg.get("classes") or {}) if yaml_locked else {}
+
+    calibrated_classes: List[str] = []
+    suppressed_classes: List[str] = []
+    for lbl in PATHOLOGY_LABELS:
+        csv_ok = True
+        if cal_rows:
+            row = cal_rows.get(lbl)
+            csv_ok = bool(row is not None and _parse_bool_flag(row.get("meets_ece_lt_0_05")))
+        yaml_ok = True
+        if yaml_locked:
+            c_info = yaml_classes.get(lbl) if isinstance(yaml_classes, dict) else None
+            yaml_ok = bool(
+                isinstance(c_info, dict)
+                and c_info.get("sensitivity") is not None
+                and c_info.get("rule") != "default_unannotated"
+            )
+        if csv_ok and yaml_ok:
+            calibrated_classes.append(lbl)
+        else:
+            suppressed_classes.append(lbl)
+
+    banner_thr = float(BANNER_THRESHOLD_PNEUMO)
+    if yaml_locked:
+        b_val = (th_cfg.get("safety_banners") or {}).get("banner_threshold_pneumo_pct")
+        if b_val is not None:
+            banner_thr = float(b_val)
+
+    return {
+        "calibrated_classes": calibrated_classes,
+        "suppressed_classes": suppressed_classes,
+        "cal_rows": cal_rows,
+        "thresholds_cfg": th_cfg,
+        "banner_threshold_pneumo_pct": banner_thr,
+        "cal_csv_path": cal_csv_path if os.path.isfile(cal_csv_path) else None,
+        "thresholds_yaml_path": resolved_yaml,
+    }
+
+
 class SpectraV2Engine:
     """Enjin inferens tempatan SPECTRA-LHI v2 / v2.1 berteras TorchScript + Vector Platt Calibration."""
 
@@ -353,7 +440,9 @@ class SpectraV2Engine:
 
         if explicit_dir:
             cand_dir = os.path.abspath(str(artifact_dir))
-            if os.path.isfile(os.path.join(cand_dir, "spectra_lhi_v2_1.ts")):
+            if os.path.isfile(os.path.join(cand_dir, "spectra_lhi_v2_2.ts")):
+                active_version = "v2_2"
+            elif os.path.isfile(os.path.join(cand_dir, "spectra_lhi_v2_1.ts")):
                 active_version = "v2_1"
             elif os.path.isfile(os.path.join(cand_dir, "spectra_lhi_v2.ts")):
                 active_version = "v2"
@@ -386,6 +475,10 @@ class SpectraV2Engine:
         self.ts_path = os.path.join(self.artifact_dir, spec["ts"])
         self.cal_path = os.path.join(self.artifact_dir, spec["cal"])
         self.report_path = os.path.join(self.artifact_dir, spec["report"])
+        if self.is_v2_2 and not os.path.isfile(self.report_path):
+            exp_log_fallback = os.path.join(self.artifact_dir, "experiment_log.json")
+            if os.path.isfile(exp_log_fallback):
+                self.report_path = exp_log_fallback
         self.gate_report_path = (
             os.path.join(self.artifact_dir, spec["gate"]) if spec["gate"] else None
         )
@@ -436,9 +529,9 @@ class SpectraV2Engine:
             with open(self.gate_report_path, "r", encoding="utf-8") as f:
                 self.gate_report = json.load(f)
 
-        hw = report.get("hardware", {})
+        hw = report.get("hardware") or report.get("config") or {}
         self.input_size = int(hw.get("image_size", 512 if self.is_v2_1 else 384))
-        self.backbone_name = str(hw.get("backbone", "convnext_tiny"))
+        self.backbone_name = str(hw.get("backbone") or hw.get("backbone_name") or "convnext_tiny")
         self.engine_id = "spectra-lhi-v2.2" if self.is_v2_2 else ("spectra-lhi-v2.1.1" if self.is_v2_1 else "spectra-lhi-v2")
         self.schema_version = (
             "spectra-v2.2"
@@ -464,6 +557,25 @@ class SpectraV2Engine:
         self.n_pos_map: Dict[str, int] = {
             lbl: int(per_cls.get(lbl, {}).get("n_pos", 0)) for lbl in PATHOLOGY_LABELS
         }
+        self.calibrated_classes: set[str] = set(PATHOLOGY_LABELS)
+        self.suppressed_classes: List[str] = []
+        self.v2_2_thresholds: Dict[str, Any] = {}
+        self.banner_threshold_pneumo_pct: float = 20.0
+        if self.is_v2_2:
+            pol = load_v2_2_calibration_policy(self.artifact_dir)
+            self.calibrated_classes = set(pol["calibrated_classes"])
+            self.suppressed_classes = list(pol["suppressed_classes"])
+            self.v2_2_thresholds = dict(pol["thresholds_cfg"])
+            self.banner_threshold_pneumo_pct = float(pol["banner_threshold_pneumo_pct"])
+            cal_rows = pol.get("cal_rows") or {}
+            if not per_cls and cal_rows:
+                for lbl in PATHOLOGY_LABELS:
+                    try:
+                        self.n_pos_map[lbl] = int((cal_rows.get(lbl) or {}).get("n_pos") or 0)
+                    except (TypeError, ValueError):
+                        self.n_pos_map[lbl] = 0
+            for sup_lbl in self.suppressed_classes:
+                self.n_pos_map[sup_lbl] = 0
         val_n = int(report.get("dataset_splits", {}).get("val", 2945))
         tb_inf_pos = max(1, self.n_pos_map.get("TB_ACT_INFILTRATE", 1135))
         default_prev = tb_inf_pos / float(max(1, val_n))
@@ -621,7 +733,17 @@ class SpectraV2Engine:
         return self._forward_tensor(x, gray_lb01=ten_3ch[2].astype(np.float32))
 
     def _guard_calibrated_probs(self, p_raw: np.ndarray, p_cal: np.ndarray) -> Dict[str, float]:
-        """Lindungi kelas n_pos==0 & kecutkan kelas jarang (n_pos<15) dari lebihan Platt bias."""
+        """Lindungi kelas tidak terkalibrasi / n_pos==0 daripada mengeluarkan skor pseudo atau 0.5."""
+        if self.is_v2_2:
+            safe_v22: Dict[str, float] = {}
+            sup_set = set(self.suppressed_classes)
+            for idx, lbl in enumerate(PATHOLOGY_LABELS):
+                if lbl in sup_set or lbl not in self.calibrated_classes:
+                    safe_v22[lbl] = 0.0
+                else:
+                    safe_v22[lbl] = round(float(np.clip(p_cal[idx], 0.0, 1.0)), 6)
+            return safe_v22
+
         safe: Dict[str, float] = {}
         inf_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
         p_inf = float(p_cal[inf_idx])
@@ -798,48 +920,51 @@ class SpectraV2Engine:
             and cardio_pct >= 70.0
         )
 
+        pneumo_banner_thr = float(getattr(self, "banner_threshold_pneumo_pct", BANNER_THRESHOLD_PNEUMO))
         hemithorax_asymmetry_detected = bool(
             (asym_pct >= 35.0 or sym_ratio_clean < 0.65)
-            and eff_pct < BANNER_THRESHOLD_PNEUMO
-            and pneumo_pct < BANNER_THRESHOLD_PNEUMO
+            and eff_pct < pneumo_banner_thr
+            and pneumo_pct < pneumo_banner_thr
         )
 
+        suppressed_set = set(getattr(self, "suppressed_classes", []))
         non_tb_safety_reasons: List[str] = []
-        if fib_pct >= 35.0:
+        if fib_pct >= 35.0 and "TB_INACT_FIBROSIS" not in suppressed_set:
             non_tb_safety_reasons.append("TB_INACT_FIBROSIS")
-        if mass_pct >= 20.0:
+        if mass_pct >= 20.0 and "CA_MASS" not in suppressed_set:
             non_tb_safety_reasons.append("CA_MASS")
         if (
-            spn_pct >= 22.0
-            and (patient_age_years is None or patient_age_years >= 40.0 or has_smoke_or_occ)
-        ) or spn_pct >= 28.0:
+            (spn_pct >= 22.0 and (patient_age_years is None or patient_age_years >= 40.0 or has_smoke_or_occ))
+            or spn_pct >= 28.0
+        ) and "CA_SPN_NODULE" not in suppressed_set:
             non_tb_safety_reasons.append("CA_SPN_NODULE")
-        if pneumo_pct >= BANNER_THRESHOLD_PNEUMO:  # INTERIM v2.1.1 — replace with locked validation banner_threshold_pneumo in v2.2
+        if pneumo_pct >= pneumo_banner_thr and "CRIT_PNEUMOTHORAX" not in suppressed_set:
             non_tb_safety_reasons.append("CRIT_PNEUMOTHORAX")
-        if med_pct >= 45.0 and not cardiomegaly_flag:
+        if med_pct >= 45.0 and not cardiomegaly_flag and "CA_MEDIASTINAL_WIDENING" not in suppressed_set:
             non_tb_safety_reasons.append("CA_MEDIASTINAL_WIDENING")
-        if hilar_pct >= 25.0:
+        if hilar_pct >= 25.0 and "TB_ACT_HILAR_ADENOPATHY" not in suppressed_set:
             non_tb_safety_reasons.append("TB_ACT_HILAR_ADENOPATHY")
-        if ild_pct >= 30.0 or (ild_pct >= 20.0 and spn_pct >= 15.0):
+        if (ild_pct >= 30.0 or (ild_pct >= 20.0 and spn_pct >= 15.0)) and "ILD_RETICULAR" not in suppressed_set:
             non_tb_safety_reasons.append("ILD_RETICULAR")
         if hemithorax_asymmetry_detected:
             non_tb_safety_reasons.append("HEMITHORAX_STRUCTURAL_ASYMMETRY")
         non_tb_safety_net = len(non_tb_safety_reasons) > 0
         hyperinflation_flag = bool(
-            hyper_pct >= 20.0 or (hyper_pct >= 15.0 and (has_smoke_or_occ or has_symptoms))
+            "AIR_HYPERINFLATION" not in suppressed_set
+            and (hyper_pct >= 20.0 or (hyper_pct >= 15.0 and (has_smoke_or_occ or has_symptoms)))
         )
 
         # Single Source of Truth: 5-Sign Effusion = max(Right Effusion, Left Effusion)
         con_pct = round(float(np.clip(p_con * 100.0, 0.0, 100.0)), 1)
-        detail_scores = {
-            "consolidation": con_pct,
+        detail_scores: Dict[str, Optional[float]] = {
+            "consolidation": None if (self.is_v2_2 and "TB_ACT_CONSOLIDATION" in suppressed_set) else con_pct,
             "effusion": eff_pct,
             "right_effusion": eff_r_pct,
             "left_effusion": eff_l_pct,
-            "cavitation": round(float(np.clip(p_cav * 100.0, 0.0, 100.0)), 1),
-            "fibrosis": fib_pct,
-            "nodules": spn_pct,
-            "miliary": miliary_pct,
+            "cavitation": None if (self.is_v2_2 and "TB_ACT_CAVITATION" in suppressed_set) else round(float(np.clip(p_cav * 100.0, 0.0, 100.0)), 1),
+            "fibrosis": None if (self.is_v2_2 and "TB_INACT_FIBROSIS" in suppressed_set) else fib_pct,
+            "nodules": None if (self.is_v2_2 and "CA_SPN_NODULE" in suppressed_set) else spn_pct,
+            "miliary": None if (self.is_v2_2 and "TB_ACT_MILIARY" in suppressed_set) else miliary_pct,
         }
 
         qa_dict = {
@@ -853,18 +978,33 @@ class SpectraV2Engine:
                 "platt_prob": round(float(safe[lbl]), 4),
             }
             for i, lbl in enumerate(PATHOLOGY_LABELS)
-            if self.n_pos_map.get(lbl, 0) > 0
+            if self.n_pos_map.get(lbl, 0) > 0 and lbl not in suppressed_set
         }
 
-        supported_classes_pct = {
-            lbl: round(safe[lbl] * 100.0, 1)
-            for lbl in PATHOLOGY_LABELS
-            if self.n_pos_map.get(lbl, 0) >= MIN_CALIBRATED_SUPPORT
-        }
-        supported_classes_pct["PLEURA_EFFUSION_RIGHT"] = eff_r_pct
-        supported_classes_pct["PLEURA_EFFUSION_LEFT"] = eff_l_pct
+        if self.is_v2_2:
+            supported_classes_pct = {
+                lbl: round(safe[lbl] * 100.0, 1)
+                for lbl in PATHOLOGY_LABELS
+                if lbl in self.calibrated_classes and lbl not in suppressed_set
+            }
+        else:
+            supported_classes_pct = {
+                lbl: round(safe[lbl] * 100.0, 1)
+                for lbl in PATHOLOGY_LABELS
+                if self.n_pos_map.get(lbl, 0) >= MIN_CALIBRATED_SUPPORT
+            }
+            supported_classes_pct["PLEURA_EFFUSION_RIGHT"] = eff_r_pct
+            supported_classes_pct["PLEURA_EFFUSION_LEFT"] = eff_l_pct
+
+        untrained_base = {lbl for lbl in PATHOLOGY_LABELS if self.n_pos_map.get(lbl, 0) == 0}
 
         return {
+            "model_version": self.model_version,
+            "schema_version": self.schema_version,
+            "engine_id": self.engine_id,
+            "banner_threshold_pneumo_pct": round(pneumo_banner_thr, 2),
+            "calibrated_classes": [lbl for lbl in PATHOLOGY_LABELS if lbl in self.calibrated_classes],
+            "suppressed_uncalibrated_classes": list(self.suppressed_classes),
             "overall_prob": float(np.clip(overall_prob, 0.0, 1.0)),
             "neural_tb_prob": float(np.clip(neural_tb, 0.0, 1.0)),
             "primary_risk_driver": primary_risk_driver,
@@ -874,7 +1014,7 @@ class SpectraV2Engine:
             "hyperinflation_pct": hyper_pct,
             "cardiomegaly_flag": cardiomegaly_flag,
             "cardiomegaly_pct": cardio_pct,
-            "miliary_pct": miliary_pct,
+            "miliary_pct": None if (self.is_v2_2 and "TB_ACT_MILIARY" in suppressed_set) else miliary_pct,
             "right_effusion_pct": eff_r_pct,
             "left_effusion_pct": eff_l_pct,
             "v2_effusion_pct": eff_pct,
@@ -897,9 +1037,7 @@ class SpectraV2Engine:
             "ctr_reason": ctr_reason,
             "seg_coverage": seg_cov_clean,
             "supported_classes_pct": supported_classes_pct,
-            "untrained_classes_excluded": [
-                lbl for lbl in PATHOLOGY_LABELS if self.n_pos_map.get(lbl, 0) == 0
-            ],
+            "untrained_classes_excluded": sorted(untrained_base | suppressed_set),
         }
 
     @staticmethod
@@ -1007,8 +1145,11 @@ class SpectraV2Engine:
                     weight_map["TB_ACT_HILAR_ADENOPATHY"] = max(0.55, safe["TB_ACT_HILAR_ADENOPATHY"])
                 if safe["ILD_RETICULAR"] >= 0.20:
                     weight_map["ILD_RETICULAR"] = max(0.50, safe["ILD_RETICULAR"])
+        suppressed_cam = set(getattr(self, "suppressed_classes", [])) | set(v2_res.get("suppressed_uncalibrated_classes") or [])
         cam_comb = np.zeros((cam.shape[1], cam.shape[2]), dtype=np.float32)
         for lbl, w in weight_map.items():
+            if lbl in suppressed_cam:
+                continue
             idx = PATHOLOGY_LABELS.index(lbl)
             m = cam[idx]
             if is_low_tb_safety_cam:
@@ -1196,7 +1337,7 @@ class SpectraV2Engine:
         canvas_bgr[:38, :] = cv2.addWeighted(canvas_bgr[:38, :], 0.25, overlay_top, 0.75, 0.0)
         is_en = str(lang or "ms").strip().lower().startswith("en")
         ctr_str = f" | CTR: {v2_res['ctr']:.2f}" if v2_res["ctr"] is not None else ""
-        ver_tag = "v2.1.1" if self.is_v2_1 else "v2"
+        ver_tag = "v2.2" if self.is_v2_2 else ("v2.1.1" if self.is_v2_1 else "v2")
         hud_left = f"SPECTRA-LHI {ver_tag} | CONVNEXT-{self.input_size}{ctr_str}"
         hud_right = f"RISK: {pct:.1f}%" if is_en else f"RISIKO: {pct:.1f}%"
         pill_col = (76, 60, 231) if pct > 70 else ((18, 156, 243) if (pct > 30 or safety_net_active) else (113, 204, 46))

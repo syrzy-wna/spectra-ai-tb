@@ -2,6 +2,21 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.2.0-rc1] — 2026-12-03 (Round 3: Colab Pro Artifacts, 6-Head Suppression & Locked Tier-1 Gate)
+
+> **Colab Pro Training:** Epoch 23 best (`Val Macro AUROC 0.9088`, `PTB 0.9360`, `PTX 0.9513`, `SPN 0.7871`; `overall ECE10 0.00228`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  
+> **Governance Verdict:** **`NO_GO`** (`Core Tier-1 Threshold Gate Not Met`) — live `v2.1.1-prod` on Cloud Run remains untouched (`spectrapkdkn-00024-g6q`).
+
+### Added / Changed (Round 3)
+- **Downloaded & Wired Locked `v2.2` Artifacts:** Synced `calibrator_v2_2.npz`, `calibration_report_v2.2.csv`, `thresholds_v2.2.yaml` (copied to `config/thresholds_v2.2.yaml`, `banner_threshold_pneumo_pct: 6.4`), `experiment_log.json`, and `dedup_verification_report_v2.2.json` (`0` Tier-1 leakage across `54,435` candidates, `5,619` pHash clones blocked), keeping `spectra_lhi_v2_2.ts` (143.7 MB) gitignored.
+- **Strict Masking of 6 Uncalibrated Heads (`spectra_lhi_v2_runtime.py`, `report_generator.py`):** Enforced zeroing/suppression (`0.0` / `None`, never `0.5`) across runtime inference, clinical safety rules, CAM overlays, and PDF output for `TB_ACT_CAVITATION`, `TB_ACT_MILIARY`, `TB_ACT_HILAR_ADENOPATHY`, `TB_INACT_CALCIFICATION`, `CA_MEDIASTINAL_WIDENING`, and `AIR_BRONCHIECTASIS`, backed by `test_11_v2_2_suppresses_all_6_uncalibrated_heads_in_runtime_safety_and_pdf`.
+- **Locked Tier-1 External Validation (`evaluate_tier1_v2_2.py`, `tier1_validation_report_v2.2.md`, `tier1_validation_metrics_v2.2.json`):** Evaluated 800 untouched Tier-1 CXRs with zero refitting:
+  - **Montgomery (`n=138`):** PTB AUROC `0.9296`, Sens `0.4655`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.27264`; Normal PTX banner FP `0.00%` (`0/80`).
+  - **Shenzhen (`n=662`):** PTB AUROC `0.7537`, Sens `0.3869`, Spec `0.9202`, PPV `0.8333`, ECE10 `0.35984`; Normal PTX banner FP `0.00%` (`0/326`).
+  - **Combined (`n=800`):** PTB AUROC `0.7711`, Sens `0.3985`, Spec `0.9360`, PPV `0.8579`, ECE10 `0.34413`, `0/800` at `88/99%`, `36.62%` collapsed onto `0.0%` via Isotonic step plateau (failing the `<= 5%` anti-saturation and `>= 0.85` sensitivity gates).
+
+---
+
 ## [v2.2.0-prep] — 2026-12-02 (Round 2: Clean Dataset Pipeline, Colab Pro Training & Calibration Prep)
 
 > **Training & Metrics Status:** `PENDING_GPU_RUN` (awaiting execution of `SPECTRA_v2_2_Train_Colab_Pro.ipynb` on Google Colab Pro L4/A100).  

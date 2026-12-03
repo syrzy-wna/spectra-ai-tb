@@ -516,6 +516,108 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         self.assertIn("xhlulu/vinbigdata-chest-xray-resized-png-1024x1024", nb_text)
         self.assertIn("zenodo.org/records/5548363", nb_text)
 
+    def test_11_v2_2_suppresses_all_6_uncalibrated_heads_in_runtime_safety_and_pdf(self) -> None:
+        """Verify the 6 uncalibrated v2.2 heads are strictly suppressed in policy, runtime, safety rules, and PDF HTML."""
+        import report_generator as rg
+        from spectra_lhi_v2_runtime import SpectraV2Engine, load_v2_2_calibration_policy
+
+        expected_suppressed = {
+            "TB_ACT_CAVITATION",
+            "TB_ACT_MILIARY",
+            "TB_ACT_HILAR_ADENOPATHY",
+            "TB_INACT_CALCIFICATION",
+            "CA_MEDIASTINAL_WIDENING",
+            "AIR_BRONCHIECTASIS",
+        }
+        art_dir = V2_2_DIR / "artifacts_v2_2"
+        if not (art_dir / "calibration_report_v2.2.csv").is_file():
+            self.skipTest("v2.2 calibration_report_v2.2.csv not present")
+
+        pol = load_v2_2_calibration_policy(str(art_dir))
+        self.assertEqual(set(pol["suppressed_classes"]), expected_suppressed)
+        self.assertEqual(len(pol["calibrated_classes"]), 11)
+        self.assertEqual(set(rg.get_v2_2_uncalibrated_classes()), expected_suppressed)
+
+        if (art_dir / "spectra_lhi_v2_2.ts").is_file():
+            eng = SpectraV2Engine(artifact_dir=str(art_dir), model_version="v2_2")
+            self.assertEqual(set(eng.suppressed_classes), expected_suppressed)
+            rgb = np.stack([_make_synth_cxr(seed=888, size=256)] * 3, axis=-1)
+            out = eng.infer_probabilities(rgb)
+            self.assertEqual(set(out["suppressed_uncalibrated_classes"]), expected_suppressed)
+            self.assertIsNone(out["detail_scores"]["cavitation"])
+            self.assertIsNone(out["detail_scores"]["miliary"])
+            for sup_lbl in expected_suppressed:
+                self.assertNotIn(sup_lbl, out["supported_classes_pct"])
+                self.assertEqual(out["safe_probs"][sup_lbl], 0.0)
+
+        # Inject artificial high scores (85%) on all 6 uncalibrated heads under v2.2 and assert complete suppression
+        injected_sv2 = {
+            "model_version": "v2_2",
+            "schema_version": "spectra-v2.2",
+            "ctr_valid": True,
+            "right_effusion_pct": 1.0,
+            "left_effusion_pct": 0.5,
+            "miliary_pct": 85.0,
+            "supported_classes_pct": {
+                "TB_ACT_INFILTRATE": 8.0,
+                "TB_ACT_CONSOLIDATION": 4.0,
+                "TB_INACT_FIBROSIS": 5.0,
+                "CA_SPN_NODULE": 3.0,
+                "CA_MASS": 2.0,
+                "CARDIO_CARDIOMEGALY": 5.0,
+                "CRIT_PNEUMOTHORAX": 1.0,
+                "AIR_HYPERINFLATION": 3.0,
+                "ILD_RETICULAR": 2.0,
+                "PLEURA_EFFUSION_RIGHT": 1.0,
+                "PLEURA_EFFUSION_LEFT": 0.5,
+                "TB_ACT_CAVITATION": 85.0,
+                "TB_ACT_MILIARY": 85.0,
+                "TB_ACT_HILAR_ADENOPATHY": 85.0,
+                "TB_INACT_CALCIFICATION": 85.0,
+                "CA_MEDIASTINAL_WIDENING": 85.0,
+                "AIR_BRONCHIECTASIS": 85.0,
+            },
+        }
+        injected_ds = {
+            "consolidation": 4.0,
+            "effusion": 1.0,
+            "right_effusion": 1.0,
+            "left_effusion": 0.5,
+            "cavitation": 85.0,
+            "fibrosis": 5.0,
+            "nodules": 3.0,
+            "miliary": 85.0,
+        }
+        safety = rg.evaluate_clinical_safety_rules(
+            tb_prediction_percentage=8.0,
+            detail_scores=injected_ds,
+            spectra_v2=injected_sv2,
+            ctr_value=0.44,
+        )
+        self.assertEqual(set(safety["suppressed_uncalibrated_classes"]), expected_suppressed)
+        self.assertNotIn("JS-2", safety["triggered_rules"])
+        self.assertNotIn("JS-3", safety["triggered_rules"])
+        self.assertNotIn("BS-1", safety["triggered_rules"])
+        self.assertEqual(safety["mass_anatomical_compartment"], rg.ANATOMICAL_COMPARTMENT_PARENCHYMAL)
+
+        html = rg.generate_tb_report(
+            patient_name="SUPPRESSION-CHECK",
+            tb_prediction_percentage=8.0,
+            ctr_value=0.44,
+            detail_scores=injected_ds,
+            spectra_v2=injected_sv2,
+            model_version="SPECTRA-LHI v2.2 (ConvNeXt-Tiny 512px)",
+            safety_eval=safety,
+        )
+        self.assertNotIn("Mediastinal Widening Signal", html)
+        self.assertNotIn("Hilar Enlargement / Adenopathy Signal", html)
+        self.assertNotIn("Rongga Paru-paru / Kavitas", html)
+        self.assertNotIn("Cavitation 85.0%", html)
+        self.assertNotIn("Kavitas 85.0%", html)
+        self.assertIn("<p>—</p>", html)
+        for sup_lbl in expected_suppressed:
+            self.assertIn(sup_lbl, html)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -35,7 +35,13 @@ deep-learning/spectra-lhi-v2/artifacts_v2/
 deep-learning/spectra-lhi-v2/artifacts_v2_*/
 deep-learning/spectra-lhi-v2/colab_bundle/
 deep-learning/spectra-lhi-v2_2/data_curated*/
-deep-learning/spectra-lhi-v2_2/artifacts_v2_2*/
+deep-learning/spectra-lhi-v2_2/artifacts_v2_2/*
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_2/calibrator_v2_2.npz
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_2/calibration_report_v2.2.csv
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_2/thresholds_v2.2.yaml
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_2/experiment_log.json
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_2/dedup_verification_report_v2.2.json
+deep-learning/spectra-lhi-v2_2/tier1_vault_readonly/
 deep-learning/spectra-lhi-v2_2/shards*/
 
 # Clinical audit archives & scratch test HTML reports

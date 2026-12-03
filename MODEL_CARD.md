@@ -1,8 +1,8 @@
 # Model Card — SPECTRA-LHI v2.2
 
 > **Release Target:** `v2.2` (`schema_version: spectra-v2.2`)  
-> **Training & Benchmark Status:** `PENDING_GPU_RUN`  
-> **Clinical Governance Status:** `NO-GO / PILOT ONLY (with 100% mandatory MO review)` until Colab Pro training, validation calibration/threshold locking, and Round 3 Frozen Tier-1 Validation complete.
+> **Colab Pro Training & Calibration Status:** `COMPLETE (Epoch 23 best, ConvNeXt-Tiny + FPN 512px)`  
+> **Round 3 Tier-1 Gate Verdict:** `NO_GO (Core Tier-1 Threshold Gate Not Met)` — `v2.1.1-prod` remains live on Cloud Run; `v2.2` stays on branch `v2.2-training` for `v2.3` calibration/domain-generalization remediation.
 
 ---
 
@@ -42,13 +42,21 @@
   - `banner_threshold_pneumo`: validation sensitivity `>= 0.95` (replaces `v2.1.1` interim `20%` constant once locked).
   - All other classes: maximize Youden's $J$ subject to validation specificity `>= 0.80`.
 
-## 5. Post-Training Metrics (Populated Only After Real Colab Pro GPU Run)
+## 5. Post-Training Metrics (Colab Pro Validation + Locked Round 3 Tier-1)
 
-| Metric | Status | Notes |
+| Metric | Measured Result | Notes |
 | :--- | :--- | :--- |
-| Validation Macro-AUROC | `PENDING_GPU_RUN` | Recorded in `experiment_log.json` |
-| Active PTB AUROC / PPV / Spec | `PENDING_GPU_RUN` | Frozen Tier-1 evaluation reserved for Round 3 |
-| Pneumothorax AUROC & No-Chest-Tube Sens | `PENDING_GPU_RUN` | Measured on SIIM-ACR + VinDr + Tier-1 |
-| SPN (`CA_SPN_NODULE`) Validation AUROC | `PENDING_GPU_RUN` | Triggers `768px` / `convnext_small` fallback if `< 0.60` |
-| Per-Class Calibration ECE (`< 0.05`) | `PENDING_GPU_RUN` | Recorded in `calibration_report_v2.2.csv` |
-| Locked `banner_threshold_pneumo` | `PENDING_GPU_RUN` | Populated in `config/thresholds_v2.2.yaml` |
+| Colab Validation Macro-AUROC | **`0.9088`** (Epoch 23 best) | `ConvNeXt-Tiny + FPN 512px`, `experiment_log.json` |
+| Colab Val PTB / PTX / SPN AUROC | **`0.9360` / `0.9513` / `0.7871`** | SPN `0.7871 >= 0.60` (768px fallback not triggered) |
+| Calibrated vs Suppressed Heads | **`11` calibrated / `6` suppressed** | Suppressed (`0.0`/`None` runtime & PDF): `TB_ACT_CAVITATION`, `TB_ACT_MILIARY`, `TB_ACT_HILAR_ADENOPATHY`, `TB_INACT_CALCIFICATION`, `CA_MEDIASTINAL_WIDENING`, `AIR_BRONCHIECTASIS` |
+| Calibrated Val ECE10 (11 active classes) | **`0.00437–0.01057`** (overall `0.00228`) | Every active class `< 0.05` (`calibration_report_v2.2.csv`) |
+| Locked `banner_threshold_pneumo` | **`6.4%` (`0.064`)** | Val sens `0.9503`, val spec `0.8170` (`config/thresholds_v2.2.yaml`) |
+| Locked `CRIT_PNEUMOTHORAX` Clinical Thr | **`12.4%` (`0.124`)** | Val sens `0.9005`, val spec `0.8766` |
+| Locked `TB_ACT_INFILTRATE` Clinical Thr | **`21.1%` (`0.211`)** | Val sens `0.9142`, val spec `0.7133` |
+| Tier-1 Exclusion Vault Audit | **`0` leaked (`5,619` clones blocked)** | `800` Tier-1 images protected (`dedup_verification_report_v2.2.json`) |
+| Tier-1 Montgomery (`n=138`, Zero Refit) | **PTB AUROC `0.9296`**, AUPRC `0.9108` | Sens `0.4655`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.27264` |
+| Tier-1 Shenzhen (`n=662`, Zero Refit) | **PTB AUROC `0.7537`**, AUPRC `0.7065` | Sens `0.3869`, Spec `0.9202`, PPV `0.8333`, ECE10 `0.35984` |
+| Tier-1 Combined (`n=800`, Zero Refit) | **PTB AUROC `0.7711`**, AUPRC `0.7223` | Sens `0.3985`, Spec `0.9360`, PPV `0.8579`, ECE10 `0.34413` |
+| Tier-1 Saturation Check (`<= 5%` 1-d.p.) | **`36.62%` at `0.0%` (`FAIL`), `0` at `88/99`** | Isotonic staircase collapsed low OOD scores onto `0.0%` (`6.0%` in MC) |
+| Tier-1 Normal PTX Banner FP (`>= 6.4%`) | **`0.00%` (`0 / 406`)** | TB+ subset PTX banner FP: `15.99%` (`63 / 394`); clinical `>=12.4%`: `8.38%` |
+| External Holdouts (`Radiopaedia 30` / `RM 29`) | **`NOT_CACHED_LOCALLY`** | Offline holdout images not yet present locally |
