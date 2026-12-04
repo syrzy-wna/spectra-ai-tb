@@ -83,10 +83,12 @@ class Tier1AndHoldoutExclusionVault:
 
     def __init__(
         self,
-        phash_hamming_thr: int = 6,
+        phash_hamming_thr: int = 2,
         dhash_hamming_thr: int = 12,
+        phash_corroborated_thr: int = 4,
     ) -> None:
         self.phash_hamming_thr = int(phash_hamming_thr)
+        self.phash_corroborated_thr = int(phash_corroborated_thr)
         self.dhash_hamming_thr = int(dhash_hamming_thr)
         self.entries: List[Dict[str, Any]] = []
         self.sha256_map: Dict[str, Dict[str, Any]] = {}
@@ -193,6 +195,16 @@ class Tier1AndHoldoutExclusionVault:
                 hamming_distance(cand_dh, entry["dhash"]),
                 hamming_distance(cand_dh, entry["dhash_flip"]),
             )
+            if p_dist <= self.phash_corroborated_thr and d_dist <= self.dhash_hamming_thr:
+                return False, {
+                    "reason": "perceptual_phash64_dhash256",
+                    "phash_distance": p_dist,
+                    "dhash_distance": d_dist,
+                    "phash_threshold": self.phash_corroborated_thr,
+                    "dhash_threshold": self.dhash_hamming_thr,
+                    "matched_tier": entry["tier"],
+                    "matched_file": entry["path"],
+                }
             if d_dist <= self.dhash_hamming_thr:
                 return False, {
                     "reason": "perceptual_dhash256",
@@ -208,8 +220,9 @@ class Tier1AndHoldoutExclusionVault:
 def filter_and_deduplicate_records(
     records: Sequence[Dict[str, Any]],
     vault: Tier1AndHoldoutExclusionVault,
-    internal_phash_thr: int = 4,
+    internal_phash_thr: int = 2,
     internal_dhash_thr: int = 8,
+    internal_phash_corroborated_thr: int = 4,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Filter all candidates against ExclusionVault AND remove exact/near-duplicate internal images."""
     clean_records: List[Dict[str, Any]] = []
@@ -221,6 +234,7 @@ def filter_and_deduplicate_records(
         "filename_or_source_rule": 0,
         "exact_sha256": 0,
         "perceptual_phash64": 0,
+        "perceptual_phash64_dhash256": 0,
         "perceptual_dhash256": 0,
         "unreadable_image": 0,
     }
@@ -261,9 +275,12 @@ def filter_and_deduplicate_records(
 
         is_internal_dup = False
         for _, o_ph, o_ph_flip, o_dh in seen_hashes:
+            p_int_dist = min(hamming_distance(ph, o_ph), hamming_distance(ph, o_ph_flip))
+            d_int_dist = hamming_distance(dh, o_dh)
             if (
-                min(hamming_distance(ph, o_ph), hamming_distance(ph, o_ph_flip)) <= internal_phash_thr
-                or hamming_distance(dh, o_dh) <= internal_dhash_thr
+                p_int_dist <= internal_phash_thr
+                or (p_int_dist <= internal_phash_corroborated_thr and d_int_dist <= internal_dhash_thr)
+                or d_int_dist <= internal_dhash_thr
             ):
                 is_internal_dup = True
                 break
@@ -298,7 +315,7 @@ def filter_and_deduplicate_records(
             leaked_after += 1
 
     report = {
-        "version": "v2.2",
+        "version": "v2.3",
         "tier1_vault_images": vault.counts_by_tier.get("tier1_shenzhen_montgomery", 0),
         "holdout_vault_images": vault.counts_by_tier.get("external_holdout", 0),
         "candidates_scanned": len(records),
@@ -306,11 +323,17 @@ def filter_and_deduplicate_records(
         "blocked_by_filename_rule": block_counts["filename_or_source_rule"],
         "blocked_by_sha256": block_counts["exact_sha256"],
         "blocked_by_phash64": block_counts["perceptual_phash64"],
+        "blocked_by_phash64_dhash256": block_counts["perceptual_phash64_dhash256"],
         "blocked_by_dhash256": block_counts["perceptual_dhash256"],
         "blocked_unreadable": block_counts["unreadable_image"],
         "internal_duplicates_removed": internal_dups,
         "leaked_into_manifest": leaked_after,
         "passed": leaked_after == 0,
+        "thresholds": {
+            "phash_hard": vault.phash_hamming_thr,
+            "phash_corroborated": vault.phash_corroborated_thr,
+            "dhash": vault.dhash_hamming_thr,
+        },
         "sample_blocked": blocked_records[:25],
     }
     return clean_records, report

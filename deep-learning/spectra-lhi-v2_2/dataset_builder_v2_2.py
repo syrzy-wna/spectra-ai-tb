@@ -89,72 +89,187 @@ def _format_active_labels(targets: Mapping[str, int]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) -> List[Dict[str, Any]]:
-    """Collect TBX11K records while tagging Shenzhen/Montgomery candidates for vault rejection.
+def _clean_csv_str(val: Any) -> str:
+    """Return trimmed lowercase string for CSV cell values, treating NaN/None as empty."""
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip().lower()
+    return "" if s in ("", "nan", "none", "null") else s
 
-    Maps active TB sub-labels (miliary, cavitation, infiltrate) and sets non-TB consolidation/fibrosis/mass
-    or sick-non-TB images as explicit PTB hard negatives.
+
+def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """Collect TBX11K records using strict CSV metadata + filename stem prefixes ONLY.
+
+    Never scans parent directory paths for 'tb'/'sick'/'healthy'. Explicitly skips unlabeled
+    'test'/'unknown' splits so unannotated images cannot enter train/val.
     """
     if not tbx_dir.exists():
         return []
+
+    resolved_csv = csv_path
+    if resolved_csv is None:
+        direct_csv = tbx_dir / "data.csv"
+        if direct_csv.is_file():
+            resolved_csv = direct_csv
+        else:
+            candidates = sorted(tbx_dir.rglob("data.csv"))
+            if candidates:
+                resolved_csv = candidates[0]
+
     meta_map: Dict[str, Dict[str, Any]] = {}
-    if csv_path and csv_path.exists():
-        df = pd.read_csv(csv_path)
+    if resolved_csv and resolved_csv.is_file():
+        df = pd.read_csv(resolved_csv)
+        df.columns = [str(c).strip().lower() for c in df.columns]
         for _, row in df.iterrows():
-            fn = str(row.get("fname") or row.get("file_name") or row.get("image_id") or "")
+            fn = ""
+            for col in ("fname", "file_name", "filename", "image_id"):
+                val = row.get(col)
+                if val is not None and not pd.isna(val) and str(val).strip():
+                    fn = str(val).strip()
+                    break
             if fn:
-                meta_map[Path(fn).name] = dict(row)
+                row_dict = dict(row)
+                p_fn = Path(fn)
+                meta_map[p_fn.name.lower()] = row_dict
+                meta_map[p_fn.stem.lower()] = row_dict
 
     records: List[Dict[str, Any]] = []
     for p in sorted(tbx_dir.rglob("*")):
         if not p.is_file() or p.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
             continue
-        p_low = str(p).lower()
-        row_meta = meta_map.get(p.name, {})
-        targets = _empty_targets(LABEL_UNANNOTATED)
-        # Note: Shenzhen/Montgomery sub-collections inside TBX11K are intentionally still passed through
-        # Tier1AndHoldoutExclusionVault which blocks them by filename + SHA-256 + pHash + dHash!
-        src_hint = str(row_meta.get("source") or row_meta.get("dataset") or p.parent.name)
-        notes = str(row_meta.get("findings") or row_meta.get("target") or p_low).lower()
 
+        stem_low = p.stem.lower()
+        row_meta = meta_map.get(p.name.lower()) or meta_map.get(stem_low) or {}
+
+        csv_source = _clean_csv_str(row_meta.get("source"))
+        csv_split = _clean_csv_str(row_meta.get("split"))
+        csv_target = _clean_csv_str(row_meta.get("target"))
+        csv_image_type = _clean_csv_str(row_meta.get("image_type"))
+        csv_tb_type = _clean_csv_str(row_meta.get("tb_type"))
+        csv_findings = _clean_csv_str(row_meta.get("findings"))
+
+        # Explicitly skip unlabeled test/unknown splits and rows missing target/type
+        if (
+            csv_source in {"test", "unknown", "unlabeled"}
+            or csv_split in {"test", "unknown", "unlabeled"}
+            or stem_low.startswith(("unknown", "test"))
+            or csv_target in {"unknown", "unlabeled", "test"}
+            or csv_image_type in {"unknown", "unlabeled", "test"}
+        ):
+            continue
+        if meta_map and not row_meta:
+            continue
+        if row_meta and csv_target == "" and csv_image_type == "":
+            continue
+
+        is_stem_tb = stem_low.startswith("tb") and not stem_low.startswith("tbx")
+        is_stem_healthy = bool(re.match(r"^h(?:[_-]|\d)", stem_low)) or stem_low == "healthy"
+        is_stem_sick = bool(re.match(r"^s(?:[_-]|\d)", stem_low)) or stem_low == "sick"
+
+        targets = _empty_targets(LABEL_UNANNOTATED)
         is_hard_neg = False
-        if "sick" in p_low or "non_tb" in notes or "non-tb" in notes:
-            targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
-            targets["TB_ACT_CAVITATION"] = LABEL_NEGATIVE
-            targets["TB_ACT_MILIARY"] = LABEL_NEGATIVE
-            targets["TB_ACT_CONSOLIDATION"] = LABEL_POSITIVE
-            is_hard_neg = True
-        elif "health" in p_low or "normal" in notes:
-            for k in ("TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_ACT_CAVITATION", "TB_ACT_MILIARY"):
-                targets[k] = LABEL_NEGATIVE
-        elif "tb" in p_low or "active" in notes or "latent" in notes:
-            if "latent" in notes or "inactive" in notes:
+
+        if csv_target in {"tb", "1", "true", "positive"} or csv_image_type == "tb" or (not row_meta and is_stem_tb):
+            if ("latent" in csv_tb_type or "inactive" in csv_tb_type) and "active" not in csv_tb_type:
                 targets["TB_INACT_FIBROSIS"] = LABEL_POSITIVE
                 targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
                 is_hard_neg = True
             else:
                 targets["TB_ACT_INFILTRATE"] = LABEL_POSITIVE
-                if "miliar" in notes:
+                tb_notes = f"{csv_tb_type} {csv_findings}"
+                if "miliar" in tb_notes:
                     targets["TB_ACT_MILIARY"] = LABEL_POSITIVE
-                if "cavit" in notes:
+                if "cavit" in tb_notes:
                     targets["TB_ACT_CAVITATION"] = LABEL_POSITIVE
+                if "latent" in csv_tb_type:
+                    targets["TB_INACT_FIBROSIS"] = LABEL_POSITIVE
+        elif (
+            csv_image_type in {"healthy", "normal"}
+            or (not row_meta and is_stem_healthy)
+            or (row_meta and csv_target in {"no_tb", "0", "false", "negative"} and csv_image_type == "" and is_stem_healthy)
+        ):
+            for k in ("TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_ACT_CAVITATION", "TB_ACT_MILIARY"):
+                targets[k] = LABEL_NEGATIVE
+            is_hard_neg = False
+        elif (
+            csv_image_type in {"sick", "sick_non_tb", "non_tb", "non-tb"}
+            or (not row_meta and is_stem_sick)
+            or (row_meta and csv_target in {"no_tb", "0", "false", "negative"} and csv_image_type == "" and is_stem_sick)
+        ):
+            targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
+            targets["TB_ACT_CAVITATION"] = LABEL_NEGATIVE
+            targets["TB_ACT_MILIARY"] = LABEL_NEGATIVE
+            is_hard_neg = True
+        else:
+            continue
 
-        pid = str(row_meta.get("patient_id") or f"tbx_{p.stem}")
+        raw_pid = row_meta.get("patient_id")
+        pid = str(raw_pid).strip() if raw_pid is not None and not pd.isna(raw_pid) and str(raw_pid).strip() else f"tbx_{p.stem}"
+        # Keep CSV source hint (e.g. 'shenzhen'/'montgomery') so Tier1AndHoldoutExclusionVault blocks any leak
+        src_hint = csv_source or "tbx11k"
+        age_val = row_meta.get("age")
+        sex_val = row_meta.get("sex")
+        view_val = row_meta.get("view")
         records.append(
             {
                 "raw_path": p,
                 "raw_filename": f"{src_hint}_{p.name}",
                 "source": "TBX11K",
                 "patient_id": pid,
-                "age_years": row_meta.get("age"),
-                "sex": row_meta.get("sex"),
-                "view_position": str(row_meta.get("view") or "PA"),
+                "age_years": None if age_val is None or pd.isna(age_val) else age_val,
+                "sex": None if sex_val is None or pd.isna(sex_val) else sex_val,
+                "view_position": str(view_val).strip() if view_val is not None and not pd.isna(view_val) and str(view_val).strip() else "PA",
                 "targets": targets,
                 "is_ptb_hard_negative": is_hard_neg or compute_is_ptb_hard_negative(targets),
                 "has_chest_tube": False,
                 "label_source": "single",
                 "chexpert_uncertainty_policy": "n/a",
                 "bboxes": row_meta.get("bboxes") or [],
+            }
+        )
+    return records
+
+
+def collect_rahman_tb_records_v2_3(rahman_dir: Path) -> List[Dict[str, Any]]:
+    """Collect multi-hospital TB + Normal CXRs from `tawsifurrahman/tuberculosis-tb-chest-xray-dataset`.
+
+    Matches ONLY immediate parent directory name (`Tuberculosis/` vs `Normal/`) so ancestor folder
+    names containing 'tuberculosis' never corrupt Normal controls; relies on Tier1AndHoldoutExclusionVault
+    to strip any Shenzhen/Montgomery overlap while retaining Belarus/NIAID/RSNA positives.
+    """
+    if not rahman_dir.exists():
+        return []
+    records: List[Dict[str, Any]] = []
+    for p in sorted(rahman_dir.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in SUPPORTED_IMAGE_EXTS:
+            continue
+        parent_low = p.parent.name.lower()
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        if parent_low in {"tuberculosis", "tb"}:
+            targets["TB_ACT_INFILTRATE"] = LABEL_POSITIVE
+            pid = f"rahman_tb_{p.stem}"
+        elif parent_low in {"normal", "healthy"}:
+            for k in ("TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_ACT_CAVITATION", "TB_ACT_MILIARY"):
+                targets[k] = LABEL_NEGATIVE
+            pid = f"rahman_norm_{p.stem}"
+        else:
+            continue
+
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "Rahman_TB_MultiHospital",
+                "patient_id": pid,
+                "age_years": None,
+                "sex": None,
+                "view_position": "PA",
+                "targets": targets,
+                "is_ptb_hard_negative": False,
+                "has_chest_tube": False,
+                "label_source": "single",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": [],
             }
         )
     return records
@@ -473,11 +588,18 @@ def collect_nih14_relabeled_v2_2(
         for nih_lbl, v2_lbl in NIH_LABEL_MAP.items():
             if nih_lbl == "Pneumothorax" and not allow_nih_pneumothorax:
                 continue
+            # Decouple NIH14 US-hospital non-TB "Infiltration" from TB_ACT_INFILTRATE
+            if nih_lbl == "Infiltration":
+                continue
             if nih_lbl in label_names and v2_lbl in covered:
                 targets[v2_lbl] = LABEL_POSITIVE
 
-        # Note: NIH ChestX-ray14 is NOT active TB ground truth; treat Consolidation/Fibrosis/Mass as PTB hard negatives
-        if "TB_ACT_INFILTRATE" in targets and "Infiltration" not in label_names:
+        # Note: NIH ChestX-ray14 is NOT active TB ground truth:
+        # - Rows labeled "Infiltration" leave TB_ACT_INFILTRATE UNANNOTATED (-9) so non-TB infiltrate is neither TB positive nor penalized as negative
+        # - Rows without "Infiltration" (e.g. "No Finding", Fibrosis, Consolidation, Mass, etc.) keep TB_ACT_INFILTRATE = NEGATIVE (0)
+        if "Infiltration" in label_names:
+            targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
+        elif "TB_ACT_INFILTRATE" in targets:
             targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
         if "Effusion" in label_names:
             targets["PLEURA_EFFUSION_RIGHT"] = LABEL_UNCERTAIN
@@ -800,6 +922,53 @@ def compute_train_oversampling_factors(
 # ---------------------------------------------------------------------------
 
 
+def validate_manifest_sanity_v2_3(
+    records: Sequence[Mapping[str, Any]],
+    min_tbx_for_rate_check: int = 20,
+    min_tbx_pos_rate: float = 0.02,
+    max_tbx_pos_rate: float = 0.25,
+) -> Dict[str, Any]:
+    """Fail-fast pre-packing sanity gate preventing TBX11K healthy/sick false-positive corruption."""
+    tbx_records = [r for r in records if str(r.get("source", "")).upper() == "TBX11K"]
+    hs_violations = 0
+    tbx_annotated = 0
+    tbx_pos = 0
+
+    for rec in tbx_records:
+        targets = rec.get("targets") or {}
+        tb_val = int(targets.get("TB_ACT_INFILTRATE", LABEL_UNANNOTATED))
+        pid_low = str(rec.get("patient_id") or "").strip().lower()
+        stem_low = Path(str(rec.get("raw_path") or "")).stem.lower()
+        is_hs = pid_low.startswith(("tbx_h", "tbx_s")) or bool(re.match(r"^[hs](?:[_-]|\d)", stem_low))
+        if is_hs and tb_val == LABEL_POSITIVE:
+            hs_violations += 1
+            raise ValueError(
+                f"Sanity gate failed: TBX11K healthy/sick record leaked TB_ACT_INFILTRATE=1 "
+                f"(patient_id={rec.get('patient_id')}, raw_path={rec.get('raw_path')})"
+            )
+        if tb_val in (LABEL_NEGATIVE, LABEL_POSITIVE):
+            tbx_annotated += 1
+            if tb_val == LABEL_POSITIVE:
+                tbx_pos += 1
+
+    pos_rate = (tbx_pos / float(tbx_annotated)) if tbx_annotated > 0 else None
+    if tbx_annotated >= int(min_tbx_for_rate_check) and pos_rate is not None:
+        if pos_rate > float(max_tbx_pos_rate) or pos_rate < float(min_tbx_pos_rate):
+            raise ValueError(
+                f"Sanity gate failed: TBX11K TB_ACT_INFILTRATE positive rate {pos_rate:.4f} "
+                f"({tbx_pos}/{tbx_annotated}) outside expected [{min_tbx_pos_rate:.2f}, {max_tbx_pos_rate:.2f}] bounds."
+            )
+
+    return {
+        "tbx11k_total": len(tbx_records),
+        "tbx11k_annotated": tbx_annotated,
+        "tbx11k_pos": tbx_pos,
+        "tbx11k_pos_rate": round(pos_rate, 6) if pos_rate is not None else None,
+        "tbx_hs_positive_violations": hs_violations,
+        "passed": True,
+    }
+
+
 def build_dataset_v2_2(
     raw_records: Sequence[Dict[str, Any]],
     output_dir: Path,
@@ -808,11 +977,14 @@ def build_dataset_v2_2(
     target_min_train_pos: int = V22_CLASS_MIN_TRAIN_POSITIVES,
     materialise_512_pngs: bool = False,
 ) -> Dict[str, Any]:
-    """Run full dedup + patient-level 70/15/15 split + manifest CSV/JSONL + double-read package export."""
+    """Run full dedup + sanity gate + patient-level 70/15/15 split + manifest CSV/JSONL + double-read package export."""
     output_dir.mkdir(parents=True, exist_ok=True)
     clean_records, dedup_report = filter_and_deduplicate_records(raw_records, vault=vault)
     if not dedup_report["passed"]:
         raise RuntimeError(f"Tier-1 / Holdout leakage detected! {dedup_report}")
+
+    sanity_report = validate_manifest_sanity_v2_3(clean_records)
+    dedup_report["manifest_sanity_v2_3"] = sanity_report
 
     split_records = split_patients_70_15_15(clean_records, seed=seed)
 
@@ -927,12 +1099,13 @@ def build_dataset_v2_2(
 
     split_counts = Counter(r["split"] for r in split_records)
     dr_summary = {
-        "version": "v2.2",
+        "version": "v2.3",
         "total_clean_images": len(split_records),
         "split_counts": dict(split_counts),
         "double_read_queue_count": len(double_read_rows),
         "label_source_status": "ALL_SINGLE_PENDING_HUMAN_DOUBLE_READ",
         "oversampling_summary": oversample_summary,
+        "manifest_sanity_v2_3": sanity_report,
         "chexpert_uncertainty_policy_doc": CHEXPERT_UNCERTAINTY_POLICIES["multi_domain"],
     }
     double_read_json.write_text(json.dumps(dr_summary, indent=2), encoding="utf-8")
@@ -945,12 +1118,13 @@ def build_dataset_v2_2(
         "double_read_csv": str(double_read_csv),
         "double_read_json": str(double_read_json),
         "dedup_report": dedup_report,
+        "manifest_sanity_v2_3": sanity_report,
         "summary": dr_summary,
     }
 
 
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.2 manifest & dedup report")
+    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.3 manifest & dedup report")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--shenzhen-dir", type=Path, default=None)
     parser.add_argument("--montgomery-dir", type=Path, default=None)
@@ -958,6 +1132,7 @@ def _cli() -> None:
     parser.add_argument("--rm-audit-dir", type=Path, default=None)
     parser.add_argument("--tbx11k-dir", type=Path, default=None)
     parser.add_argument("--tbx11k-csv", type=Path, default=None)
+    parser.add_argument("--rahman-tb-dir", type=Path, default=None)
     parser.add_argument("--siim-dir", type=Path, default=None)
     parser.add_argument("--siim-csv", type=Path, nargs="+", default=None)
     parser.add_argument("--vindr-csv", type=Path, default=None)
@@ -988,6 +1163,8 @@ def _cli() -> None:
     raw: List[Dict[str, Any]] = []
     if args.tbx11k_dir:
         raw.extend(collect_tbx11k_records_v2_2(args.tbx11k_dir, args.tbx11k_csv))
+    if args.rahman_tb_dir:
+        raw.extend(collect_rahman_tb_records_v2_3(args.rahman_tb_dir))
     if args.siim_dir:
         raw.extend(collect_siim_acr_pneumothorax_v2_2(args.siim_dir, args.siim_csv))
     if args.vindr_csv and args.vindr_dir:

@@ -29,6 +29,7 @@ from spectra_lhi_v2.ontology_v2 import (
     LABEL_NEGATIVE,
     LABEL_POSITIVE,
     LABEL_UNANNOTATED,
+    LABEL_UNCERTAIN,
     PATHOLOGY_LABELS,
     SEG_ANATOMICAL_MASKS,
 )
@@ -36,17 +37,26 @@ from spectra_lhi_v2_2 import ANATOMY_COMPARTMENTS
 from spectra_lhi_v2_2.anti_leakage_dedup_v2_2 import (
     Tier1AndHoldoutExclusionVault,
     audit_nih_chest_tube_shortcut,
+    compute_dhash256,
     compute_phash64,
     compute_sha256,
 )
 from spectra_lhi_v2_2.augment_v2_2 import RadiologyAugmentorV22
 from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (
+    PARAMETRIC_ONLY_TRIAGE_HEADS,
     fit_per_class_platt_vs_isotonic,
     run_calibration_threshold_and_export,
     select_locked_thresholds_v2_2,
 )
 from spectra_lhi_v2_2.colab_shard_packer_v2_2 import pack_manifest_into_sharded_tars, unpack_shards_to_ssd
-from spectra_lhi_v2_2.dataset_builder_v2_2 import build_dataset_v2_2, collect_siim_acr_pneumothorax_v2_2
+from spectra_lhi_v2_2.dataset_builder_v2_2 import (
+    build_dataset_v2_2,
+    collect_nih14_relabeled_v2_2,
+    collect_rahman_tb_records_v2_3,
+    collect_siim_acr_pneumothorax_v2_2,
+    collect_tbx11k_records_v2_2,
+    validate_manifest_sanity_v2_3,
+)
 from spectra_lhi_v2_2.losses_v2_2 import PerClassWeightedBCEAndFocalLoss, compute_v2_2_pos_weights
 from spectra_lhi_v2_2.model_v2_2 import (
     SpectraLHIV22Net,
@@ -617,6 +627,193 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         self.assertIn("<p>—</p>", html)
         for sup_lbl in expected_suppressed:
             self.assertIn(sup_lbl, html)
+
+    def test_12_tbx11k_strict_parser_no_parent_dir_leak_and_rahman_collector(self) -> None:
+        """Regression test: parent directory 'tbx11k' must NEVER flip h*/s* to TB_ACT_INFILTRATE=1."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tbx_dir = root / "tbx11k"
+            tbx_dir.mkdir(parents=True)
+            for idx, name in enumerate(("h0001.png", "s0001.png", "tb0001.png", "unknown_1000.png")):
+                cv2.imwrite(str(tbx_dir / name), _make_synth_cxr(seed=1100 + idx, size=64))
+
+            # 1) Stem-only mode (no data.csv) inside .../tbx11k/
+            recs_stem = collect_tbx11k_records_v2_2(tbx_dir)
+            by_stem = {Path(r["raw_path"]).name: r for r in recs_stem}
+            self.assertEqual(set(by_stem.keys()), {"h0001.png", "s0001.png", "tb0001.png"})
+            self.assertEqual(by_stem["h0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertFalse(by_stem["h0001.png"]["is_ptb_hard_negative"])
+            self.assertEqual(by_stem["s0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertTrue(by_stem["s0001.png"]["is_ptb_hard_negative"])
+            self.assertEqual(by_stem["tb0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+
+            # 2) Strict data.csv mode + unlabeled test/unknown exclusion
+            cv2.imwrite(str(tbx_dir / "tb_test.png"), _make_synth_cxr(seed=1199, size=64))
+            csv_path = tbx_dir / "data.csv"
+            with open(csv_path, "w", newline="", encoding="utf-8") as cf:
+                w = csv.writer(cf)
+                w.writerow(["fname", "target", "image_type", "tb_type", "source"])
+                w.writerow(["h0001.png", "no_tb", "healthy", "", "train"])
+                w.writerow(["s0001.png", "no_tb", "sick", "", "train"])
+                w.writerow(["tb0001.png", "tb", "tb", "active_tb", "train"])
+                w.writerow(["tb_test.png", "tb", "tb", "active_tb", "test"])
+                w.writerow(["unknown_1000.png", "", "", "", "test"])
+
+            recs_csv = collect_tbx11k_records_v2_2(tbx_dir)
+            by_csv = {Path(r["raw_path"]).name: r for r in recs_csv}
+            self.assertEqual(set(by_csv.keys()), {"h0001.png", "s0001.png", "tb0001.png"})
+            self.assertEqual(by_csv["h0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(by_csv["s0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertTrue(by_csv["s0001.png"]["is_ptb_hard_negative"])
+            self.assertEqual(by_csv["tb0001.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+
+            # 3) Rahman multi-hospital TB collector (immediate parent dir only)
+            rahman_root = root / "tuberculosis-tb-chest-xray-dataset" / "TB_Chest_Radiography_Database"
+            (rahman_root / "Tuberculosis").mkdir(parents=True)
+            (rahman_root / "Normal").mkdir(parents=True)
+            cv2.imwrite(str(rahman_root / "Tuberculosis" / "Tuberculosis-1.png"), _make_synth_cxr(seed=1201, size=64))
+            cv2.imwrite(str(rahman_root / "Normal" / "Normal-1.png"), _make_synth_cxr(seed=1202, size=64))
+            recs_rah = collect_rahman_tb_records_v2_3(root / "tuberculosis-tb-chest-xray-dataset")
+            by_rah = {r["raw_filename"]: r for r in recs_rah}
+            self.assertEqual(set(by_rah.keys()), {"Tuberculosis-1.png", "Normal-1.png"})
+            self.assertEqual(by_rah["Tuberculosis-1.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+            self.assertEqual(by_rah["Normal-1.png"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(by_rah["Tuberculosis-1.png"]["source"], "Rahman_TB_MultiHospital")
+
+    def test_13_nih14_infiltration_decoupled_from_active_tb(self) -> None:
+        """Verify NIH14 'Infiltration' sets TB_ACT_INFILTRATE = LABEL_UNANNOTATED (-9), never positive."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for idx in range(3):
+                cv2.imwrite(str(root / f"nih_{idx}.png"), _make_synth_cxr(seed=1300 + idx, size=64))
+            meta_p = root / "nih_meta.jsonl"
+            rows = [
+                {"local_path": str(root / "nih_0.png"), "patient_id": "10", "label_names": ["Infiltration"]},
+                {"local_path": str(root / "nih_1.png"), "patient_id": "11", "label_names": ["No Finding"]},
+                {
+                    "local_path": str(root / "nih_2.png"),
+                    "patient_id": "12",
+                    "label_names": ["Fibrosis", "Consolidation", "Mass", "Effusion"],
+                },
+            ]
+            meta_p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+            recs = collect_nih14_relabeled_v2_2(meta_p)
+            self.assertEqual(len(recs), 3)
+            self.assertEqual(recs[0]["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            self.assertEqual(recs[1]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(recs[2]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(recs[2]["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
+            self.assertEqual(recs[2]["targets"]["TB_ACT_CONSOLIDATION"], LABEL_POSITIVE)
+            self.assertEqual(recs[2]["targets"]["CA_MASS"], LABEL_POSITIVE)
+            self.assertEqual(recs[2]["targets"]["PLEURA_EFFUSION_RIGHT"], LABEL_UNCERTAIN)
+            self.assertTrue(recs[2]["is_ptb_hard_negative"])
+
+    def test_14_primary_triage_heads_force_platt_sanity_gate_and_tight_dedup(self) -> None:
+        """Verify Platt-only calibration on triage heads, fail-fast sanity gate, and pHash<=2 / corroborated dHash."""
+        # 1) Platt-only enforcement even with nonlinear calibration distortion
+        rng = np.random.default_rng(2027)
+        n = 400
+        n_cls = len(PATHOLOGY_LABELS)
+        val_logits = np.zeros((n, n_cls), dtype=np.float64)
+        val_targets = np.zeros((n, n_cls), dtype=np.int64)
+        for c in range(n_cls):
+            z = rng.normal(0.0, 1.5, size=n)
+            # Non-sigmoidal S-shaped step response where Isotonic could improve OOF ECE over linear Platt
+            p_true = np.where(z > 0.3, 0.9, np.where(z < -0.3, 0.05, 0.5))
+            val_logits[:, c] = z
+            val_targets[:, c] = rng.binomial(1, p_true)
+
+        cal = fit_per_class_platt_vs_isotonic(val_logits, val_targets, n_cv_folds=5, seed=42)
+        row_by_cls = {r["class"]: r for r in cal["report_rows"]}
+        for head in PARAMETRIC_ONLY_TRIAGE_HEADS:
+            idx = PATHOLOGY_LABELS.index(head)
+            self.assertEqual(cal["method_per_class"][idx], "platt")
+            self.assertEqual(row_by_cls[head]["selected_method"], "platt")
+            self.assertTrue(row_by_cls[head]["parametric_only_enforced"])
+
+        # 2) Fail-fast TBX11K sanity gate
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_3(
+                [{"source": "TBX11K", "patient_id": "tbx_h0001", "raw_path": "h0001.png", "targets": {"TB_ACT_INFILTRATE": 1}}]
+            )
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_3(
+                [{"source": "TBX11K", "patient_id": "tbx_s0001", "raw_path": "s0001.png", "targets": {"TB_ACT_INFILTRATE": 1}}]
+            )
+        too_high = [
+            {"source": "TBX11K", "patient_id": f"tbx_tb{i:04d}", "raw_path": f"tb{i:04d}.png", "targets": {"TB_ACT_INFILTRATE": 1}}
+            for i in range(10)
+        ] + [
+            {"source": "TBX11K", "patient_id": f"tbx_h{i:04d}", "raw_path": f"h{i:04d}.png", "targets": {"TB_ACT_INFILTRATE": 0}}
+            for i in range(15)
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_3(too_high)
+        too_low = [
+            {"source": "TBX11K", "patient_id": f"tbx_h{i:04d}", "raw_path": f"h{i:04d}.png", "targets": {"TB_ACT_INFILTRATE": 0}}
+            for i in range(25)
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_3(too_low)
+        healthy_mix = [
+            {"source": "TBX11K", "patient_id": f"tbx_tb{i:04d}", "raw_path": f"tb{i:04d}.png", "targets": {"TB_ACT_INFILTRATE": 1}}
+            for i in range(3)
+        ] + [
+            {"source": "TBX11K", "patient_id": f"tbx_h{i:04d}", "raw_path": f"h{i:04d}.png", "targets": {"TB_ACT_INFILTRATE": 0}}
+            for i in range(22)
+        ]
+        sane = validate_manifest_sanity_v2_3(healthy_mix)
+        self.assertTrue(sane["passed"])
+        self.assertAlmostEqual(sane["tbx11k_pos_rate"], 0.12, places=4)
+
+        # 3) Tightened perceptual dedup thresholds
+        vault = Tier1AndHoldoutExclusionVault()
+        self.assertEqual(vault.phash_hamming_thr, 2)
+        self.assertEqual(vault.phash_corroborated_thr, 4)
+        self.assertEqual(vault.dhash_hamming_thr, 12)
+        with tempfile.TemporaryDirectory() as tmp:
+            t_dir = Path(tmp)
+            t_img = t_dir / "ref.png"
+            cand_img = t_dir / "cand.png"
+            img_arr = _make_synth_cxr(seed=1450, size=128)
+            cv2.imwrite(str(t_img), img_arr)
+            cv2.imwrite(str(cand_img), _make_synth_cxr(seed=1451, size=128))
+            vault.add_image(t_img, tier="tier1_shenzhen_montgomery")
+            ref_ph = vault.entries[0]["phash"]
+            ref_dh = vault.entries[0]["dhash"]
+
+            def _flip_bits(val: int, count: int) -> int:
+                return val ^ ((1 << count) - 1)
+
+            ok_p2, info_p2 = vault.check_candidate(cand_img, sha256="0" * 64, phash=_flip_bits(ref_ph, 2), dhash=_flip_bits(ref_dh, 40))
+            self.assertFalse(ok_p2)
+            self.assertEqual(info_p2["reason"], "perceptual_phash64")
+
+            ok_cor, info_cor = vault.check_candidate(cand_img, sha256="0" * 64, phash=_flip_bits(ref_ph, 4), dhash=_flip_bits(ref_dh, 10))
+            self.assertFalse(ok_cor)
+            self.assertEqual(info_cor["reason"], "perceptual_phash64_dhash256")
+
+            ok_p4_far, _ = vault.check_candidate(cand_img, sha256="0" * 64, phash=_flip_bits(ref_ph, 4), dhash=_flip_bits(ref_dh, 40))
+            self.assertTrue(ok_p4_far)
+
+            ok_p6_far, _ = vault.check_candidate(cand_img, sha256="0" * 64, phash=_flip_bits(ref_ph, 6), dhash=_flip_bits(ref_dh, 40))
+            self.assertTrue(ok_p6_far)
+
+    def test_15_v2_3_colab_notebook_audit(self) -> None:
+        """Verify SPECTRA_v2_3_Train_Colab_Pro.ipynb is valid JSON, targets MyDrive/SPECTRA_v2_3, and uses public slugs."""
+        nb_path = V2_2_DIR / "SPECTRA_v2_3_Train_Colab_Pro.ipynb"
+        self.assertTrue(nb_path.is_file())
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
+        self.assertNotIn("kaggle competitions download", nb_text)
+        self.assertIn("MyDrive/SPECTRA_v2_3", nb_text)
+        self.assertIn("tawsifurrahman/tuberculosis-tb-chest-xray-dataset", nb_text)
+        self.assertIn("--rahman-tb-dir", nb_text)
+        self.assertIn("vbookshelf/pneumothorax-chest-xray-images-and-masks", nb_text)
+        self.assertIn("vbookshelf/tbx11k-simplified", nb_text)
+        self.assertIn("xhlulu/vinbigdata-chest-xray-resized-png-1024x1024", nb_text)
+        self.assertIn("zenodo.org/records/5548363", nb_text)
 
 
 if __name__ == "__main__":

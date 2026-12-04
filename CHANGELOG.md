@@ -2,6 +2,21 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.3.0-prep] — 2026-12-04 (Branch `v2.3-training`: Clean Multi-Hospital Pipeline & Colab Pro Notebook)
+
+> **Baseline Preservation:** Live `v2.1.1-prod` on Cloud Run (`main`, rev `spectrapkdkn-00024-g6q`) and `v2.2-training` (head `734fac5`) remain completely untouched.  
+> **Colab Target:** Isolated Google Drive folder `MyDrive/SPECTRA_v2_3/` via [`SPECTRA_v2_3_Train_Colab_Pro.ipynb`](deep-learning/spectra-lhi-v2_2/SPECTRA_v2_3_Train_Colab_Pro.ipynb).
+
+### Fixed / Added (Pre-Training Pipeline)
+- **Strict TBX11K CSV + Stem Parser (`dataset_builder_v2_2.py`):** Fixed `collect_tbx11k_records_v2_2` to inspect CSV columns (`fname`, `target`, `image_type`, `source`, `tb_type`) and `p.stem.lower()` prefixes (`tb*`, `h*`, `s*`) ONLY — never matching `"tb"` in parent folder paths (`.../tbx11k/`). Maps healthy `h*` -> `0`, sick non-TB `s*` -> `0` (`is_ptb_hard_negative=True`), active `tb*`/`target=="tb"` -> `1`, and skips unlabeled `test`/`unknown` splits.
+- **Multi-Hospital TB Support (`collect_rahman_tb_records_v2_3`, `--rahman-tb-dir`):** Added collector for `tawsifurrahman/tuberculosis-tb-chest-xray-dataset` (`Tuberculosis/` -> `1`, `Normal/` -> `0`), using `Tier1AndHoldoutExclusionVault` to strip Shenzhen/Montgomery overlaps while preserving Belarus/NIAID/RSNA positives.
+- **Decoupled NIH14 `"Infiltration"` (`collect_nih14_relabeled_v2_2`):** Sets `TB_ACT_INFILTRATE = LABEL_UNANNOTATED (-9)` on NIH14 `"Infiltration"` rows while keeping NIH14 `"No Finding"` and non-infiltrate pathologies (`Fibrosis`, `Consolidation`, `Nodule`, `Mass`, `Cardiomegaly`, `Emphysema`, `Effusion`) intact.
+- **Tightened Anti-Leakage Perceptual Dedup (`anti_leakage_dedup_v2_2.py`):** Tightened `Tier1AndHoldoutExclusionVault` from standalone `pHash64 <= 6` to exact `SHA-256` + `CHNCXR_`/`MCUCXR_` filename rules + `pHash64 <= 2` OR (`pHash64 <= 4` corroborated by `dHash256 <= 12`), preventing mass false pruning of normal PA CXRs while keeping `leaked_into_manifest == 0`.
+- **Banned Piecewise-Constant Isotonic on Primary Triage Heads (`calibrate_and_export_v2_2.py`):** Enforced smooth parametric Platt calibration (`PARAMETRIC_ONLY_TRIAGE_HEADS`) on `TB_ACT_INFILTRATE`, `CRIT_PNEUMOTHORAX`, `CA_SPN_NODULE`, `CA_MASS`, `TB_ACT_CONSOLIDATION`, and `TB_INACT_FIBROSIS`.
+- **Fail-Fast Manifest Sanity Gate & Regression Tests (`validate_manifest_sanity_v2_3`, `test_v2_2_pipeline.py`):** Raises `ValueError` if any `tbx_h*`/`tbx_s*` record has `TB_ACT_INFILTRATE == 1` or TBX11K positive rate falls outside `[0.02, 0.25]`, backed by regression tests `test_12`–`test_15`.
+
+---
+
 ## [v2.2.0-rc1] — 2026-12-03 (Round 3: Colab Pro Artifacts, 6-Head Suppression & Locked Tier-1 Gate)
 
 > **Colab Pro Training:** Epoch 23 best (`Val Macro AUROC 0.9088`, `PTB 0.9360`, `PTX 0.9513`, `SPN 0.7871`; `overall ECE10 0.00228`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  

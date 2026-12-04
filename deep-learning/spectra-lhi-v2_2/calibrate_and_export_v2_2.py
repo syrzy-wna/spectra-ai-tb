@@ -69,6 +69,18 @@ def _binary_nll_brier(probs: np.ndarray, y: np.ndarray) -> Tuple[float, float]:
     return nll, brier
 
 
+PARAMETRIC_ONLY_TRIAGE_HEADS = frozenset(
+    {
+        "TB_ACT_INFILTRATE",
+        "CRIT_PNEUMOTHORAX",
+        "CA_SPN_NODULE",
+        "CA_MASS",
+        "TB_ACT_CONSOLIDATION",
+        "TB_INACT_FIBROSIS",
+    }
+)
+
+
 def fit_per_class_platt_vs_isotonic(
     val_logits: np.ndarray,
     val_targets: np.ndarray,
@@ -114,6 +126,7 @@ def fit_per_class_platt_vs_isotonic(
                     "selected_method": "platt",
                     "selected_ece10": None,
                     "meets_ece_lt_0_05": None,
+                    "parametric_only_enforced": bool(lbl in PARAMETRIC_ONLY_TRIAGE_HEADS),
                     "platt_scale": 1.0,
                     "platt_bias": 0.0,
                 }
@@ -163,9 +176,14 @@ def fit_per_class_platt_vs_isotonic(
         iso_curves_x.append(x_knots)
         iso_curves_y.append(y_knots)
 
-        best_method = "isotonic" if ece_iso < ece_platt else "platt"
+        if lbl in PARAMETRIC_ONLY_TRIAGE_HEADS:
+            # Ban piecewise-constant Isotonic step functions on primary triage & safety heads
+            best_method = "platt"
+            best_ece = ece_platt
+        else:
+            best_method = "isotonic" if ece_iso < ece_platt else "platt"
+            best_ece = min(ece_iso, ece_platt)
         chosen_methods.append(best_method)
-        best_ece = min(ece_iso, ece_platt)
         if best_method == "isotonic":
             cal_probs[:, c] = np.interp(raw_probs_all[:, c], x_knots, y_knots)
         else:
@@ -189,6 +207,7 @@ def fit_per_class_platt_vs_isotonic(
                 "selected_method": best_method,
                 "selected_ece10": round(best_ece, 5),
                 "meets_ece_lt_0_05": bool(best_ece < ece_target),
+                "parametric_only_enforced": bool(lbl in PARAMETRIC_ONLY_TRIAGE_HEADS),
                 "platt_scale": round(a_full, 6),
                 "platt_bias": round(b_full, 6),
             }
