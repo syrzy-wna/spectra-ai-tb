@@ -50,12 +50,15 @@ from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (
 )
 from spectra_lhi_v2_2.colab_shard_packer_v2_2 import pack_manifest_into_sharded_tars, unpack_shards_to_ssd
 from spectra_lhi_v2_2.dataset_builder_v2_2 import (
+    V24_REQUIRED_ACTIVE_CLASSES,
     build_dataset_v2_2,
     collect_nih14_relabeled_v2_2,
     collect_rahman_tb_records_v2_3,
     collect_siim_acr_pneumothorax_v2_2,
     collect_tbx11k_records_v2_2,
+    collect_vindr_cxr_records_v2_2,
     validate_manifest_sanity_v2_3,
+    validate_manifest_sanity_v2_4,
 )
 from spectra_lhi_v2_2.losses_v2_2 import PerClassWeightedBCEAndFocalLoss, compute_v2_2_pos_weights
 from spectra_lhi_v2_2.model_v2_2 import (
@@ -526,6 +529,197 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         self.assertIn("xhlulu/vinbigdata-chest-xray-resized-png-1024x1024", nb_text)
         self.assertIn("zenodo.org/records/5548363", nb_text)
 
+    def test_16_v2_4_tbx11k_sick_variants_latent_tb_and_vindr_masking(self) -> None:
+        """Verify TBX11K s* variants become hard negatives, latent_tb maps to -9/fibrosis=1, and VinDr masks TB_ACT_INFILTRATE=-9."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tbx_dir = root / "tbx11k"
+            tbx_dir.mkdir(parents=True)
+            names = [
+                "h0001.png",
+                "s0001.png",
+                "s0002.png",
+                "s0003.png",
+                "s0004.png",
+                "s_test.png",
+                "tb0001.png",
+                "tb_lat01.png",
+            ]
+            for idx, nm in enumerate(names):
+                cv2.imwrite(str(tbx_dir / nm), _make_synth_cxr(seed=1600 + idx, size=64))
+
+            with open(tbx_dir / "data.csv", "w", newline="", encoding="utf-8") as cf:
+                w = csv.writer(cf)
+                w.writerow(["fname", "target", "image_type", "tb_type", "source"])
+                w.writerow(["h0001.png", "no_tb", "healthy", "", "train"])
+                w.writerow(["s0001.png", "no_tb", "sick_but_no_tb", "", "train"])
+                w.writerow(["s0002.png", "no_tb", "sick_no_tb", "", "train"])
+                w.writerow(["s0003.png", "no_tb", "other", "", "train"])
+                w.writerow(["s0004.png", "no_tb", "non-tb", "", "train"])
+                w.writerow(["s_test.png", "no_tb", "sick_but_no_tb", "", "test"])
+                w.writerow(["tb0001.png", "tb", "tb", "active_tb", "train"])
+                w.writerow(["tb_lat01.png", "tb", "tb", "latent_tb", "train"])
+
+            recs = collect_tbx11k_records_v2_2(tbx_dir)
+            by_name = {Path(r["raw_path"]).name: r for r in recs}
+            self.assertNotIn("s_test.png", by_name)
+            for sn in ("s0001.png", "s0002.png", "s0003.png", "s0004.png"):
+                self.assertIn(sn, by_name)
+                self.assertEqual(by_name[sn]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+                self.assertTrue(by_name[sn]["is_ptb_hard_negative"])
+
+            lat = by_name["tb_lat01.png"]
+            self.assertEqual(lat["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            self.assertEqual(lat["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
+            self.assertFalse(lat["is_ptb_hard_negative"])
+
+            # VinDr collector: must mask TB_ACT_INFILTRATE=-9 on ALL rows & reject train_meta.csv
+            vindr_dir = root / "vindr"
+            (vindr_dir / "train").mkdir(parents=True)
+            for idx in range(3):
+                cv2.imwrite(str(vindr_dir / "train" / f"v_{idx}.png"), _make_synth_cxr(seed=1700 + idx, size=64))
+            vindr_csv = vindr_dir / "train.csv"
+            with open(vindr_csv, "w", newline="", encoding="utf-8") as vf:
+                vw = csv.writer(vf)
+                vw.writerow(["image_id", "class_name", "x_min", "y_min", "x_max", "y_max"])
+                vw.writerow(["v_0", "No finding", "", "", "", ""])
+                vw.writerow(["v_1", "Infiltration", "10", "10", "40", "40"])
+                vw.writerow(["v_1", "Consolidation", "12", "12", "45", "45"])
+                vw.writerow(["v_2", "Pulmonary fibrosis", "5", "5", "30", "30"])
+                vw.writerow(["v_2", "Nodule/Mass", "20", "20", "35", "35"])
+                vw.writerow(["v_2", "Pleural effusion", "5", "40", "25", "60"])
+                vw.writerow(["v_2", "ILD", "10", "10", "50", "50"])
+
+            v_recs = collect_vindr_cxr_records_v2_2(vindr_csv, vindr_dir / "train")
+            self.assertEqual(len(v_recs), 3)
+            for vr in v_recs:
+                self.assertEqual(vr["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            v_map = {r["patient_id"]: r for r in v_recs}
+            self.assertEqual(v_map["vindr_v_1"]["targets"]["TB_ACT_CONSOLIDATION"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["CA_SPN_NODULE"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["PLEURA_EFFUSION_RIGHT"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["ILD_RETICULAR"], LABEL_POSITIVE)
+
+            meta_csv = vindr_dir / "train_meta.csv"
+            meta_csv.write_text("image_id,dim0,dim1\nv_0,1024,1024\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect_vindr_cxr_records_v2_2(meta_csv, vindr_dir / "train")
+
+    def test_17_v2_4_sanity_gate_regularization_dropout_and_scanner_aug(self) -> None:
+        """Verify validate_manifest_sanity_v2_4 gates, TB label smoothing, dropout checkpoint compat, and aug bounds."""
+        def _mk_rec(src: str, pid: str, split: str, pos_classes: Sequence[str] = (), neg_tb: bool = False):
+            t = {lbl: LABEL_UNANNOTATED for lbl in PATHOLOGY_LABELS}
+            if src == "TBX11K":
+                t["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE if neg_tb else LABEL_UNANNOTATED
+            for c in pos_classes:
+                t[c] = LABEL_POSITIVE
+            return {"source": src, "patient_id": pid, "raw_path": f"{pid}.png", "split": split, "targets": t}
+
+        good_records = []
+        # 2 TB+ and 12 s* and 4 h* in train/val => 2/18 = 11.1% inside [0.04, 0.20]
+        good_records.append(_mk_rec("TBX11K", "tbx_tb001", "train", ("TB_ACT_INFILTRATE",)))
+        good_records.append(_mk_rec("TBX11K", "tbx_tb002", "val", ("TB_ACT_INFILTRATE",)))
+        for i in range(10):
+            good_records.append(_mk_rec("TBX11K", f"tbx_s{i:03d}", "train" if i < 7 else "val", neg_tb=True))
+        for i in range(6):
+            good_records.append(_mk_rec("TBX11K", f"tbx_h{i:03d}", "train" if i < 4 else "val", neg_tb=True))
+
+        non_tb_active = [c for c in V24_REQUIRED_ACTIVE_CLASSES if c != "TB_ACT_INFILTRATE"]
+        for i in range(4):
+            good_records.append(_mk_rec("VinDr_CXR", f"vd_{i}", "train" if i < 3 else "val", non_tb_active))
+        good_records.append(_mk_rec("NIH_ChestXray14_Relabeled", "nih_0", "train", ("AIR_HYPERINFLATION",)))
+        good_records.append(_mk_rec("SIIM_ACR_Pneumothorax", "siim_0", "val", ("CRIT_PNEUMOTHORAX",)))
+
+        rep = validate_manifest_sanity_v2_4(
+            good_records,
+            dedup_report={"passed": True, "leaked_into_manifest": 0},
+            min_tbx_sick_non_tb=10,
+            min_train_pos_per_active_class=1,
+            min_val_pos_per_active_class=1,
+        )
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["tbx_sick_non_tb"], 10)
+        self.assertEqual(rep["rahman_tb_count"], 0)
+        self.assertEqual(rep["non_tb_source_infiltrate_violations"], 0)
+
+        # Default min_tbx_sick_non_tb=2000 must fail when s* == 10 (or s* == 0)
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(
+                good_records,
+                dedup_report={"passed": True, "leaked_into_manifest": 0},
+                min_train_pos_per_active_class=1,
+                min_val_pos_per_active_class=1,
+            )
+
+        # Fail on VinDr or NIH14 injecting TB_ACT_INFILTRATE=0
+        bad_vindr = list(good_records) + [
+            {"source": "VinDr_CXR", "patient_id": "bad_v", "raw_path": "bad_v.png", "split": "train", "targets": {"TB_ACT_INFILTRATE": 0}}
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_vindr, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        bad_nih = list(good_records) + [
+            {"source": "NIH_ChestXray14_Relabeled", "patient_id": "bad_n", "raw_path": "bad_n.png", "split": "val", "targets": {"TB_ACT_INFILTRATE": 0}}
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_nih, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        # Fail on Rahman present
+        bad_rah = list(good_records) + [_mk_rec("Rahman_TB_MultiHospital", "r_0", "train", ("TB_ACT_INFILTRATE",))]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_rah, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        # Loss smoothing + max_w <= 8.0 check
+        y_mat = np.full((20, len(PATHOLOGY_LABELS)), LABEL_UNANNOTATED, dtype=np.int64)
+        y_mat[:, 0] = 0
+        y_mat[0, 0] = 1
+        pw = compute_v2_2_pos_weights(y_mat, max_w=8.0)
+        self.assertLessEqual(float(pw.max()), 8.0)
+        crit = PerClassWeightedBCEAndFocalLoss(pos_weight=pw, tb_label_smoothing=0.05)
+        logits = torch.zeros((2, len(PATHOLOGY_LABELS)), dtype=torch.float32)
+        t_batch = torch.full((2, len(PATHOLOGY_LABELS)), LABEL_UNANNOTATED, dtype=torch.int64)
+        t_batch[0, 0] = 1
+        t_batch[1, 0] = 0
+        loss_out = crit(logits, t_batch)
+        self.assertTrue(torch.isfinite(loss_out["total_loss"]))
+
+        # Dropout=0.2 state_dict exact compatibility with dropout=0.0
+        m0 = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False, dropout=0.0).eval()
+        m2 = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False, dropout=0.2).eval()
+        m2.load_state_dict(m0.state_dict(), strict=True)
+        x_in = torch.randn(1, 3, 128, 128)
+        with torch.no_grad():
+            self.assertLess(float((m0(x_in)["pathology_logits"] - m2(x_in)["pathology_logits"]).abs().max()), 1e-6)
+
+        # Scanner-domain augmentor stays strictly within [0, 1]
+        aug = RadiologyAugmentorV22(gamma_prob=1.0, noise_prob=1.0, clahe_prob=1.0, max_crop_frac=0.10, seed=11)
+        chw = np.clip(np.random.default_rng(5).uniform(0.05, 0.95, size=(3, 64, 64)).astype(np.float32), 0.0, 1.0)
+        y_vec = np.zeros(len(PATHOLOGY_LABELS), dtype=np.int64)
+        out_chw, _, _, _, _ = aug(chw, y_vec)
+        self.assertGreaterEqual(float(out_chw.min()), 0.0)
+        self.assertLessEqual(float(out_chw.max()), 1.0)
+
+    def test_18_v2_4_colab_notebook_audit(self) -> None:
+        """Verify SPECTRA_v2_4_Train_Colab_Pro.ipynb excludes Rahman, validates class_name, and enforces v2.4 gates."""
+        nb_path = V2_2_DIR / "SPECTRA_v2_4_Train_Colab_Pro.ipynb"
+        self.assertTrue(nb_path.is_file())
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
+        self.assertNotIn("tawsifurrahman/tuberculosis-tb-chest-xray-dataset", nb_text)
+        self.assertNotIn("--rahman-tb-dir", nb_text)
+        self.assertNotIn("kaggle competitions download", nb_text)
+        self.assertIn("MyDrive/SPECTRA_v2_4", nb_text)
+        self.assertIn("artifacts_v2_4", nb_text)
+        self.assertIn("v2.4-training", nb_text)
+        self.assertIn("KAGGLE_API_TOKEN", nb_text)
+        self.assertIn("class_name", nb_text)
+        self.assertIn("--sanity-mode", nb_text)
+        self.assertIn("validate_manifest_sanity_v2_4", nb_text)
+        self.assertIn("dropout=0.2", nb_text)
+        self.assertIn("tb_label_smoothing=0.05", nb_text)
+        self.assertIn("PARAMETRIC_ONLY_TRIAGE_HEADS", nb_text)
+
     def test_11_v2_2_suppresses_all_6_uncalibrated_heads_in_runtime_safety_and_pdf(self) -> None:
         """Verify the 6 uncalibrated v2.2 heads are strictly suppressed in policy, runtime, safety rules, and PDF HTML."""
         import report_generator as rg
@@ -681,7 +875,7 @@ class TestSpectraV22Pipeline(unittest.TestCase):
             self.assertEqual(by_rah["Tuberculosis-1.png"]["source"], "Rahman_TB_MultiHospital")
 
     def test_13_nih14_infiltration_decoupled_from_active_tb(self) -> None:
-        """Verify NIH14 'Infiltration' sets TB_ACT_INFILTRATE = LABEL_UNANNOTATED (-9), never positive."""
+        """Verify ALL NIH14 rows set TB_ACT_INFILTRATE = LABEL_UNANNOTATED (-9) while keeping non-TB heads intact."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for idx in range(3):
@@ -701,13 +895,13 @@ class TestSpectraV22Pipeline(unittest.TestCase):
             recs = collect_nih14_relabeled_v2_2(meta_p)
             self.assertEqual(len(recs), 3)
             self.assertEqual(recs[0]["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
-            self.assertEqual(recs[1]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
-            self.assertEqual(recs[2]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(recs[1]["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            self.assertEqual(recs[2]["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
             self.assertEqual(recs[2]["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
             self.assertEqual(recs[2]["targets"]["TB_ACT_CONSOLIDATION"], LABEL_POSITIVE)
             self.assertEqual(recs[2]["targets"]["CA_MASS"], LABEL_POSITIVE)
             self.assertEqual(recs[2]["targets"]["PLEURA_EFFUSION_RIGHT"], LABEL_UNCERTAIN)
-            self.assertTrue(recs[2]["is_ptb_hard_negative"])
+            self.assertFalse(recs[2]["is_ptb_hard_negative"])
 
     def test_14_primary_triage_heads_force_platt_sanity_gate_and_tight_dedup(self) -> None:
         """Verify Platt-only calibration on triage heads, fail-fast sanity gate, and pHash<=2 / corroborated dHash."""
@@ -814,6 +1008,197 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         self.assertIn("vbookshelf/tbx11k-simplified", nb_text)
         self.assertIn("xhlulu/vinbigdata-chest-xray-resized-png-1024x1024", nb_text)
         self.assertIn("zenodo.org/records/5548363", nb_text)
+
+    def test_16_v2_4_tbx11k_sick_variants_latent_tb_and_vindr_masking(self) -> None:
+        """Verify TBX11K s* variants become hard negatives, latent_tb maps to -9/fibrosis=1, and VinDr masks TB_ACT_INFILTRATE=-9."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tbx_dir = root / "tbx11k"
+            tbx_dir.mkdir(parents=True)
+            names = [
+                "h0001.png",
+                "s0001.png",
+                "s0002.png",
+                "s0003.png",
+                "s0004.png",
+                "s_test.png",
+                "tb0001.png",
+                "tb_lat01.png",
+            ]
+            for idx, nm in enumerate(names):
+                cv2.imwrite(str(tbx_dir / nm), _make_synth_cxr(seed=1600 + idx, size=64))
+
+            with open(tbx_dir / "data.csv", "w", newline="", encoding="utf-8") as cf:
+                w = csv.writer(cf)
+                w.writerow(["fname", "target", "image_type", "tb_type", "source"])
+                w.writerow(["h0001.png", "no_tb", "healthy", "", "train"])
+                w.writerow(["s0001.png", "no_tb", "sick_but_no_tb", "", "train"])
+                w.writerow(["s0002.png", "no_tb", "sick_no_tb", "", "train"])
+                w.writerow(["s0003.png", "no_tb", "other", "", "train"])
+                w.writerow(["s0004.png", "no_tb", "non-tb", "", "train"])
+                w.writerow(["s_test.png", "no_tb", "sick_but_no_tb", "", "test"])
+                w.writerow(["tb0001.png", "tb", "tb", "active_tb", "train"])
+                w.writerow(["tb_lat01.png", "tb", "tb", "latent_tb", "train"])
+
+            recs = collect_tbx11k_records_v2_2(tbx_dir)
+            by_name = {Path(r["raw_path"]).name: r for r in recs}
+            self.assertNotIn("s_test.png", by_name)
+            for sn in ("s0001.png", "s0002.png", "s0003.png", "s0004.png"):
+                self.assertIn(sn, by_name)
+                self.assertEqual(by_name[sn]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+                self.assertTrue(by_name[sn]["is_ptb_hard_negative"])
+
+            lat = by_name["tb_lat01.png"]
+            self.assertEqual(lat["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            self.assertEqual(lat["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
+            self.assertFalse(lat["is_ptb_hard_negative"])
+
+            # VinDr collector: must mask TB_ACT_INFILTRATE=-9 on ALL rows & reject train_meta.csv
+            vindr_dir = root / "vindr"
+            (vindr_dir / "train").mkdir(parents=True)
+            for idx in range(3):
+                cv2.imwrite(str(vindr_dir / "train" / f"v_{idx}.png"), _make_synth_cxr(seed=1700 + idx, size=64))
+            vindr_csv = vindr_dir / "train.csv"
+            with open(vindr_csv, "w", newline="", encoding="utf-8") as vf:
+                vw = csv.writer(vf)
+                vw.writerow(["image_id", "class_name", "x_min", "y_min", "x_max", "y_max"])
+                vw.writerow(["v_0", "No finding", "", "", "", ""])
+                vw.writerow(["v_1", "Infiltration", "10", "10", "40", "40"])
+                vw.writerow(["v_1", "Consolidation", "12", "12", "45", "45"])
+                vw.writerow(["v_2", "Pulmonary fibrosis", "5", "5", "30", "30"])
+                vw.writerow(["v_2", "Nodule/Mass", "20", "20", "35", "35"])
+                vw.writerow(["v_2", "Pleural effusion", "5", "40", "25", "60"])
+                vw.writerow(["v_2", "ILD", "10", "10", "50", "50"])
+
+            v_recs = collect_vindr_cxr_records_v2_2(vindr_csv, vindr_dir / "train")
+            self.assertEqual(len(v_recs), 3)
+            for vr in v_recs:
+                self.assertEqual(vr["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            v_map = {r["patient_id"]: r for r in v_recs}
+            self.assertEqual(v_map["vindr_v_1"]["targets"]["TB_ACT_CONSOLIDATION"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["TB_INACT_FIBROSIS"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["CA_SPN_NODULE"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["PLEURA_EFFUSION_RIGHT"], LABEL_POSITIVE)
+            self.assertEqual(v_map["vindr_v_2"]["targets"]["ILD_RETICULAR"], LABEL_POSITIVE)
+
+            meta_csv = vindr_dir / "train_meta.csv"
+            meta_csv.write_text("image_id,dim0,dim1\nv_0,1024,1024\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                collect_vindr_cxr_records_v2_2(meta_csv, vindr_dir / "train")
+
+    def test_17_v2_4_sanity_gate_regularization_dropout_and_scanner_aug(self) -> None:
+        """Verify validate_manifest_sanity_v2_4 gates, TB label smoothing, dropout checkpoint compat, and aug bounds."""
+        def _mk_rec(src: str, pid: str, split: str, pos_classes: Sequence[str] = (), neg_tb: bool = False):
+            t = {lbl: LABEL_UNANNOTATED for lbl in PATHOLOGY_LABELS}
+            if src == "TBX11K":
+                t["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE if neg_tb else LABEL_UNANNOTATED
+            for c in pos_classes:
+                t[c] = LABEL_POSITIVE
+            return {"source": src, "patient_id": pid, "raw_path": f"{pid}.png", "split": split, "targets": t}
+
+        good_records = []
+        # 2 TB+ and 12 s* and 4 h* in train/val => 2/18 = 11.1% inside [0.04, 0.20]
+        good_records.append(_mk_rec("TBX11K", "tbx_tb001", "train", ("TB_ACT_INFILTRATE",)))
+        good_records.append(_mk_rec("TBX11K", "tbx_tb002", "val", ("TB_ACT_INFILTRATE",)))
+        for i in range(10):
+            good_records.append(_mk_rec("TBX11K", f"tbx_s{i:03d}", "train" if i < 7 else "val", neg_tb=True))
+        for i in range(6):
+            good_records.append(_mk_rec("TBX11K", f"tbx_h{i:03d}", "train" if i < 4 else "val", neg_tb=True))
+
+        non_tb_active = [c for c in V24_REQUIRED_ACTIVE_CLASSES if c != "TB_ACT_INFILTRATE"]
+        for i in range(4):
+            good_records.append(_mk_rec("VinDr_CXR", f"vd_{i}", "train" if i < 3 else "val", non_tb_active))
+        good_records.append(_mk_rec("NIH_ChestXray14_Relabeled", "nih_0", "train", ("AIR_HYPERINFLATION",)))
+        good_records.append(_mk_rec("SIIM_ACR_Pneumothorax", "siim_0", "val", ("CRIT_PNEUMOTHORAX",)))
+
+        rep = validate_manifest_sanity_v2_4(
+            good_records,
+            dedup_report={"passed": True, "leaked_into_manifest": 0},
+            min_tbx_sick_non_tb=10,
+            min_train_pos_per_active_class=1,
+            min_val_pos_per_active_class=1,
+        )
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["tbx_sick_non_tb"], 10)
+        self.assertEqual(rep["rahman_tb_count"], 0)
+        self.assertEqual(rep["non_tb_source_infiltrate_violations"], 0)
+
+        # Default min_tbx_sick_non_tb=2000 must fail when s* == 10 (or s* == 0)
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(
+                good_records,
+                dedup_report={"passed": True, "leaked_into_manifest": 0},
+                min_train_pos_per_active_class=1,
+                min_val_pos_per_active_class=1,
+            )
+
+        # Fail on VinDr or NIH14 injecting TB_ACT_INFILTRATE=0
+        bad_vindr = list(good_records) + [
+            {"source": "VinDr_CXR", "patient_id": "bad_v", "raw_path": "bad_v.png", "split": "train", "targets": {"TB_ACT_INFILTRATE": 0}}
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_vindr, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        bad_nih = list(good_records) + [
+            {"source": "NIH_ChestXray14_Relabeled", "patient_id": "bad_n", "raw_path": "bad_n.png", "split": "val", "targets": {"TB_ACT_INFILTRATE": 0}}
+        ]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_nih, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        # Fail on Rahman present
+        bad_rah = list(good_records) + [_mk_rec("Rahman_TB_MultiHospital", "r_0", "train", ("TB_ACT_INFILTRATE",))]
+        with self.assertRaises(ValueError):
+            validate_manifest_sanity_v2_4(bad_rah, min_tbx_sick_non_tb=10, min_train_pos_per_active_class=1, min_val_pos_per_active_class=1)
+
+        # Loss smoothing + max_w <= 8.0 check
+        y_mat = np.full((20, len(PATHOLOGY_LABELS)), LABEL_UNANNOTATED, dtype=np.int64)
+        y_mat[:, 0] = 0
+        y_mat[0, 0] = 1
+        pw = compute_v2_2_pos_weights(y_mat, max_w=8.0)
+        self.assertLessEqual(float(pw.max()), 8.0)
+        crit = PerClassWeightedBCEAndFocalLoss(pos_weight=pw, tb_label_smoothing=0.05)
+        logits = torch.zeros((2, len(PATHOLOGY_LABELS)), dtype=torch.float32)
+        t_batch = torch.full((2, len(PATHOLOGY_LABELS)), LABEL_UNANNOTATED, dtype=torch.int64)
+        t_batch[0, 0] = 1
+        t_batch[1, 0] = 0
+        loss_out = crit(logits, t_batch)
+        self.assertTrue(torch.isfinite(loss_out["total_loss"]))
+
+        # Dropout=0.2 state_dict exact compatibility with dropout=0.0
+        m0 = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False, dropout=0.0).eval()
+        m2 = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False, dropout=0.2).eval()
+        m2.load_state_dict(m0.state_dict(), strict=True)
+        x_in = torch.randn(1, 3, 128, 128)
+        with torch.no_grad():
+            self.assertLess(float((m0(x_in)["pathology_logits"] - m2(x_in)["pathology_logits"]).abs().max()), 1e-6)
+
+        # Scanner-domain augmentor stays strictly within [0, 1]
+        aug = RadiologyAugmentorV22(gamma_prob=1.0, noise_prob=1.0, clahe_prob=1.0, max_crop_frac=0.10, seed=11)
+        chw = np.clip(np.random.default_rng(5).uniform(0.05, 0.95, size=(3, 64, 64)).astype(np.float32), 0.0, 1.0)
+        y_vec = np.zeros(len(PATHOLOGY_LABELS), dtype=np.int64)
+        out_chw, _, _, _, _ = aug(chw, y_vec)
+        self.assertGreaterEqual(float(out_chw.min()), 0.0)
+        self.assertLessEqual(float(out_chw.max()), 1.0)
+
+    def test_18_v2_4_colab_notebook_audit(self) -> None:
+        """Verify SPECTRA_v2_4_Train_Colab_Pro.ipynb excludes Rahman, validates class_name, and enforces v2.4 gates."""
+        nb_path = V2_2_DIR / "SPECTRA_v2_4_Train_Colab_Pro.ipynb"
+        self.assertTrue(nb_path.is_file())
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
+        self.assertNotIn("tawsifurrahman/tuberculosis-tb-chest-xray-dataset", nb_text)
+        self.assertNotIn("--rahman-tb-dir", nb_text)
+        self.assertNotIn("kaggle competitions download", nb_text)
+        self.assertIn("MyDrive/SPECTRA_v2_4", nb_text)
+        self.assertIn("artifacts_v2_4", nb_text)
+        self.assertIn("v2.4-training", nb_text)
+        self.assertIn("KAGGLE_API_TOKEN", nb_text)
+        self.assertIn("class_name", nb_text)
+        self.assertIn("--sanity-mode", nb_text)
+        self.assertIn("validate_manifest_sanity_v2_4", nb_text)
+        self.assertIn("dropout=0.2", nb_text)
+        self.assertIn("tb_label_smoothing=0.05", nb_text)
+        self.assertIn("PARAMETRIC_ONLY_TRIAGE_HEADS", nb_text)
 
 
 if __name__ == "__main__":

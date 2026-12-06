@@ -177,8 +177,14 @@ def train_v2_2(
     resume: bool = True,
     seed: int = 42,
     num_workers: int = 2,
+    dropout: float = 0.0,
+    tb_label_smoothing: float = 0.0,
+    max_pos_weight: float = 8.0,
+    enable_tf32: bool = True,
+    enable_cudnn_benchmark: bool = True,
+    version_tag: str = "v2.4",
 ) -> Dict[str, Any]:
-    """Full v2.2 GPU training loop with per-epoch Drive/GCS persistence (`last.pt`, `best.pt`, `experiment_log.json`)."""
+    """Full v2.2+ GPU training loop with per-epoch Drive/GCS persistence (`last.pt`, `best.pt`, `experiment_log.json`)."""
     output_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
@@ -186,6 +192,13 @@ def train_v2_2(
 
     hw = _resolve_runtime_hardware(device="auto")
     dev = torch.device(hw["device"])
+    if dev.type == "cuda":
+        if enable_tf32:
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.set_float32_matmul_precision("high")
+        if enable_cudnn_benchmark:
+            torch.backends.cudnn.benchmark = True
     amp_enabled = bool(hw["amp_enabled"])
     amp_dtype = hw["amp_dtype"]
     scaler = torch.amp.GradScaler("cuda", enabled=bool(hw["use_grad_scaler"]))
@@ -196,6 +209,7 @@ def train_v2_2(
         raise ValueError(f"Empty splits in {manifest_jsonl}: train={len(train_ds)}, val={len(val_ds)}")
 
     sampler = build_v2_2_train_sampler(train_ds.records)
+    loader_kw: Dict[str, Any] = {"persistent_workers": True} if int(num_workers) > 0 else {}
     train_loader = DataLoader(
         train_ds,
         batch_size=min(batch_size, len(train_ds)),
@@ -203,6 +217,7 @@ def train_v2_2(
         num_workers=num_workers,
         pin_memory=(dev.type == "cuda"),
         worker_init_fn=_worker_init_fn,
+        **loader_kw,
     )
     val_loader = DataLoader(
         val_ds,
@@ -211,6 +226,7 @@ def train_v2_2(
         num_workers=num_workers,
         pin_memory=(dev.type == "cuda"),
         worker_init_fn=_worker_init_fn,
+        **loader_kw,
     )
 
     model = SpectraLHIV22Net(
@@ -218,10 +234,14 @@ def train_v2_2(
         pretrained=pretrained,
         use_fpn_multiscale=use_fpn_multiscale,
         grad_checkpointing=(image_size >= 768),
+        dropout=dropout,
     ).to(dev)
 
-    pos_w = compute_v2_2_pos_weights(train_ds.target_matrix())
-    criterion = PerClassWeightedBCEAndFocalLoss(pos_weight=pos_w).to(dev)
+    pos_w = compute_v2_2_pos_weights(train_ds.target_matrix(), max_w=max_pos_weight)
+    criterion = PerClassWeightedBCEAndFocalLoss(
+        pos_weight=pos_w,
+        tb_label_smoothing=tb_label_smoothing,
+    ).to(dev)
 
     last_ckpt_path = output_dir / "last.pt"
     best_ckpt_path = output_dir / "best.pt"
@@ -261,10 +281,13 @@ def train_v2_2(
         print(f"[RESUME] Loaded {last_ckpt_path} — resuming from epoch {start_epoch}/{epochs} (best_macro={best_val_macro:.4f})")
 
     config_snapshot = {
-        "version": "v2.2",
+        "version": str(version_tag),
         "backbone_name": backbone_name,
         "image_size": int(image_size),
         "use_fpn_multiscale": bool(use_fpn_multiscale),
+        "dropout": float(dropout),
+        "tb_label_smoothing": float(tb_label_smoothing),
+        "max_pos_weight": float(max_pos_weight),
         "epochs": int(epochs),
         "warmup_epochs": int(warmup_epochs),
         "batch_size": int(batch_size),
@@ -418,6 +441,10 @@ def _cli() -> None:
     p.add_argument("--lr-backbone", type=float, default=1e-5)
     p.add_argument("--no-resume", action="store_true")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--tb-label-smoothing", type=float, default=0.0)
+    p.add_argument("--max-pos-weight", type=float, default=8.0)
+    p.add_argument("--version-tag", type=str, default="v2.4")
     args = p.parse_args()
 
     train_v2_2(
@@ -434,6 +461,10 @@ def _cli() -> None:
         lr_backbone=args.lr_backbone,
         resume=(not args.no_resume),
         seed=args.seed,
+        dropout=args.dropout,
+        tb_label_smoothing=args.tb_label_smoothing,
+        max_pos_weight=args.max_pos_weight,
+        version_tag=args.version_tag,
     )
 
 

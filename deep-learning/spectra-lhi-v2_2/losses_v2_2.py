@@ -20,7 +20,7 @@ from . import DIFFICULT_FOCAL_CLASSES
 def compute_v2_2_pos_weights(
     targets: np.ndarray,
     min_w: float = 1.0,
-    max_w: float = 10.0,
+    max_w: float = 8.0,
 ) -> torch.Tensor:
     """Compute bounded per-class positive weights `sqrt(N_neg / N_pos)` clipped to `[min_w, max_w]`."""
     arr = np.asarray(targets)
@@ -52,11 +52,16 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
         focal_gamma: float = 2.0,
         ptb_hard_neg_weight: float = 2.0,
         anatomy_loss_weight: float = 0.25,
+        tb_label_smoothing: float = 0.0,
     ) -> None:
         super().__init__()
         self.focal_gamma = float(focal_gamma)
         self.ptb_hard_neg_weight = float(ptb_hard_neg_weight)
         self.anatomy_loss_weight = float(anatomy_loss_weight)
+        eps = float(tb_label_smoothing)
+        if eps < 0.0 or eps >= 0.5:
+            raise ValueError(f"tb_label_smoothing must be in [0.0, 0.5), got {eps}")
+        self.tb_label_smoothing = eps
 
         if pos_weight is not None:
             self.register_buffer("pos_weight", torch.as_tensor(pos_weight, dtype=torch.float32).clone())
@@ -82,15 +87,21 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
         rt_f = pathology_targets.float()
 
         valid_mask = torch.isfinite(rt_f) & ((rt_f == float(LABEL_POSITIVE)) | (rt_f == float(LABEL_NEGATIVE)))
-        y = torch.where(rt_f == float(LABEL_POSITIVE), torch.ones_like(rt_f), torch.zeros_like(rt_f))
+        y_hard = torch.where(rt_f == float(LABEL_POSITIVE), torch.ones_like(rt_f), torch.zeros_like(rt_f))
+        if self.tb_label_smoothing > 0.0:
+            y_bce = y_hard.clone()
+            eps = self.tb_label_smoothing
+            y_bce[:, self.tb_inf_idx] = y_hard[:, self.tb_inf_idx] * (1.0 - eps) + 0.5 * eps
+        else:
+            y_bce = y_hard
 
-        bce = F.binary_cross_entropy_with_logits(logits_f, y, reduction="none")
+        bce = F.binary_cross_entropy_with_logits(logits_f, y_bce, reduction="none")
         pw = self.pos_weight.to(device=logits_f.device, dtype=logits_f.dtype).view(1, -1)
-        pos_mult = torch.where(y > 0.5, pw, torch.ones_like(pw))
+        pos_mult = torch.where(y_hard > 0.5, pw, torch.ones_like(pw))
 
         # Apply Focal modulation (1 - pt)^gamma strictly on difficult classes (Pneumothorax & SPN)
         probs = torch.sigmoid(logits_f).clamp(min=1e-6, max=1.0 - 1e-6)
-        pt = torch.where(y > 0.5, probs, 1.0 - probs)
+        pt = torch.where(y_hard > 0.5, probs, 1.0 - probs)
         focal_mod = torch.pow((1.0 - pt).clamp(min=0.0, max=1.0), self.focal_gamma)
         use_focal = self.focal_mask.to(device=logits_f.device).view(1, -1)
         mod = torch.where(use_focal, focal_mod, torch.ones_like(focal_mod))

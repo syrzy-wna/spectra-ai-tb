@@ -2,6 +2,19 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.4.0-prep] — 2026-12-06 (Branch `v2.4-training`: Forensic Anti-Shortcut Remediation & Colab Pro Pipeline)
+
+> **Baseline Preservation:** Live `v2.1.1-prod` (`main`, rev `spectrapkdkn-00024-g6q`), `v2.2-training` (`734fac5`), and `v2.3-training` (`c4f7207`) remain completely untouched.  
+> **Colab Target:** Isolated Google Drive folder `MyDrive/SPECTRA_v2_4/` via [`SPECTRA_v2_4_Train_Colab_Pro.ipynb`](deep-learning/spectra-lhi-v2_2/SPECTRA_v2_4_Train_Colab_Pro.ipynb).
+
+### Fixed / Added (Pre-Training Pipeline)
+- **Restored TBX11K Sick Non-TB (`s*`) Hard Negatives & Fixed Latent TB Contradiction (`dataset_builder_v2_2.py`):** Normalized `image_type` matching (`sick`, `sick_but_no_tb`, `sick_no_tb`, `non_tb`, `other`) without gating `is_stem_sick` behind an empty CSV string, recovering ~3,800 same-hospital sick non-TB hard negatives (`TB_ACT_INFILTRATE=0, is_ptb_hard_negative=True`). Remapped `latent_tb` / `inactive` TB rows to `TB_ACT_INFILTRATE=LABEL_UNANNOTATED (-9)` + `TB_INACT_FIBROSIS=1`.
+- **Eliminated Cross-Hospital & Intra-Dataset Shortcut Supervision (`dataset_builder_v2_2.py`):** Excluded `Rahman_TB_MultiHospital` (`0.9999` intra-dataset shortcutting) from default `v2.4` builds, rejected `train_meta.csv` by requiring `class_name` + `image_id` on VinDr CSVs, and masked `TB_ACT_INFILTRATE = -9` across ALL `VinDr_CXR` and `NIH_ChestXray14_Relabeled` rows while keeping all other pathology heads active.
+- **Regularization, Optional Dropout & Scanner-Domain Augmentation (`losses_v2_2.py`, `model_v2_2.py`, `augment_v2_2.py`, `train_v2_2.py`):** Added `TB_ACT_INFILTRATE` label smoothing (`0.05`), lowered default `pos_weight` cap (`<= 8.0`), added backward-compatible `dropout=0.2` (`SpectraLHIV22Net`), and strengthened scanner randomization (gamma jitter `0.75–1.35`, CLAHE `0.45`, crop `0.90–1.00`, mild Gaussian noise).
+- **Fail-Fast `validate_manifest_sanity_v2_4` Gate & Regression Tests (`test_v2_2_pipeline.py`):** Enforces `tbx_sick_non_tb >= 2000`, `tbx_hs_positive_violations == 0`, `tbx11k_pos_rate` in `[0.04, 0.20]`, `0` non-TB source `TB_ACT_INFILTRATE` supervision, `0` Rahman records, all 11 active heads populated in train/val, and `0` Tier-1 vault leakage (`test_16`–`test_18`).
+
+---
+
 ## [v2.3.0-rc1] — 2026-12-06 (Round 3: Colab Pro L4 `v2.3` Artifacts, Platt Verification & Locked Tier-1 Gate)
 
 > **Colab Pro L4 Training:** Epoch 20 best (`Val Macro AUROC 0.9264`, `PTB 0.9982`, `PTX 0.9598`, `SPN 0.8196`, early-stopped at epoch 27; `overall ECE10 0.00228`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  

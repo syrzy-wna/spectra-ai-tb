@@ -69,11 +69,13 @@ class SpectraLHIV22Net(nn.Module):
         num_seg_masks: int = len(SEG_ANATOMICAL_MASKS),
         lse_r: float = 5.0,
         grad_checkpointing: bool = False,
+        dropout: float = 0.0,
     ) -> None:
         super().__init__()
         self.backbone_name = str(backbone_name)
         self.use_fpn_multiscale = bool(use_fpn_multiscale)
         self.grad_checkpointing = bool(grad_checkpointing)
+        self.dropout = float(dropout)
 
         if backbone_name == "convnext_tiny":
             weights = ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
@@ -93,10 +95,16 @@ class SpectraLHIV22Net(nn.Module):
             nn.GroupNorm(num_groups=16, num_channels=fpn_dim),
             nn.GELU(),
         )
+        # Keep spatial dropout outside shared_proj so v2.2/v2.3 state_dicts load strict=True
+        self.spatial_dropout = nn.Dropout2d(p=self.dropout) if self.dropout > 0.0 else nn.Identity()
 
+        head_drop = self.dropout if self.dropout > 0.0 else 0.1
         # Dedicated separate head per pathology class
         self.class_heads = nn.ModuleList(
-            [PerClassSpatialHead(in_channels=fpn_dim, hidden_dim=head_hidden_dim) for _ in range(num_pathology)]
+            [
+                PerClassSpatialHead(in_channels=fpn_dim, hidden_dim=head_hidden_dim, dropout=head_drop)
+                for _ in range(num_pathology)
+            ]
         )
         self.lse_pool = MaskedLogSumExpPool2d(r=lse_r, num_pathology=num_pathology)
 
@@ -173,7 +181,7 @@ class SpectraLHIV22Net(nn.Module):
         else:
             spatial_in = p3
 
-        feat = self.shared_proj(spatial_in)
+        feat = self.spatial_dropout(self.shared_proj(spatial_in))
         cam_list = [head(feat) for head in self.class_heads]
         cam_maps = torch.cat(cam_list, dim=1)
         pathology_logits = self.lse_pool(cam_maps, seg_probs)

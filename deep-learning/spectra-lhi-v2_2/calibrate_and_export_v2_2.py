@@ -301,6 +301,8 @@ def select_locked_thresholds_v2_2(
     val_cal_probs: np.ndarray,
     val_targets: np.ndarray,
     output_yaml_path: Path,
+    version: str = "v2.2",
+    status: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Lock per-class clinical thresholds & `banner_threshold_pneumo` strictly from validation predictions."""
     class_thresholds: Dict[str, Dict[str, Any]] = {}
@@ -328,9 +330,10 @@ def select_locked_thresholds_v2_2(
     else:
         ptx_banner = {"threshold": 0.20, "threshold_pct": 20.0, "rule": "sens_ge_0.95_fallback"}
 
+    resolved_status = status or f"LOCKED_VALIDATION_{str(version).upper().replace('.', '_')}"
     payload = {
-        "version": "v2.2",
-        "status": "LOCKED_VALIDATION_V2_2",
+        "version": str(version),
+        "status": resolved_status,
         "locked_at_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "selection_policy": {
             "ptb_and_pneumothorax_clinical": "validation sensitivity >= 0.90 (max specificity)",
@@ -359,6 +362,8 @@ def run_calibration_threshold_and_export(
     backbone_name: str = "convnext_tiny",
     image_size: int = 512,
     use_fpn_multiscale: bool = True,
+    version: str = "v2.2",
+    status: Optional[str] = None,
 ) -> Dict[str, Any]:
     """End-to-end Task 3 pipeline: Platt vs Isotonic -> YAML threshold lock -> TorchScript `.ts` export + check."""
     artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -367,7 +372,13 @@ def run_calibration_threshold_and_export(
         val_targets = np.asarray(z["val_targets"], dtype=np.int64)
 
     cal_res = fit_per_class_platt_vs_isotonic(val_logits, val_targets, output_dir=artifact_dir)
-    th_cfg = select_locked_thresholds_v2_2(cal_res["calibrated_probs"], val_targets, thresholds_yaml_path)
+    th_cfg = select_locked_thresholds_v2_2(
+        cal_res["calibrated_probs"],
+        val_targets,
+        thresholds_yaml_path,
+        version=version,
+        status=status,
+    )
 
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     cfg = ckpt.get("config") or {}
@@ -376,6 +387,7 @@ def run_calibration_threshold_and_export(
         pretrained=False,
         use_fpn_multiscale=bool(cfg.get("use_fpn_multiscale", use_fpn_multiscale)),
         grad_checkpointing=False,
+        dropout=float(cfg.get("dropout", 0.0)),
     ).cpu().eval()
     model.load_state_dict(ckpt["model_state_dict"])
 

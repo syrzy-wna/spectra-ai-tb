@@ -26,10 +26,14 @@ class RadiologyAugmentorV22:
         self,
         hflip_prob: float = 0.5,
         max_rotate_deg: float = 7.0,
-        max_crop_frac: float = 0.12,
-        clahe_prob: float = 0.35,
-        brightness_delta: float = 0.12,
-        contrast_range: Tuple[float, float] = (0.85, 1.18),
+        max_crop_frac: float = 0.10,
+        clahe_prob: float = 0.45,
+        brightness_delta: float = 0.15,
+        contrast_range: Tuple[float, float] = (0.80, 1.22),
+        gamma_range: Tuple[float, float] = (0.75, 1.35),
+        gamma_prob: float = 0.60,
+        noise_std_range: Tuple[float, float] = (0.005, 0.025),
+        noise_prob: float = 0.40,
         seed: int = 42,
     ) -> None:
         if float(max_crop_frac) > self.MAX_ALLOWED_CROP_FRAC:
@@ -43,6 +47,10 @@ class RadiologyAugmentorV22:
         self.clahe_prob = float(clahe_prob)
         self.brightness_delta = float(brightness_delta)
         self.contrast_range = (float(contrast_range[0]), float(contrast_range[1]))
+        self.gamma_range = (float(gamma_range[0]), float(gamma_range[1]))
+        self.gamma_prob = float(gamma_prob)
+        self.noise_std_range = (float(noise_std_range[0]), float(noise_std_range[1]))
+        self.noise_prob = float(noise_prob)
         self.rng = np.random.default_rng(seed)
 
         self.idx_eff_r = PATHOLOGY_LABELS.index("PLEURA_EFFUSION_RIGHT")
@@ -126,7 +134,7 @@ class RadiologyAugmentorV22:
                 axis=0,
             )
 
-        # 4. Random CLAHE + Brightness/Contrast jitter
+        # 4. Random CLAHE + Gamma + Brightness/Contrast + Sensor Noise (scanner-domain randomization)
         if float(self.rng.random()) < self.clahe_prob:
             clahe = cv2.createCLAHE(clipLimit=float(self.rng.uniform(1.2, 2.5)), tileGridSize=(8, 8))
             g_u8 = np.clip(hwc[:, :, 0] * 255.0, 0, 255).astype(np.uint8)
@@ -134,9 +142,17 @@ class RadiologyAugmentorV22:
             for ch in range(hwc.shape[2]):
                 hwc[:, :, ch] = np.clip(0.55 * hwc[:, :, ch] + 0.45 * eq_f, 0.0, 1.0)
 
+        if float(self.rng.random()) < self.gamma_prob:
+            gamma = float(self.rng.uniform(self.gamma_range[0], self.gamma_range[1]))
+            hwc = np.power(np.clip(hwc, 1e-6, 1.0), gamma).astype(np.float32)
+
         alpha = float(self.rng.uniform(self.contrast_range[0], self.contrast_range[1]))
         beta = float(self.rng.uniform(-self.brightness_delta, self.brightness_delta))
         hwc = np.clip(hwc * alpha + beta, 0.0, 1.0)
+
+        if float(self.rng.random()) < self.noise_prob:
+            noise_std = float(self.rng.uniform(self.noise_std_range[0], self.noise_std_range[1]))
+            hwc = np.clip(hwc + self.rng.normal(0.0, noise_std, size=hwc.shape).astype(np.float32), 0.0, 1.0)
 
         aug_chw = np.transpose(hwc, (2, 0, 1)).astype(np.float32)
         return aug_chw, out_y, out_seg, out_box, flipped

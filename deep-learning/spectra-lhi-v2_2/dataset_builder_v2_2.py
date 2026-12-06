@@ -48,6 +48,24 @@ from .anti_leakage_dedup_v2_2 import (
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+V24_REQUIRED_ACTIVE_CLASSES: Tuple[str, ...] = (
+    "TB_ACT_INFILTRATE",
+    "TB_ACT_CONSOLIDATION",
+    "TB_INACT_FIBROSIS",
+    "CA_SPN_NODULE",
+    "CA_MASS",
+    "AIR_HYPERINFLATION",
+    "ILD_RETICULAR",
+    "CRIT_PNEUMOTHORAX",
+    "PLEURA_EFFUSION_RIGHT",
+    "PLEURA_EFFUSION_LEFT",
+    "CARDIO_CARDIOMEGALY",
+)
+
+V24_NON_TB_SOURCES = frozenset(
+    {"vindr_cxr", "nih_chestxray14_relabeled", "siim_acr_pneumothorax"}
+)
+
 
 def _empty_targets(default_val: int = LABEL_UNANNOTATED) -> Dict[str, int]:
     return {lbl: int(default_val) for lbl in ALL_LABELS}
@@ -165,15 +183,32 @@ def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) 
         is_stem_tb = stem_low.startswith("tb") and not stem_low.startswith("tbx")
         is_stem_healthy = bool(re.match(r"^h(?:[_-]|\d)", stem_low)) or stem_low == "healthy"
         is_stem_sick = bool(re.match(r"^s(?:[_-]|\d)", stem_low)) or stem_low == "sick"
+        img_type_norm = re.sub(r"[\s\-]+", "_", csv_image_type)
+        is_csv_sick_non_tb = (
+            img_type_norm in {
+                "sick",
+                "sick_but_no_tb",
+                "sick_no_tb",
+                "sick_non_tb",
+                "sick_but_non_tb",
+                "non_tb",
+                "non_tb_sick",
+                "other",
+                "other_disease",
+                "other_abnormal",
+            }
+            or ("sick" in img_type_norm and ("no_tb" in img_type_norm or "non_tb" in img_type_norm or "tb" not in img_type_norm))
+        )
 
         targets = _empty_targets(LABEL_UNANNOTATED)
         is_hard_neg = False
 
         if csv_target in {"tb", "1", "true", "positive"} or csv_image_type == "tb" or (not row_meta and is_stem_tb):
             if ("latent" in csv_tb_type or "inactive" in csv_tb_type) and "active" not in csv_tb_type:
+                # Inactive/latent TB scarring should train TB_INACT_FIBROSIS without contradicting TB_ACT_INFILTRATE
                 targets["TB_INACT_FIBROSIS"] = LABEL_POSITIVE
-                targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
-                is_hard_neg = True
+                targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
+                is_hard_neg = False
             else:
                 targets["TB_ACT_INFILTRATE"] = LABEL_POSITIVE
                 tb_notes = f"{csv_tb_type} {csv_findings}"
@@ -192,9 +227,8 @@ def collect_tbx11k_records_v2_2(tbx_dir: Path, csv_path: Optional[Path] = None) 
                 targets[k] = LABEL_NEGATIVE
             is_hard_neg = False
         elif (
-            csv_image_type in {"sick", "sick_non_tb", "non_tb", "non-tb"}
-            or (not row_meta and is_stem_sick)
-            or (row_meta and csv_target in {"no_tb", "0", "false", "negative"} and csv_image_type == "" and is_stem_sick)
+            is_csv_sick_non_tb
+            or (is_stem_sick and csv_target not in {"tb", "1", "true", "positive"} and csv_image_type != "tb")
         ):
             targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
             targets["TB_ACT_CAVITATION"] = LABEL_NEGATIVE
@@ -408,10 +442,16 @@ def collect_siim_acr_pneumothorax_v2_2(
 
 
 def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dict[str, Any]]:
-    """Collect VinDr-CXR radiologist consensus + bounding-box records (Pneumothorax, SPN/Nodule, Mass, Effusion)."""
+    """Collect VinDr-CXR radiologist consensus + bounding-box records while masking `TB_ACT_INFILTRATE = -9`."""
     if not vindr_csv.exists() or not image_dir.exists():
         return []
     df = pd.read_csv(vindr_csv)
+    cols_low = {str(c).strip().lower() for c in df.columns}
+    if "class_name" not in cols_low or "image_id" not in cols_low:
+        raise ValueError(
+            f"VinDr CSV {vindr_csv.name} missing required 'class_name'/'image_id' columns "
+            f"(got {sorted(cols_low)}); refuse to load train_meta.csv."
+        )
     meta_width_map: Dict[str, float] = {}
     meta_csv_p = vindr_csv.parent / "train_meta.csv"
     if meta_csv_p.exists():
@@ -429,7 +469,6 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
         "mass": "CA_MASS",
         "pneumothorax": "CRIT_PNEUMOTHORAX",
         "consolidation": "TB_ACT_CONSOLIDATION",
-        "infiltration": "TB_ACT_INFILTRATE",
         "pulmonary fibrosis": "TB_INACT_FIBROSIS",
         "cardiomegaly": "CARDIO_CARDIOMEGALY",
         "mediastinal widening": "CA_MEDIASTINAL_WIDENING",
@@ -442,7 +481,6 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
         "CA_MASS",
         "CRIT_PNEUMOTHORAX",
         "TB_ACT_CONSOLIDATION",
-        "TB_ACT_INFILTRATE",
         "TB_INACT_FIBROSIS",
         "CARDIO_CARDIOMEGALY",
         "CA_MEDIASTINAL_WIDENING",
@@ -491,6 +529,8 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
                 if r.get("x_min") is not None and not pd.isna(r.get("x_min")):
                     boxes.append({"label": v_lbl, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
 
+        # Kaggle VinDr train.csv lacks an active-TB ground-truth class; keep TB_ACT_INFILTRATE strictly unannotated (-9)
+        targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
         pid = str(rows[0].get("patient_id") or f"vindr_{iid}")
         records.append(
             {
@@ -561,7 +601,6 @@ def collect_nih14_relabeled_v2_2(
         return []
     records: List[Dict[str, Any]] = []
     covered = {
-        "TB_ACT_INFILTRATE",
         "TB_ACT_CONSOLIDATION",
         "CA_SPN_NODULE",
         "CA_MASS",
@@ -594,13 +633,9 @@ def collect_nih14_relabeled_v2_2(
             if nih_lbl in label_names and v2_lbl in covered:
                 targets[v2_lbl] = LABEL_POSITIVE
 
-        # Note: NIH ChestX-ray14 is NOT active TB ground truth:
-        # - Rows labeled "Infiltration" leave TB_ACT_INFILTRATE UNANNOTATED (-9) so non-TB infiltrate is neither TB positive nor penalized as negative
-        # - Rows without "Infiltration" (e.g. "No Finding", Fibrosis, Consolidation, Mass, etc.) keep TB_ACT_INFILTRATE = NEGATIVE (0)
-        if "Infiltration" in label_names:
-            targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
-        elif "TB_ACT_INFILTRATE" in targets:
-            targets["TB_ACT_INFILTRATE"] = LABEL_NEGATIVE
+        # In v2.4, ALL NIH ChestX-ray14 rows leave TB_ACT_INFILTRATE UNANNOTATED (-9) so US-hospital
+        # scanner/framing priors never confound active-TB triage while all non-TB heads stay supervised.
+        targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
         if "Effusion" in label_names:
             targets["PLEURA_EFFUSION_RIGHT"] = LABEL_UNCERTAIN
             targets["PLEURA_EFFUSION_LEFT"] = LABEL_UNCERTAIN
@@ -969,6 +1004,141 @@ def validate_manifest_sanity_v2_3(
     }
 
 
+def validate_manifest_sanity_v2_4(
+    records: Sequence[Mapping[str, Any]],
+    dedup_report: Optional[Mapping[str, Any]] = None,
+    *,
+    min_tbx_sick_non_tb: int = 2000,
+    min_tbx_pos_rate: float = 0.04,
+    max_tbx_pos_rate: float = 0.20,
+    allow_rahman_tb: bool = False,
+    required_active_classes: Sequence[str] = V24_REQUIRED_ACTIVE_CLASSES,
+    min_train_pos_per_active_class: int = 20,
+    min_val_pos_per_active_class: int = 5,
+    require_split_check: bool = True,
+) -> Dict[str, Any]:
+    """Fail-fast v2.4 manifest sanity gate guarding TBX11K hard negatives, non-TB masking, and active-head coverage."""
+    if dedup_report is not None:
+        leaked = int(dedup_report.get("leaked_into_manifest", -1))
+        if not bool(dedup_report.get("passed")) or leaked != 0:
+            raise ValueError(
+                f"Sanity gate v2.4 failed: Tier-1 exclusion vault check failed "
+                f"(passed={dedup_report.get('passed')}, leaked_into_manifest={leaked})."
+            )
+
+    tbx_total = 0
+    tbx_annotated = 0
+    tbx_pos = 0
+    tbx_healthy_h = 0
+    tbx_sick_non_tb = 0
+    tbx_latent_unann = 0
+    hs_violations = 0
+    non_tb_infil_violations: List[str] = []
+    rahman_count = 0
+
+    train_pos: Counter[str] = Counter()
+    val_pos: Counter[str] = Counter()
+
+    for rec in records:
+        src_low = str(rec.get("source") or "").strip().lower()
+        targets = rec.get("targets") or {}
+        tb_val = int(targets.get("TB_ACT_INFILTRATE", LABEL_UNANNOTATED))
+        split = str(rec.get("split") or "").strip().lower()
+
+        if src_low == "rahman_tb_multihospital":
+            rahman_count += 1
+
+        if src_low in V24_NON_TB_SOURCES and tb_val in (LABEL_NEGATIVE, LABEL_POSITIVE):
+            non_tb_infil_violations.append(f"{rec.get('source')}:{rec.get('patient_id')}:{tb_val}")
+
+        if src_low == "tbx11k":
+            tbx_total += 1
+            pid_low = str(rec.get("patient_id") or "").strip().lower()
+            stem_low = Path(str(rec.get("raw_path") or rec.get("raw_filename") or "")).stem.lower()
+            is_h = pid_low.startswith("tbx_h") or bool(re.match(r"^h(?:[_-]|\d)", stem_low))
+            is_s = pid_low.startswith("tbx_s") or bool(re.match(r"^s(?:[_-]|\d)", stem_low))
+            if (is_h or is_s) and tb_val == LABEL_POSITIVE:
+                hs_violations += 1
+                raise ValueError(
+                    f"Sanity gate v2.4 failed: TBX11K healthy/sick record leaked TB_ACT_INFILTRATE=1 "
+                    f"(patient_id={rec.get('patient_id')}, raw_path={rec.get('raw_path')})."
+                )
+            if tb_val in (LABEL_NEGATIVE, LABEL_POSITIVE):
+                tbx_annotated += 1
+                if tb_val == LABEL_POSITIVE:
+                    tbx_pos += 1
+                elif is_s:
+                    tbx_sick_non_tb += 1
+                elif is_h:
+                    tbx_healthy_h += 1
+            elif int(targets.get("TB_INACT_FIBROSIS", LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                tbx_latent_unann += 1
+
+        if split in ("train", "val"):
+            bucket = train_pos if split == "train" else val_pos
+            for cls_name in required_active_classes:
+                if int(targets.get(cls_name, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                    bucket[cls_name] += 1
+
+    if not allow_rahman_tb and rahman_count > 0:
+        raise ValueError(
+            f"Sanity gate v2.4 failed: found {rahman_count} Rahman_TB_MultiHospital records "
+            f"(must be 0 in default v2.4 builds)."
+        )
+
+    if non_tb_infil_violations:
+        raise ValueError(
+            f"Sanity gate v2.4 failed: {len(non_tb_infil_violations)} VinDr/NIH14/SIIM records injected "
+            f"TB_ACT_INFILTRATE in (0, 1) (sample={non_tb_infil_violations[:5]})."
+        )
+
+    if tbx_sick_non_tb < int(min_tbx_sick_non_tb):
+        raise ValueError(
+            f"Sanity gate v2.4 failed: TBX11K sick non-TB (s*) negative count {tbx_sick_non_tb} "
+            f"< required {min_tbx_sick_non_tb} (check TBX11K s* parser)."
+        )
+
+    pos_rate = (tbx_pos / float(tbx_annotated)) if tbx_annotated > 0 else 0.0
+    if tbx_annotated == 0 or pos_rate < float(min_tbx_pos_rate) or pos_rate > float(max_tbx_pos_rate):
+        raise ValueError(
+            f"Sanity gate v2.4 failed: TBX11K TB_ACT_INFILTRATE positive rate {pos_rate:.4f} "
+            f"({tbx_pos}/{tbx_annotated}) outside expected [{min_tbx_pos_rate:.2f}, {max_tbx_pos_rate:.2f}] bounds."
+        )
+
+    if require_split_check:
+        failing_classes: List[str] = []
+        for cls_name in required_active_classes:
+            tr_n = int(train_pos.get(cls_name, 0))
+            va_n = int(val_pos.get(cls_name, 0))
+            if tr_n < int(min_train_pos_per_active_class) or va_n < int(min_val_pos_per_active_class):
+                failing_classes.append(
+                    f"{cls_name}(train={tr_n}<{min_train_pos_per_active_class} or val={va_n}<{min_val_pos_per_active_class})"
+                )
+        if failing_classes:
+            raise ValueError(
+                "Sanity gate v2.4 failed: insufficient positives in active pathology classes -> "
+                + ", ".join(failing_classes)
+            )
+
+    return {
+        "version": "v2.4",
+        "tbx11k_total": tbx_total,
+        "tbx11k_annotated": tbx_annotated,
+        "tbx11k_pos": tbx_pos,
+        "tbx11k_pos_rate": round(pos_rate, 6),
+        "tbx_healthy_h": tbx_healthy_h,
+        "tbx_sick_non_tb": tbx_sick_non_tb,
+        "tbx_latent_unann": tbx_latent_unann,
+        "tbx_hs_positive_violations": hs_violations,
+        "non_tb_source_infiltrate_violations": len(non_tb_infil_violations),
+        "rahman_tb_count": rahman_count,
+        "active_class_train_positives": {c: int(train_pos.get(c, 0)) for c in required_active_classes},
+        "active_class_val_positives": {c: int(val_pos.get(c, 0)) for c in required_active_classes},
+        "leaked_into_manifest": int(dedup_report.get("leaked_into_manifest", 0)) if dedup_report is not None else 0,
+        "passed": True,
+    }
+
+
 def build_dataset_v2_2(
     raw_records: Sequence[Dict[str, Any]],
     output_dir: Path,
@@ -976,17 +1146,27 @@ def build_dataset_v2_2(
     seed: int = 42,
     target_min_train_pos: int = V22_CLASS_MIN_TRAIN_POSITIVES,
     materialise_512_pngs: bool = False,
+    sanity_mode: str = "v2_3",
 ) -> Dict[str, Any]:
     """Run full dedup + sanity gate + patient-level 70/15/15 split + manifest CSV/JSONL + double-read package export."""
+    if sanity_mode not in ("v2_3", "v2_4"):
+        raise ValueError(f"Unsupported sanity_mode: {sanity_mode}")
     output_dir.mkdir(parents=True, exist_ok=True)
     clean_records, dedup_report = filter_and_deduplicate_records(raw_records, vault=vault)
     if not dedup_report["passed"]:
         raise RuntimeError(f"Tier-1 / Holdout leakage detected! {dedup_report}")
 
-    sanity_report = validate_manifest_sanity_v2_3(clean_records)
-    dedup_report["manifest_sanity_v2_3"] = sanity_report
-
-    split_records = split_patients_70_15_15(clean_records, seed=seed)
+    if sanity_mode == "v2_3":
+        sanity_report = validate_manifest_sanity_v2_3(clean_records)
+        dedup_report["manifest_sanity_v2_3"] = sanity_report
+        split_records = split_patients_70_15_15(clean_records, seed=seed)
+        sanity_v24: Optional[Dict[str, Any]] = None
+    else:
+        split_records = split_patients_70_15_15(clean_records, seed=seed)
+        sanity_v24 = validate_manifest_sanity_v2_4(split_records, dedup_report=dedup_report)
+        sanity_report = sanity_v24
+        dedup_report["version"] = "v2.4"
+        dedup_report["manifest_sanity_v2_4"] = sanity_v24
 
     train_only = [r for r in split_records if r["split"] == "train"]
     train_oversampled, oversample_summary = compute_train_oversampling_factors(
@@ -1098,16 +1278,20 @@ def build_dataset_v2_2(
         dr_writer.writerows(double_read_rows)
 
     split_counts = Counter(r["split"] for r in split_records)
+    version_str = "v2.4" if sanity_mode == "v2_4" else "v2.3"
     dr_summary = {
-        "version": "v2.3",
+        "version": version_str,
         "total_clean_images": len(split_records),
         "split_counts": dict(split_counts),
         "double_read_queue_count": len(double_read_rows),
         "label_source_status": "ALL_SINGLE_PENDING_HUMAN_DOUBLE_READ",
         "oversampling_summary": oversample_summary,
-        "manifest_sanity_v2_3": sanity_report,
         "chexpert_uncertainty_policy_doc": CHEXPERT_UNCERTAINTY_POLICIES["multi_domain"],
     }
+    if sanity_v24 is not None:
+        dr_summary["manifest_sanity_v2_4"] = sanity_v24
+    else:
+        dr_summary["manifest_sanity_v2_3"] = sanity_report
     double_read_json.write_text(json.dumps(dr_summary, indent=2), encoding="utf-8")
     dedup_path.write_text(json.dumps(dedup_report, indent=2), encoding="utf-8")
 
@@ -1118,13 +1302,14 @@ def build_dataset_v2_2(
         "double_read_csv": str(double_read_csv),
         "double_read_json": str(double_read_json),
         "dedup_report": dedup_report,
-        "manifest_sanity_v2_3": sanity_report,
+        "manifest_sanity_v2_3": None if sanity_v24 is not None else sanity_report,
+        "manifest_sanity_v2_4": sanity_v24,
         "summary": dr_summary,
     }
 
 
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.3 manifest & dedup report")
+    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.4 manifest & dedup report")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--shenzhen-dir", type=Path, default=None)
     parser.add_argument("--montgomery-dir", type=Path, default=None)
@@ -1147,6 +1332,7 @@ def _cli() -> None:
     parser.add_argument("--chexpert-policy", type=str, default="multi_domain")
     parser.add_argument("--allow-nih-pneumothorax", action="store_true")
     parser.add_argument("--materialise-512", action="store_true")
+    parser.add_argument("--sanity-mode", type=str, default="v2_4", choices=["v2_3", "v2_4"])
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -1184,6 +1370,7 @@ def _cli() -> None:
         vault=vault,
         seed=args.seed,
         materialise_512_pngs=args.materialise_512,
+        sanity_mode=args.sanity_mode,
     )
     print(json.dumps({"dedup": res["dedup_report"], "summary": res["summary"]}, indent=2))
 
