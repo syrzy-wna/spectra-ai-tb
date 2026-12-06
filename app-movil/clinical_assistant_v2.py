@@ -479,11 +479,17 @@ class DiscoveryEngineClient:
         enabled: Optional[bool] = None,
         http_post: Optional[Callable[..., Any]] = None,
         token_provider: Optional[Callable[[], str]] = None,
+        engine_id: Optional[str] = None,
     ) -> None:
         self.project_id = (project_id or os.getenv("DISCOVERY_ENGINE_PROJECT") or os.getenv("GOOGLE_CLOUD_PROJECT") or "").strip()
         self.location = (location or os.getenv("DISCOVERY_LOCATION") or "global").strip()
         self.data_store_id = (
             data_store_id or os.getenv("SPECTRA_DATA_STORE_ID") or os.getenv("DISCOVERY_DATA_STORE_ID") or "spectra-cpg-malaysia-ds"
+        ).strip()
+        self.engine_id = (
+            engine_id
+            if engine_id is not None
+            else (os.getenv("SPECTRA_SEARCH_ENGINE_ID") or os.getenv("DISCOVERY_ENGINE_ID") or "")
         ).strip()
         self.grounding_config_id = (grounding_config_id or os.getenv("DISCOVERY_GROUNDING_CONFIG") or "default_grounding_config").strip()
         if enabled is None:
@@ -519,9 +525,10 @@ class DiscoveryEngineClient:
     def search(self, query: str, clinical_domain: str = "", top_k: int = 5, timeout: int = 12) -> List[Dict[str, Any]]:
         if not self.enabled or not self.project_id:
             return []
+        serving_target = f"engines/{self.engine_id}" if self.engine_id else f"dataStores/{self.data_store_id}"
         url = (
             f"https://discoveryengine.googleapis.com/v1/projects/{self.project_id}/locations/{self.location}"
-            f"/collections/default_collection/dataStores/{self.data_store_id}/servingConfigs/default_search:search"
+            f"/collections/default_collection/{serving_target}/servingConfigs/default_search:search"
         )
         domain_hint = {
             "tb_active_workup": "pulmonary tuberculosis AFB GeneXpert 2HRZE 4HR KKM CPG",
@@ -530,8 +537,9 @@ class DiscoveryEngineClient:
             "pleural_pneumothorax": "pneumothorax pleural effusion BTS thoracentesis",
             "cap_copd_ild_hf": "COPD ILD HRCT heart failure cardiomegaly CAP NAG",
         }.get(clinical_domain, "")
+        full_query = f"{query} {domain_hint}".strip()
         body = {
-            "query": f"{query} {domain_hint}".strip(),
+            "query": full_query,
             "pageSize": int(top_k),
             "contentSearchSpec": {
                 "extractiveContentSpec": {
@@ -543,6 +551,17 @@ class DiscoveryEngineClient:
             },
         }
         resp = self._http_post(url, headers=self._headers(), json=body, timeout=timeout)
+        if getattr(resp, "status_code", 500) == 400:
+            # Layout-chunked Data Stores without Enterprise LLM extractive add-on accept CHUNKS mode cleanly
+            chunks_body = {
+                "query": full_query,
+                "pageSize": int(top_k),
+                "contentSearchSpec": {
+                    "searchResultMode": "CHUNKS",
+                    "chunkSpec": {"numPreviousChunks": 1, "numNextChunks": 1},
+                },
+            }
+            resp = self._http_post(url, headers=self._headers(), json=chunks_body, timeout=timeout)
         if getattr(resp, "status_code", 500) != 200:
             raise RuntimeError(f"Discovery Engine Search HTTP {resp.status_code}: {getattr(resp, 'text', '')[:200]}")
         data = resp.json()
@@ -551,16 +570,25 @@ class DiscoveryEngineClient:
             doc = item.get("document") or {}
             derived = doc.get("derivedStructData") or {}
             struct = doc.get("structData") or {}
-            title = str(struct.get("title") or derived.get("title") or derived.get("link") or doc.get("id") or f"CPG Document {idx + 1}")
+            c_obj = item.get("chunk") or {}
+            c_doc_meta = c_obj.get("documentMetadata") or {}
+            title = str(
+                c_doc_meta.get("title")
+                or struct.get("title")
+                or derived.get("title")
+                or derived.get("link")
+                or c_doc_meta.get("uri")
+                or doc.get("id")
+                or f"CPG Document {idx + 1}"
+            )
             segments = derived.get("extractive_segments") or derived.get("extractive_answers") or derived.get("snippets") or []
-            if not segments and item.get("chunk"):
-                c_obj = item["chunk"]
+            if not segments and c_obj:
                 chunks.append(
                     {
                         "chunk_id": c_obj.get("id", f"de_{idx}"),
-                        "doc_id": doc.get("id", f"doc_{idx}"),
+                        "doc_id": doc.get("id") or c_doc_meta.get("uri", f"doc_{idx}"),
                         "title": title,
-                        "page": int(c_obj.get("pageSpan", {}).get("pageStart", 1) or 1),
+                        "page": int((c_obj.get("pageSpan") or {}).get("pageStart", 1) or 1),
                         "text": str(c_obj.get("content") or ""),
                         "source": "discovery_engine",
                     }

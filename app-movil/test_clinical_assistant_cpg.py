@@ -467,6 +467,45 @@ class TestClinicalAssistantCPG(unittest.TestCase):
         self.assertNotIn("experimental high-dose compound XYZ", res_withhold["content"])
         self.assertIn("Grounding Verification Notice", res_withhold["content"])
 
+        # Case 3: Enterprise Engine URL routing + automatic CHUNKS retry when extractiveContentSpec gets HTTP 400
+        ent_urls = []
+
+        def _fake_enterprise_post(url, headers=None, json=None, timeout=12):
+            ent_urls.append((url, json))
+            if (json.get("contentSearchSpec") or {}).get("extractiveContentSpec") is not None:
+                return _FakeHTTPResp(400, text="extractiveContentSpec requires Enterprise tier")
+            return _FakeHTTPResp(
+                200,
+                json_body={
+                    "results": [
+                        {
+                            "chunk": {
+                                "id": "chunk_01",
+                                "content": "For drug-susceptible PTB use 2HRZE/4HR under MaHTAS 4th Ed.",
+                                "pageSpan": {"pageStart": 28, "pageEnd": 28},
+                                "documentMetadata": {"title": "CPG Management of TB 4th Edition", "uri": "gs://bucket/mahtas_cpg_tb_4th_ed.pdf"},
+                            }
+                        }
+                    ]
+                },
+            )
+
+        de_ent = DiscoveryEngineClient(
+            project_id="spectra-test-proj",
+            location="global",
+            data_store_id="spectra-cpg-malaysia-ds",
+            engine_id="spectra-cpg-malaysia-engine",
+            enabled=True,
+            http_post=_fake_enterprise_post,
+            token_provider=lambda: "fake-oauth-token",
+        )
+        chunks_ent = de_ent.search("2HRZE regimen", clinical_domain="tb_active_workup")
+        self.assertEqual(len(ent_urls), 2)
+        self.assertIn("/engines/spectra-cpg-malaysia-engine/servingConfigs/default_search:search", ent_urls[0][0])
+        self.assertEqual(ent_urls[1][1]["contentSearchSpec"]["searchResultMode"], "CHUNKS")
+        self.assertEqual(chunks_ent[0]["title"], "CPG Management of TB 4th Edition")
+        self.assertEqual(chunks_ent[0]["page"], 28)
+
     def test_05_case_aware_cxr_injection_pdpa_privacy_and_cdss_safety_gate(self) -> None:
         # 1) Case telemetry serialization includes screening metadata & red flags, strips patientName/patientId
         ctx = {
