@@ -1,0 +1,206 @@
+{
+  "version": "v2.3",
+  "tier1_vault_images": 800,
+  "holdout_vault_images": 0,
+  "candidates_scanned": 35846,
+  "clean_retained": 34908,
+  "blocked_by_filename_rule": 0,
+  "blocked_by_sha256": 0,
+  "blocked_by_phash64": 29,
+  "blocked_by_phash64_dhash256": 0,
+  "blocked_by_dhash256": 0,
+  "blocked_unreadable": 0,
+  "internal_duplicates_removed": 909,
+  "leaked_into_manifest": 0,
+  "passed": true,
+  "thresholds": {
+    "phash_hard": 2,
+    "phash_corroborated": 4,
+    "dhash": 12
+  },
+  "sample_blocked": [
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0004_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0620_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0412_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0486_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0039_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0045_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 0,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0042_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0336_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0619_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0342_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0056_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0026_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0306_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0120_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0316_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0623_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0010_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0643_1.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0092_0.png"
+    },
+    {
+      "reason": "perceptual_phash64",
+      "distance": 2,
+      "threshold": 2,
+      "matched_tier": "tier1_shenzhen_montgomery",
+      "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0056_0.png"
+    }
+  ],
+  "manifest_sanity_v2_3": {
+    "tbx11k_total": 4477,
+    "tbx11k_annotated": 4477,
+    "tbx11k_pos": 631,
+    "tbx11k_pos_rate": 0.140943,
+    "tbx_hs_positive_violations": 0,
+    "passed": true
+  }
+}

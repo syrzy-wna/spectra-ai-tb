@@ -1,0 +1,123 @@
+version: v2.3
+status: LOCKED_VALIDATION_V2_3
+locked_at_utc: '2026-12-06T12:13:31.753850+00:00'
+selection_policy:
+  ptb_and_pneumothorax_clinical: validation sensitivity >= 0.90 (max specificity)
+  banner_threshold_pneumo: validation sensitivity >= 0.95 (replaces v2.1.1 interim
+    20% constant)
+  all_other_classes: maximize Youden J subject to validation specificity >= 0.80
+safety_banners:
+  banner_threshold_pneumo: 0.053
+  banner_threshold_pneumo_pct: 5.3
+  val_sensitivity: 0.9516
+  val_specificity: 0.8281
+classes:
+  TB_ACT_INFILTRATE:
+    threshold: 0.634
+    threshold_pct: 63.4
+    sensitivity: 0.9045
+    specificity: 0.9967
+    youden_j: 0.9012
+    rule: sens_ge_0.90
+  TB_ACT_CONSOLIDATION:
+    threshold: 0.109
+    threshold_pct: 10.9
+    sensitivity: 0.8397
+    specificity: 0.8003
+    youden_j: 0.64
+    rule: youden_spec_ge_0.80
+  TB_ACT_CAVITATION:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  TB_ACT_MILIARY:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  TB_ACT_HILAR_ADENOPATHY:
+    threshold: 0.5
+    threshold_pct: 50.0
+    rule: default_unannotated
+  TB_INACT_FIBROSIS:
+    threshold: 0.14
+    threshold_pct: 14.0
+    sensitivity: 0.7979
+    specificity: 0.8138
+    youden_j: 0.6117
+    rule: youden_spec_ge_0.80
+  TB_INACT_CALCIFICATION:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  CA_SPN_NODULE:
+    threshold: 0.211
+    threshold_pct: 21.1
+    sensitivity: 0.618
+    specificity: 0.8
+    youden_j: 0.418
+    rule: youden_spec_ge_0.80
+  CA_MASS:
+    threshold: 0.106
+    threshold_pct: 10.6
+    sensitivity: 0.8012
+    specificity: 0.8001
+    youden_j: 0.6013
+    rule: youden_spec_ge_0.80
+  CA_MEDIASTINAL_WIDENING:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  AIR_BRONCHIECTASIS:
+    threshold: 0.5
+    threshold_pct: 50.0
+    rule: default_unannotated
+  AIR_HYPERINFLATION:
+    threshold: 0.092
+    threshold_pct: 9.2
+    sensitivity: 0.8252
+    specificity: 0.8691
+    youden_j: 0.6943
+    rule: youden_spec_ge_0.80
+  ILD_RETICULAR:
+    threshold: 0.028
+    threshold_pct: 2.8
+    sensitivity: 0.8667
+    specificity: 0.9088
+    youden_j: 0.7755
+    rule: youden_spec_ge_0.80
+  CRIT_PNEUMOTHORAX:
+    threshold: 0.127
+    threshold_pct: 12.7
+    sensitivity: 0.9007
+    specificity: 0.903
+    youden_j: 0.8037
+    rule: sens_ge_0.90
+  PLEURA_EFFUSION_RIGHT:
+    threshold: 0.01
+    threshold_pct: 1.0
+    sensitivity: 0.9639
+    specificity: 0.8783
+    youden_j: 0.8421
+    rule: youden_spec_ge_0.80
+  PLEURA_EFFUSION_LEFT:
+    threshold: 0.02
+    threshold_pct: 2.0
+    sensitivity: 0.9474
+    specificity: 0.9007
+    youden_j: 0.8481
+    rule: youden_spec_ge_0.80
+  CARDIO_CARDIOMEGALY:
+    threshold: 0.129
+    threshold_pct: 12.9
+    sensitivity: 0.917
+    specificity: 0.8407
+    youden_j: 0.7577
+    rule: youden_spec_ge_0.80

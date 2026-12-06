@@ -100,7 +100,7 @@ def _load_banner_threshold_pneumo() -> float:
 
             with open(cand, "r", encoding="utf-8") as f:
                 cfg = yaml.safe_load(f) or {}
-            if isinstance(cfg, dict) and cfg.get("status") == "LOCKED_VALIDATION_V2_2":
+            if isinstance(cfg, dict) and str(cfg.get("status") or "").startswith("LOCKED_VALIDATION_V2_"):
                 val = (cfg.get("safety_banners") or {}).get("banner_threshold_pneumo_pct")
                 if val is not None:
                     return float(val)
@@ -385,7 +385,7 @@ def load_v2_2_calibration_policy(
         except Exception:
             th_cfg = {}
 
-    yaml_locked = isinstance(th_cfg, dict) and th_cfg.get("status") == "LOCKED_VALIDATION_V2_2"
+    yaml_locked = isinstance(th_cfg, dict) and str(th_cfg.get("status") or "").startswith("LOCKED_VALIDATION_V2_")
     yaml_classes = (th_cfg.get("classes") or {}) if yaml_locked else {}
 
     calibrated_classes: List[str] = []

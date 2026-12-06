@@ -1,8 +1,8 @@
-# Model Card — SPECTRA-LHI v2.2
+# Model Card — SPECTRA-LHI v2.3 (Round 3 External Validation)
 
-> **Release Target:** `v2.2` (`schema_version: spectra-v2.2`)  
-> **Colab Pro Training & Calibration Status:** `COMPLETE (Epoch 23 best, ConvNeXt-Tiny + FPN 512px)`  
-> **Round 3 Tier-1 Gate Verdict:** `NO_GO (Core Tier-1 Threshold Gate Not Met)` — `v2.1.1-prod` remains live on Cloud Run; `v2.2` stays on branch `v2.2-training` for `v2.3` calibration/domain-generalization remediation.
+> **Release Target:** `v2.3` (`schema_version: spectra-v2.2`, `thresholds_v2.3.yaml`)  
+> **Colab Pro L4 Training & Calibration Status:** `COMPLETE (Epoch 20 best, ConvNeXt-Tiny + FPN 512px, Platt-enforced 6 triage heads)`  
+> **Round 3 Tier-1 Gate Verdict:** `NO_GO (Core Tier-1 Threshold Gate Not Met)` — `v2.1.1-prod` remains live on Cloud Run (`spectrapkdkn-00024-g6q`); `v2.2-training` remains untouched; `v2.3` stays on branch `v2.3-training` for OOD calibration/threshold-alignment remediation.
 
 ---
 
@@ -53,10 +53,17 @@
 | Locked `banner_threshold_pneumo` | **`6.4%` (`0.064`)** | Val sens `0.9503`, val spec `0.8170` (`config/thresholds_v2.2.yaml`) |
 | Locked `CRIT_PNEUMOTHORAX` Clinical Thr | **`12.4%` (`0.124`)** | Val sens `0.9005`, val spec `0.8766` |
 | Locked `TB_ACT_INFILTRATE` Clinical Thr | **`21.1%` (`0.211`)** | Val sens `0.9142`, val spec `0.7133` |
-| Tier-1 Exclusion Vault Audit | **`0` leaked (`5,619` clones blocked)** | `800` Tier-1 images protected (`dedup_verification_report_v2.2.json`) |
-| Tier-1 Montgomery (`n=138`, Zero Refit) | **PTB AUROC `0.9296`**, AUPRC `0.9108` | Sens `0.4655`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.27264` |
-| Tier-1 Shenzhen (`n=662`, Zero Refit) | **PTB AUROC `0.7537`**, AUPRC `0.7065` | Sens `0.3869`, Spec `0.9202`, PPV `0.8333`, ECE10 `0.35984` |
-| Tier-1 Combined (`n=800`, Zero Refit) | **PTB AUROC `0.7711`**, AUPRC `0.7223` | Sens `0.3985`, Spec `0.9360`, PPV `0.8579`, ECE10 `0.34413` |
-| Tier-1 Saturation Check (`<= 5%` 1-d.p.) | **`36.62%` at `0.0%` (`FAIL`), `0` at `88/99`** | Isotonic staircase collapsed low OOD scores onto `0.0%` (`6.0%` in MC) |
-| Tier-1 Normal PTX Banner FP (`>= 6.4%`) | **`0.00%` (`0 / 406`)** | TB+ subset PTX banner FP: `15.99%` (`63 / 394`); clinical `>=12.4%`: `8.38%` |
+| Tier-1 Exclusion Vault Audit (`v2.2`) | **`0` leaked (`5,619` clones blocked)** | `800` Tier-1 images protected (`artifacts_v2_2/dedup_verification_report_v2.2.json`) |
+| Tier-1 Montgomery (`v2.2`, `n=138`) | **PTB AUROC `0.9296`**, AUPRC `0.9108` | Sens `0.4655`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.27264` |
+| Tier-1 Shenzhen (`v2.2`, `n=662`) | **PTB AUROC `0.7537`**, AUPRC `0.7065` | Sens `0.3869`, Spec `0.9202`, PPV `0.8333`, ECE10 `0.35984` |
+| Tier-1 Combined (`v2.2`, `n=800`) | **PTB AUROC `0.7711`**, AUPRC `0.7223` | Sens `0.3985`, Spec `0.9360`, PPV `0.8579`, ECE10 `0.34413` |
+| Tier-1 Saturation Check (`v2.2`, `<= 5%`) | **`36.62%` at `0.0%` (`FAIL`), `0` at `88/99`** | Isotonic staircase collapsed low OOD scores onto `0.0%` (`6.0%` in MC) |
+| Tier-1 Normal PTX Banner FP (`v2.2`, `>= 6.4%`) | **`0.00%` (`0 / 406`)** | TB+ subset PTX banner FP: `15.99%` (`63 / 394`); clinical `>=12.4%`: `8.38%` |
+| **`v2.3` Val Macro AUROC (Epoch 20, L4)** | **`0.9264`** (`PTB 0.9982`, `PTX 0.9598`, `SPN 0.8196`) | Platt-only on all 6 triage heads; overall `ECE10 0.00228`; 6 uncalibrated heads suppressed (`0.0`) |
+| **`v2.3` Exclusion Vault Audit (`35,846` scanned)** | **`0` leaked (`29` pHash + `909` internal dupes blocked)** | `34,908` clean retained; `tbx_hs_positive_violations = 0` (`4,477` TBX11K rows) |
+| **`v2.3` Tier-1 Montgomery (`n=138`, Zero Refit)** | **PTB AUROC `0.7709`**, AUPRC `0.6984` | Locked `63.4%`: Sens `0.1552`, Spec `0.9750`, PPV `0.8182`, ECE10 `0.30083` (`20%`: Sens `0.3621` / Spec `0.9125`) |
+| **`v2.3` Tier-1 Shenzhen (`n=662`, Zero Refit)** | **PTB AUROC `0.8530`**, AUPRC `0.8716` | Locked `63.4%`: Sens `0.1250`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.40341` (`20%`: Sens `0.3006` / Spec `0.9908`) |
+| **`v2.3` Tier-1 Combined (`n=800`, Zero Refit)** | **PTB AUROC `0.8340`**, AUPRC `0.8340` | Locked `63.4%`: Sens `0.1294`, Spec `0.9951`, PPV `0.9623`, NPV `0.5408`, ECE10 `0.38385` (`20%`: Sens `0.3096` / Spec `0.9754`) |
+| **`v2.3` Tier-1 Anti-Saturation (`<= 5%` 1-d.p.)** | **`23.12%` at `0.0%` (`FAIL`), `0` at `88/99`** | `223` unique 1-d.p. bins (vs `29` in `v2.2`), smooth Platt ranking without `88/99` clamps |
+| **`v2.3` Normal PTX Banner FP (`>= 5.3%`)** | **`0.25%` (`1 / 406`)**, clinical `>=12.7%`: `0.00%` | TB+ subset PTX banner FP: `12.18%` (`48 / 394`); clinical `>=12.7%`: `4.57%` (`18 / 394`) |
 | External Holdouts (`Radiopaedia 30` / `RM 29`) | **`NOT_CACHED_LOCALLY`** | Offline holdout images not yet present locally |

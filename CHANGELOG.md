@@ -2,6 +2,21 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.3.0-rc1] — 2026-12-06 (Round 3: Colab Pro L4 `v2.3` Artifacts, Platt Verification & Locked Tier-1 Gate)
+
+> **Colab Pro L4 Training:** Epoch 20 best (`Val Macro AUROC 0.9264`, `PTB 0.9982`, `PTX 0.9598`, `SPN 0.8196`, early-stopped at epoch 27; `overall ECE10 0.00228`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  
+> **Governance Verdict:** **`NO_GO`** (`Core Tier-1 Threshold Gate Not Met`) — live `v2.1.1-prod` on Cloud Run remains untouched (`spectrapkdkn-00024-g6q`).
+
+### Added / Changed (Round 3 `v2.3`)
+- **Downloaded & Wired Locked `v2.3` Artifacts (`artifacts_v2_3/`, `config/thresholds_v2.3.yaml`):** Synced `calibrator_v2_2.npz`, `calibration_report_v2.2.csv`, `thresholds_v2.3.yaml` (copied to `config/thresholds_v2.3.yaml` with `banner_threshold_pneumo: 0.053` / `5.3%` and locked `TB_ACT_INFILTRATE: 0.634` / `63.4%`, preserving `config/thresholds_v2.2.yaml`), `experiment_log.json`, and `dedup_verification_report_v2.2.json` (`0` Tier-1 leakage across `35,846` candidates, `29` blocked by `pHash64`, `909` internal duplicates removed, `34,908` clean retained), keeping `spectra_lhi_v2_2.ts` (`143.7 MB`) gitignored.
+- **Platt Calibration & 6-Head Suppression Verification:** Verified all 6 `PARAMETRIC_ONLY_TRIAGE_HEADS` (`TB_ACT_INFILTRATE`, `TB_ACT_CONSOLIDATION`, `TB_INACT_FIBROSIS`, `CA_SPN_NODULE`, `CA_MASS`, `CRIT_PNEUMOTHORAX`) use `selected_method=platt` (`parametric_only_enforced=True`), 11 calibrated classes achieve `ECE10 < 0.05`, and all 6 uncalibrated heads remain strictly suppressed (`suppressed_uncalibrated_max_prob == 0.0`). Updated `spectra_lhi_v2_runtime.py` and `evaluate_tier1_v2_2.py` to accept `LOCKED_VALIDATION_V2_*` status tags.
+- **Locked Tier-1 External Validation (`evaluate_tier1_v2_2.py`, `tier1_validation_report_v2.3.md`, `tier1_validation_metrics_v2.3.json`):** Evaluated `800` untouched Tier-1 CXRs (`4,477` clean TBX11K manifest rows audited, `tbx_hs_positive_violations = 0`) at locked `63.4%` with zero refitting:
+  - **Montgomery (`n=138`):** PTB AUROC `0.7709`, AUPRC `0.6984`, Sens `0.1552`, Spec `0.9750`, PPV `0.8182`, ECE10 `0.30083`; read-only `50%/30%/20%` Sens `0.1897`/`0.2586`/`0.3621` (Spec `0.9500`/`0.9125`/`0.9125`).
+  - **Shenzhen (`n=662`):** PTB AUROC `0.8530`, AUPRC `0.8716`, Sens `0.1250`, Spec `1.0000`, PPV `1.0000`, ECE10 `0.40341`; read-only `50%/30%/20%` Sens `0.1667`/`0.2560`/`0.3006` (Spec `1.0000`/`0.9969`/`0.9908`).
+  - **Combined (`n=800`):** PTB AUROC `0.8340`, AUPRC `0.8340`, Sens `0.1294` (`TP=51, FP=2, TN=404, FN=343`), Spec `0.9951`, PPV `0.9623`, NPV `0.5408`, ECE10 `0.38385`, `0/800` at `88/99%`, `223` unique 1-d.p. values (`23.12%` at `0.0%`); read-only `50%/30%/20%` Sens `0.1701`/`0.2563`/`0.3096` (Spec `0.9901`/`0.9803`/`0.9754`); PTX Normal-only banner FP (`>=5.3%`) **`0.25%` (`1/406`)**, clinical (`>=12.7%`) `0.00%`. Passed 9/13 gate checks; failed Combined AUROC `>=0.88`, Combined Sens `>=0.85`, ECE10 `<0.08`, and `<=5%` identical 1-d.p. concentration due to Colab-val-to-Tier-1 OOD logit/prior shift.
+
+---
+
 ## [v2.3.0-prep] — 2026-12-04 (Branch `v2.3-training`: Clean Multi-Hospital Pipeline & Colab Pro Notebook)
 
 > **Baseline Preservation:** Live `v2.1.1-prod` on Cloud Run (`main`, rev `spectrapkdkn-00024-g6q`) and `v2.2-training` (head `734fac5`) remain completely untouched.  
