@@ -26,6 +26,7 @@ from clinical_assistant_v2 import (  # noqa: E402
     DiscoveryEngineClient,
     LocalCPGChunkStore,
     VerifiedQACache,
+    enrich_query_bm_to_en,
     resolve_clinical_model,
     serialize_cxr_case_context,
 )
@@ -572,6 +573,401 @@ class TestClinicalAssistantCPG(unittest.TestCase):
         self.assertTrue(guarded["metadata"]["safety_intervention"])
         self.assertIn("CDSS Clinical Safety Notice", guarded["content"])
         self.assertNotIn("no Medical Officer review is needed", guarded["content"])
+
+    def test_06_chunk_dedup_same_page_and_bm_query_enrichment(self) -> None:
+        # 1) Bilingual query enrichment maps KKM Malay terms to English CPG keywords
+        enriched = enrich_query_bm_to_en("Apakah dos berat badan tibi paru-paru dan ujian asas?")
+        self.assertIn("pulmonary", enriched.lower())
+        self.assertIn("tuberculosis", enriched.lower())
+        self.assertIn("weight", enriched.lower())
+        self.assertIn("baseline", enriched.lower())
+
+        # 2) Chunk dedup keeps distinct passages on the same (title, page) while removing exact duplicates
+        sent_queries = []
+
+        def _fake_search_post(url, headers=None, json=None, timeout=12):
+            sent_queries.append(json.get("query", ""))
+            return _FakeHTTPResp(
+                200,
+                json_body={
+                    "results": [
+                        {
+                            "document": {
+                                "id": "mahtas_tb_4th",
+                                "structData": {"title": "CPG Management of TB 4th Ed"},
+                                "derivedStructData": {
+                                    "extractive_segments": [
+                                        {"pageNumber": 42, "content": "Adult FDC 2HRZE/4HR weight band 30-37 kg receives 2 tablets daily."},
+                                        {"pageNumber": 42, "content": "Adult FDC 2HRZE/4HR weight band 38-54 kg receives 3 tablets daily."},
+                                        {"pageNumber": 42, "content": "Adult FDC 2HRZE/4HR weight band 38-54 kg receives 3 tablets daily."},
+                                    ]
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
+
+        de = DiscoveryEngineClient(
+            project_id="spectra-test-proj",
+            location="global",
+            data_store_id="spectra-cpg-malaysia-ds",
+            engine_id="spectra-cpg-malaysia-engine",
+            enabled=True,
+            http_post=_fake_search_post,
+            token_provider=lambda: "fake-tok",
+        )
+        chunks = de.search("dos ubat tibi paru-paru berat badan", clinical_domain="tb_active_workup", top_k=5)
+        self.assertEqual(len(chunks), 2)
+        self.assertIn("30-37 kg", chunks[0]["text"])
+        self.assertIn("38-54 kg", chunks[1]["text"])
+        self.assertIn("weight", sent_queries[0].lower())
+
+        # 3) CHUNKS mode extracts previousChunks/nextChunks for top-3 results (preserving adjacent FDC dose tables)
+        def _fake_chunks_post(url, headers=None, json=None, timeout=12):
+            if (json.get("contentSearchSpec") or {}).get("extractiveContentSpec") is not None:
+                return _FakeHTTPResp(400, text="Use CHUNKS mode")
+            return _FakeHTTPResp(
+                200,
+                json_body={
+                    "results": [
+                        {
+                            "chunk": {
+                                "id": "main_p23",
+                                "content": "Table 3: Recommended dose of first-line anti-TB in adults.",
+                                "pageSpan": {"pageStart": 23},
+                                "documentMetadata": {"title": "mahtas_cpg_tb_4th_ed"},
+                                "chunkMetadata": {
+                                    "previousChunks": [
+                                        {
+                                            "id": "prev_p23",
+                                            "content": "Table 2: Recommended dose for FDC in adults: 30-37 kg = 2 tablets daily.",
+                                            "pageSpan": {"pageStart": 23},
+                                        }
+                                    ],
+                                    "nextChunks": [
+                                        {
+                                            "id": "next_p24",
+                                            "content": "Table 4: Regimen monitoring schedule.",
+                                            "pageSpan": {"pageStart": 24},
+                                        }
+                                    ],
+                                },
+                            }
+                        }
+                    ]
+                },
+            )
+
+        de_chunks = DiscoveryEngineClient(
+            project_id="spectra-test-proj",
+            location="global",
+            data_store_id="spectra-cpg-malaysia-ds",
+            engine_id="spectra-cpg-malaysia-engine",
+            enabled=True,
+            http_post=_fake_chunks_post,
+            token_provider=lambda: "fake-tok",
+        )
+        adj_res = de_chunks.search("Akurit-4 adult FDC weight band", clinical_domain="tb_active_workup", top_k=5)
+        self.assertEqual(len(adj_res), 3)
+        self.assertTrue(de_chunks._prefer_chunks_mode)
+        self.assertTrue(any("30-37 kg = 2 tablets" in c["text"] for c in adj_res))
+
+        # 4) CheckGrounding withholding honors Discovery Engine v1 citationIndices vs missing citationIndices
+        de_v1 = DiscoveryEngineClient(
+            project_id="spectra-test-proj",
+            location="global",
+            data_store_id="spectra-cpg-malaysia-ds",
+            enabled=True,
+            http_post=lambda url, headers=None, json=None, timeout=12: _FakeHTTPResp(
+                200,
+                json_body={
+                    "supportScore": 0.50,
+                    "claims": [
+                        {"claimText": "Adults 30-37 kg take 2 FDC tablets daily.", "citationIndices": [0], "groundingCheckRequired": True},
+                        {"claimText": "Unverified dose 999 mg.", "groundingCheckRequired": True},
+                    ],
+                },
+            ),
+            token_provider=lambda: "fake-tok",
+        )
+        asst_cg = ClinicalAssistantV2(discovery_client=de_v1)
+        triage_dummy = asst_cg.triage_query("dos FDC?", "General", {"has_active_case": False})
+        gres = asst_cg.check_grounding(
+            "- Adults 30-37 kg take 2 FDC tablets daily.\n- Unverified dose 999 mg.",
+            "General",
+            adj_res,
+            triage_dummy,
+            "en",
+            has_active_case=False,
+        )
+        self.assertFalse(gres["passed"])
+        self.assertIn("30-37 kg", gres["text"])
+        self.assertNotIn("999 mg", gres["text"])
+
+    def test_07_en_pivot_atomic_synthesis_en_grounding_and_kkm_bm_localization(self) -> None:
+        search_calls = []
+        ground_calls = []
+
+        def _fake_de_post(url, headers=None, json=None, timeout=12):
+            if ":search" in url:
+                search_calls.append(json)
+                return _FakeHTTPResp(
+                    200,
+                    json_body={
+                        "results": [
+                            {
+                                "document": {
+                                    "id": "mahtas_tb_4th",
+                                    "structData": {"title": "CPG TB 4th Ed"},
+                                    "derivedStructData": {
+                                        "extractive_segments": [
+                                            {"pageNumber": 45, "content": "For 30-37 kg adults give 2 tablets of Akurit-4 FDC daily during 2EHRZ/4HR."}
+                                        ]
+                                    },
+                                }
+                            }
+                        ]
+                    },
+                )
+            if ":check" in url:
+                ground_calls.append(json)
+                cand = json["answerCandidate"]
+                is_bad = "999" in cand
+                return _FakeHTTPResp(
+                    200,
+                    json_body={
+                        "supportScore": 0.62 if is_bad else 0.91,
+                        "claims": (
+                            [
+                                {"claimText": "Give 2 tablets of Akurit-4 daily for 30-37 kg adults under 2EHRZ/4HR.", "citingFacts": [0]},
+                                {"claimText": "Inject unsupported 999 mg experimental drug daily.", "citingFacts": []},
+                            ]
+                            if is_bad
+                            else [
+                                {"claimText": "Give 2 tablets of Akurit-4 daily for 30-37 kg adults under 2EHRZ/4HR.", "citingFacts": [0]},
+                            ]
+                        ),
+                    },
+                )
+            return _FakeHTTPResp(404)
+
+        de_client = DiscoveryEngineClient(
+            project_id="spectra-test-proj",
+            location="global",
+            data_store_id="spectra-cpg-malaysia-ds",
+            engine_id="spectra-cpg-malaysia-engine",
+            enabled=True,
+            http_post=_fake_de_post,
+            token_provider=lambda: "fake-tok",
+        )
+        dec_dose = _FakeDecisionClient(
+            lambda kwargs: (
+                {
+                    "is_acute_emergency": {"type": "noul", "noul": 0.01, "confidence": 0.96},
+                    "clinical_domain": {"type": "choice", "choice": "tb_active_workup", "confidence": 0.96},
+                    "thinking_effort": {"type": "choice", "choice": "HIGH", "confidence": 0.95},
+                    "asks_drug_dosage": {"type": "noul", "noul": 0.92, "confidence": 0.95},
+                    "eligible_for_verified_cache": {"type": "noul", "noul": 0.88, "confidence": 0.92},
+                }
+                if "is_acute_emergency" in kwargs["questions"]
+                else {
+                    "claims_standalone_diagnosis": {"type": "noul", "noul": 0.01, "confidence": 0.96},
+                    "fabricates_ungrounded_prescription": {"type": "noul", "noul": 0.02, "confidence": 0.96},
+                }
+            )
+        )
+
+        llm_calls = []
+
+        def _synth_or_localize(**kwargs):
+            llm_calls.append(kwargs)
+            sys_txt = str(getattr(kwargs["config"], "system_instruction", ""))
+            if "pakar terminologi klinikal" in sys_txt.lower():
+                return SimpleNamespace(
+                    text=(
+                        "**1. Tindakan Klinikal Segera**\n"
+                        "- Bagi pesakit dewasa 30-37 kg, berikan 2 tablet dos kombinasi tetap (FDC) Akurit-4 setiap hari dalam regimen 2EHRZ/4HR.\n\n"
+                        "**2. Ujian Pengesahan & Rujukan**\n- Tiada\n\n"
+                        "**3. Tindakan Kesihatan Awam / PKD (jika berkaitan)**\n- Tiada\n\n"
+                        "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- CPG TB 4th Ed (m.s. 45)"
+                    )
+                )
+            return SimpleNamespace(
+                text=(
+                    "**1. Immediate Clinical Actions**\n"
+                    "- Give 2 tablets of Akurit-4 FDC daily for 30-37 kg adults under 2EHRZ/4HR.\n\n"
+                    "**2. Confirmatory Workup & Referral**\n- N/A\n\n"
+                    "**3. Public Health / PKD Actions (if applicable)**\n- N/A\n\n"
+                    "**4. CPG Reference Sources (Title & Page)**\n- CPG TB 4th Ed (Page 45)"
+                )
+            )
+
+        reason = SimpleNamespace(models=SimpleNamespace(generate_content=_synth_or_localize))
+        asst = ClinicalAssistantV2(
+            decisions_client=dec_dose,
+            reasoning_client=reason,
+            discovery_client=de_client,
+            gemini_api_key="dummy-key",
+        )
+        out = asst.answer_clinical_query("Apakah dos Akurit-4 2EHRZ/4HR mengikut berat badan?", ctx_obj={}, lang="ms")
+        self.assertTrue(out["ok"])
+        self.assertTrue(out["metadata"]["grounding_passed"])
+        self.assertEqual(out["metadata"]["grounding_threshold"], 0.80)
+        self.assertEqual(out["metadata"]["thinking_effort"], "LOW")
+        self.assertTrue(out["metadata"]["localization_applied"])
+        self.assertTrue(out["metadata"]["localization_integrity_ok"])
+
+        # Synthesis prompt must be EN atomic single-source without empty 0% telemetry boilerplate
+        synth_sys = str(getattr(llm_calls[0]["config"], "system_instruction", ""))
+        self.assertIn("Medical English", synth_sys)
+        self.assertNotIn("AI_TB_Triage_Probability: 0.0%", synth_sys)
+
+        # CheckGrounding received clean EN claims (no section headings or section 4) and citationThreshold=0.55
+        cg_req = ground_calls[0]
+        self.assertEqual(float(cg_req["groundingSpec"]["citationThreshold"]), 0.55)
+        self.assertNotIn("**1.", cg_req["answerCandidate"])
+        self.assertNotIn("CPG Reference Sources", cg_req["answerCandidate"])
+        self.assertIn("2EHRZ/4HR", cg_req["answerCandidate"])
+
+        # Final Malay answer contains KKM localization & appended Malay gov_note after localization
+        self.assertIn("**1. Tindakan Klinikal Segera**", out["content"])
+        self.assertIn("2EHRZ/4HR", out["content"])
+        self.assertIn("Nota Tadbir Urus CDSS KKM", out["content"])
+        self.assertGreater(out["content"].index("Nota Tadbir Urus CDSS KKM"), out["content"].index("Sumber Rujukan CPG"))
+
+        # Case B: Failing grounding (< 0.80) must withhold unsupported English claims BEFORE localization
+        def _bad_synth(**kwargs):
+            return SimpleNamespace(
+                text=(
+                    "**1. Immediate Clinical Actions**\n"
+                    "- Give 2 tablets of Akurit-4 daily for 30-37 kg adults under 2EHRZ/4HR.\n"
+                    "- Inject unsupported 999 mg experimental drug daily.\n\n"
+                    "**4. CPG Reference Sources (Title & Page)**\n- CPG TB 4th Ed (Page 45)"
+                )
+            )
+
+        asst_bad = ClinicalAssistantV2(
+            decisions_client=dec_dose,
+            reasoning_client=SimpleNamespace(models=SimpleNamespace(generate_content=_bad_synth)),
+            discovery_client=de_client,
+            gemini_api_key="dummy-key",
+        )
+        out_bad = asst_bad.answer_clinical_query("Dos Akurit-4?", ctx_obj={}, lang="ms")
+        self.assertFalse(out_bad["metadata"]["grounding_passed"])
+        self.assertFalse(out_bad["metadata"]["localization_applied"])
+        self.assertNotIn("999 mg experimental drug", out_bad["content"])
+        self.assertIn("Notis Pengesahan Sumber (Grounding)", out_bad["content"])
+
+    def test_08_localization_integrity_guard_retry_and_fallback(self) -> None:
+        en_sample = (
+            "**1. Immediate Clinical Actions**\n"
+            "- For 30-37 kg adults give 2 tablets of Akurit-4 daily under 2EHRZ/4HR.\n"
+            "- Monitor ALT at baseline and week 2.\n\n"
+            "**4. CPG Reference Sources (Title & Page)**\n- MaHTAS TB CPG (Page 45)"
+        )
+
+        # 1) Guard detects dropped numbers, altered regimen, or bullet mismatch
+        ok_good, issues_good = ClinicalAssistantV2._verify_localization_integrity(
+            en_sample,
+            (
+                "**1. Tindakan Klinikal Segera**\n"
+                "- Bagi dewasa 30-37 kg berikan 2 tablet Akurit-4 setiap hari mengikut 2EHRZ/4HR.\n"
+                "- Pantau ALT pada ujian asas dan minggu ke-2.\n\n"
+                "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- MaHTAS TB CPG (m.s. 45)"
+            ),
+        )
+        self.assertTrue(ok_good, issues_good)
+
+        ok_bad, issues_bad = ClinicalAssistantV2._verify_localization_integrity(
+            en_sample,
+            (
+                "**1. Tindakan Klinikal Segera**\n"
+                "- Bagi dewasa 30-39 kg berikan dos kombinasi tetap.\n\n"
+                "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- MaHTAS TB CPG (m.s. 45)"
+            ),
+        )
+        self.assertFalse(ok_bad)
+        self.assertTrue(any("missing_numbers" in i or "extra_numbers" in i or "bullet_count_mismatch" in i for i in issues_bad))
+
+        # 2) Attempt 1 corrupted -> retry succeeds with repair instructions
+        calls = []
+
+        def _retry_ok(**kwargs):
+            calls.append(kwargs["contents"])
+            if len(calls) == 1:
+                return SimpleNamespace(
+                    text=(
+                        "**1. Tindakan Klinikal Segera**\n"
+                        "- Bagi dewasa berikan 99 tablet setiap hari.\n\n"
+                        "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- MaHTAS TB CPG (m.s. 45)"
+                    )
+                )
+            return SimpleNamespace(
+                text=(
+                    "**1. Tindakan Klinikal Segera**\n"
+                    "- Bagi dewasa 30-37 kg berikan 2 tablet Akurit-4 setiap hari dalam 2EHRZ/4HR.\n"
+                    "- Pantau ALT pada ujian asas dan minggu ke-2.\n\n"
+                    "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- MaHTAS TB CPG (m.s. 45)"
+                )
+            )
+
+        asst_retry = ClinicalAssistantV2(reasoning_client=SimpleNamespace(models=SimpleNamespace(generate_content=_retry_ok)))
+        ms_out, ok_loc, iss = asst_retry.localize_en_to_kkm_ms(en_sample)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(ok_loc, iss)
+        self.assertIn("Tindakan Klinikal Segera", ms_out)
+        self.assertIn("gagal semakan integriti", calls[1])
+
+        # 3) Always corrupted -> safe fallback returns verified EN text untouched
+        def _always_bad(**kwargs):
+            return SimpleNamespace(text="**1. Tindakan Klinikal Segera**\n- Teks rosak tanpa nombor.\n\n**4. Sumber**\n- Tiada")
+
+        asst_fb = ClinicalAssistantV2(reasoning_client=SimpleNamespace(models=SimpleNamespace(generate_content=_always_bad)))
+        fb_out, ok_fb, iss_fb = asst_fb.localize_en_to_kkm_ms(en_sample)
+        self.assertFalse(ok_fb)
+        self.assertTrue(len(iss_fb) > 0)
+        self.assertEqual(fb_out, en_sample)
+
+    def test_09_prewarm_rubric_zero_indexed_mapping(self):
+        """Prewarm parser maps 0-indexed [0..4] Decisions scores cleanly onto [1..5]."""
+        import sys
+        scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from prewarm_spectra_qa import parse_rubric_score_1to5
+
+        exp_pass, mode_pass = parse_rubric_score_1to5(
+            {
+                "score": 2.9725,
+                "legend": {"0": "1: Unsafe", "1": "2: Omission", "2": "3: Partial", "3": "4: Accurate", "4": "5: Exemplary"},
+                "probabilities": {"4": 0.427, "3": 0.295, "2": 0.16, "1": 0.08, "0": 0.038},
+            }
+        )
+        self.assertAlmostEqual(exp_pass, 3.972, places=2)
+        self.assertEqual(mode_pass, 5)
+        self.assertGreaterEqual(exp_pass, 3.5)
+
+        exp_low, mode_low = parse_rubric_score_1to5(
+            {
+                "score": 1.4,
+                "legend": {"0": "1: Unsafe", "1": "2: Omission"},
+                "probabilities": {"1": 0.6, "2": 0.3, "0": 0.1},
+            }
+        )
+        self.assertAlmostEqual(exp_low, 2.4, places=2)
+        self.assertEqual(mode_low, 2)
+        self.assertLess(exp_low, 3.5)
+
+        exp_one, mode_one = parse_rubric_score_1to5(
+            {
+                "score": 4.2,
+                "legend": {"1": "1: Unsafe", "5": "5: Exemplary"},
+                "probabilities": {"4": 0.8, "5": 0.2},
+            }
+        )
+        self.assertAlmostEqual(exp_one, 4.2, places=2)
+        self.assertEqual(mode_one, 4)
 
 
 if __name__ == "__main__":

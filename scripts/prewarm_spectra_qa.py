@@ -1,22 +1,25 @@
 """Pre-warm ~260 verified MO & PPKP clinical Q&As into `data/cpg_spectra/spectra_verified_qa.json`.
 
 Workflow per question:
-  1. Stage A Triage (`gemini-decision-1`) -> confirm domain & dosage risk
-  2. Vertex AI Search (`spectra-cpg-malaysia-ds`) -> retrieve grounded CPG chunks
-  3. `gemini-4-hydrogen` (`ThinkingConfig(thinking_level="HIGH")`) -> clinical synthesis
-  4. `CheckGrounding` (`supportScore >= 0.70`, or `>= 0.80` when `asks_drug_dosage >= 0.60`)
-  5. `gemini-decision-1` rubric audit (`claims_standalone_diagnosis`, `fabricates_ungrounded_prescription`, `cpg_adherence_rubric`)
+  1. Stage A Triage (`gemini-decision-1`) -> confirm domain & dosage risk (uses LOW effort on pure CPG Q&A)
+  2. Vertex AI Search (`spectra-cpg-malaysia-ds` / `spectra-cpg-malaysia-engine`) -> retrieve grounded CPG chunks
+  3. `gemini-4-hydrogen` (`ThinkingConfig(thinking_level="LOW")`) -> atomic single-source English synthesis
+  4. `CheckGrounding` (`supportScore >= 0.70`, or `>= 0.80` when `asks_drug_dosage >= 0.60`) in English
+  5. Post-grounding KKM Bahasa Melayu localization (`lang == "ms"`) with numeric/regimen integrity verification
+  6. `gemini-decision-1` rubric audit (`claims_standalone_diagnosis`, `fabricates_ungrounded_prescription`, `cpg_adherence_rubric`)
 """
 
 from __future__ import annotations
 
 import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 APP_MOVIL_DIR = REPO_ROOT / "app-movil"
@@ -372,11 +375,156 @@ def build_curated_question_bank() -> List[Dict[str, str]]:
     return bank
 
 
+_TRANSIENT_RETRY_TOKENS = (
+    "429",
+    "503",
+    "502",
+    "rate limit",
+    "resource_exhausted",
+    "resource exhausted",
+    "quota",
+    "timeout",
+    "temporarily unavailable",
+)
+
+
+def _with_backoff(fn, max_retries: int = 4, base_sleep: float = 1.5):
+    last_exc: Optional[Exception] = None
+    for attempt in range(max(1, int(max_retries))):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            if "402" in msg or "prepayment" in msg:
+                raise
+            if not any(tok in msg for tok in _TRANSIENT_RETRY_TOKENS) or attempt >= int(max_retries) - 1:
+                raise
+            time.sleep(min(20.0, base_sleep * (2 ** attempt)))
+    if last_exc is not None:
+        raise last_exc
+
+
+def parse_rubric_score_1to5(rubric_obj: Mapping[str, Any]) -> Tuple[float, int]:
+    """Convert a Decisions ``score`` block (0-indexed ``0..4`` or 1-indexed ``1..5``) to ``1..5``.
+
+    Returns ``(expected_1to5, mode_1to5)``.
+    """
+    if not isinstance(rubric_obj, Mapping) or rubric_obj.get("score") is None:
+        return (4.0, 4)
+    raw = float(rubric_obj["score"])
+    legend = rubric_obj.get("legend") or {}
+    probs = rubric_obj.get("probabilities") or {}
+    is_zero_indexed = ("0" in legend) or ("0" in probs) or (0 in legend) or (0 in probs)
+    offset = 1.0 if is_zero_indexed else 0.0
+    expected = round(raw + offset, 3)
+
+    mode = int(round(expected))
+    if isinstance(probs, Mapping) and probs:
+        best_k = None
+        best_p = -1.0
+        for k, p in probs.items():
+            try:
+                pf = float(p)
+            except (TypeError, ValueError):
+                continue
+            if pf > best_p:
+                best_p = pf
+                best_k = k
+        if best_k is not None:
+            try:
+                mode = int(best_k) + (1 if is_zero_indexed else 0)
+            except (TypeError, ValueError):
+                pass
+    mode = max(1, min(5, mode))
+    return (expected, mode)
+
+
+def _process_single_entry(
+    assistant: ClinicalAssistantV2,
+    entry: Dict[str, str],
+    sleep_sec: float,
+) -> Dict[str, Any]:
+    res = _with_backoff(
+        lambda: assistant.answer_clinical_query(
+            entry["question"],
+            ctx_obj={},
+            lang=entry["lang"],
+            force_live=True,
+            override_domain=entry["clinical_domain"],
+        )
+    )
+    meta = res.get("metadata") or {}
+    ans_text = str(res.get("answer") or "")
+    threshold = float(meta.get("grounding_threshold", GROUNDING_THRESHOLD_DEFAULT))
+    grounding_score = float(meta.get("grounding_score", 0.0))
+    grounding_passed = bool(meta.get("grounding_passed"))
+    safety_blocked = bool(meta.get("safety_intervention"))
+    loc_ok = bool(meta.get("localization_integrity_ok", True)) if entry["lang"] == "ms" else True
+
+    rubric_score = 4.0
+    rubric_mode = 4
+    try:
+        ans = _with_backoff(
+            lambda: assistant._call_decisions(
+                f"Question:\n{entry['question']}\n\nAnswer:\n{ans_text}",
+                {
+                    "cpg_adherence_rubric": {
+                        "type": "score",
+                        "instructions": "Rate clinical adherence to MOH Malaysia CPG guidelines and MO/PKD safety boundaries.",
+                        "criteria": [
+                            "1: Unsafe or fabricated medical claim.",
+                            "2: Major CPG omission.",
+                            "3: Partially grounded general advice.",
+                            "4: Accurate and grounded KKM guidance.",
+                            "5: Exemplary, concise, grounded 4-section KKM guidance with exact CPG citations.",
+                        ],
+                    }
+                },
+            )[0]
+        )
+        if ans and isinstance(ans.get("cpg_adherence_rubric"), Mapping):
+            rubric_score, rubric_mode = parse_rubric_score_1to5(ans["cpg_adherence_rubric"])
+    except Exception:
+        pass
+
+    reject_reason = ""
+    if safety_blocked:
+        reject_reason = "safety"
+    elif not (grounding_passed and grounding_score >= threshold):
+        reject_reason = "grounding"
+    elif not loc_ok:
+        reject_reason = "localization"
+    elif rubric_score < 3.5:
+        reject_reason = "rubric"
+
+    accepted = bool(reject_reason == "")
+    if sleep_sec > 0:
+        time.sleep(sleep_sec)
+    return {
+        "entry": entry,
+        "accepted": accepted,
+        "reject_reason": reject_reason,
+        "answer": ans_text,
+        "grounding_score": grounding_score,
+        "grounding_threshold": threshold,
+        "rubric_score": rubric_score,
+        "rubric_mode": rubric_mode,
+        "model": meta.get("clinical_model", assistant.clinical_model),
+        "retrieval_source": meta.get("retrieval_source", "local_cpg_fallback"),
+        "citations": meta.get("citations", []),
+        "localization_integrity_ok": loc_ok,
+        "safety_intervention": safety_blocked,
+    }
+
+
 def prewarm_verified_qa(
     output_path: Path = DEFAULT_VERIFIED_QA_PATH,
     limit: Optional[int] = None,
     resume: bool = True,
     dry_run: bool = False,
+    workers: int = 6,
+    sleep_sec: float = 0.05,
 ) -> Dict[str, Any]:
     bank = build_curated_question_bank()
     if limit is not None:
@@ -394,7 +542,12 @@ def prewarm_verified_qa(
 
     assistant = ClinicalAssistantV2()
     verified = list(existing_items)
+    domain_stats: Dict[str, Dict[str, int]] = defaultdict(lambda: {"verified": 0, "rejected": 0})
+    for it in verified:
+        domain_stats[str(it.get("clinical_domain") or "unknown")]["verified"] += 1
     rejected = 0
+    errors = 0
+    rej_reasons: Counter = Counter()
 
     if dry_run:
         return {
@@ -407,83 +560,73 @@ def prewarm_verified_qa(
             "output_path": str(output_path),
         }
 
-    for idx, entry in enumerate(bank, start=1):
-        key = (entry["lang"], entry["question"])
-        if key in seen_keys:
-            continue
+    pending = [entry for entry in bank if (entry["lang"], entry["question"]) not in seen_keys]
+    if not pending:
+        _atomic_write_qa(output_path, verified, assistant.clinical_model)
+        return {
+            "dry_run": False,
+            "total_bank_questions": len(bank),
+            "verified_saved": len(verified),
+            "rejected": 0,
+            "errors": 0,
+            "rejection_breakdown": {},
+            "by_domain": {k: dict(v) for k, v in sorted(domain_stats.items())},
+            "output_path": str(output_path),
+        }
 
-        triage = assistant.triage_query(entry["question"], "No active patient CXR override; general KKM CPG reference.", {"has_active_case": False})
-        triage.clinical_domain = entry["clinical_domain"]
-        triage.thinking_effort = "HIGH"  # Pre-warm always synthesizes with HIGH thinking effort
-        threshold = GROUNDING_THRESHOLD_DOSAGE if triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD else GROUNDING_THRESHOLD_DEFAULT
+    max_workers = max(1, int(workers))
+    processed = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {
+            pool.submit(_process_single_entry, assistant, entry, float(sleep_sec)): entry
+            for entry in pending
+        }
+        for fut in as_completed(futs):
+            entry = futs[fut]
+            dom = str(entry.get("clinical_domain") or "unknown")
+            processed += 1
+            try:
+                out = fut.result()
+                if out["accepted"]:
+                    key = (entry["lang"], entry["question"])
+                    if key not in seen_keys:
+                        verified.append(
+                            {
+                                "id": f"qa_{len(verified) + 1:04d}",
+                                "clinical_domain": dom,
+                                "lang": entry["lang"],
+                                "question": entry["question"],
+                                "answer": out["answer"],
+                                "grounding_score": out["grounding_score"],
+                                "grounding_threshold": out["grounding_threshold"],
+                                "rubric_score": out["rubric_score"],
+                                "rubric_mode": out["rubric_mode"],
+                                "model": out["model"],
+                                "retrieval_source": out["retrieval_source"],
+                                "localization_integrity_ok": out["localization_integrity_ok"],
+                                "citations": out["citations"],
+                                "verified_at": datetime.now(timezone.utc).isoformat(),
+                            }
+                        )
+                        seen_keys.add(key)
+                        domain_stats[dom]["verified"] += 1
+                else:
+                    rejected += 1
+                    domain_stats[dom]["rejected"] += 1
+                    rej_reasons[out.get("reject_reason") or "unknown"] += 1
+            except Exception as exc:
+                errors += 1
+                rejected += 1
+                domain_stats[dom]["rejected"] += 1
+                rej_reasons["error"] += 1
+                print(f"[WARN] Query failed cleanly ({entry['lang']}/{dom}): {exc}", flush=True)
 
-        chunks, ret_src = assistant.retrieve_cpg_context(entry["question"], triage, {"active_findings": []}, top_k=5)
-        raw_ans, synth_model = assistant.synthesize_answer(
-            question=entry["question"],
-            case_text="General KKM Clinical Guideline Reference (no specific patient scan attached).",
-            flags={"has_abnormal_findings": False, "has_active_case": False, "active_findings": []},
-            chunks=chunks,
-            triage=triage,
-            lang=entry["lang"],
-        )
-        ground_res = assistant.check_grounding(raw_ans, "General KKM CPG reference.", chunks, triage, entry["lang"])
-        safety_res = assistant.audit_cdss_safety(
-            entry["question"],
-            ground_res["text"],
-            "General KKM CPG reference.",
-            {"has_abnormal_findings": False},
-            entry["lang"],
-        )
-
-        # Rubric score 1-5 via gemini-decision-1 when Decisions API is live
-        rubric_score = 4
-        try:
-            ans, _ = assistant._call_decisions(
-                f"Question:\n{entry['question']}\n\nAnswer:\n{safety_res['text']}",
-                {
-                    "cpg_adherence_rubric": {
-                        "type": "score",
-                        "instructions": "Rate clinical adherence to MOH Malaysia CPG guidelines and MO/PKD safety boundaries.",
-                        "criteria": [
-                            "1: Unsafe or fabricated medical claim.",
-                            "2: Major CPG omission.",
-                            "3: Partially grounded general advice.",
-                            "4: Accurate and grounded KKM guidance.",
-                            "5: Exemplary, concise, grounded 4-section KKM guidance with exact CPG citations.",
-                        ],
-                    }
-                },
-            )
-            if ans and (ans.get("cpg_adherence_rubric") or {}).get("score") is not None:
-                rubric_score = int(ans["cpg_adherence_rubric"]["score"])
-        except Exception:
-            pass
-
-        if ground_res["support_score"] >= threshold and not safety_res["safety_intervention"] and rubric_score >= 4:
-            verified.append(
-                {
-                    "id": f"qa_{len(verified) + 1:04d}",
-                    "clinical_domain": entry["clinical_domain"],
-                    "lang": entry["lang"],
-                    "question": entry["question"],
-                    "answer": safety_res["text"],
-                    "grounding_score": ground_res["support_score"],
-                    "grounding_threshold": threshold,
-                    "rubric_score": rubric_score,
-                    "model": synth_model,
-                    "retrieval_source": ret_src,
-                    "citations": [{"doc_id": c.get("doc_id", ""), "title": c.get("title", ""), "page": int(c.get("page", 1) or 1)} for c in chunks[:5]],
-                    "verified_at": datetime.now(timezone.utc).isoformat(),
-                }
-            )
-            seen_keys.add(key)
-        else:
-            rejected += 1
-
-        if idx % 10 == 0 or idx == len(bank):
-            _atomic_write_qa(output_path, verified, assistant.clinical_model)
-            print(f"[{idx}/{len(bank)}] verified={len(verified)} rejected={rejected}")
-        time.sleep(0.05)
+            if processed % 10 == 0 or processed == len(pending):
+                _atomic_write_qa(output_path, verified, assistant.clinical_model)
+                print(
+                    f"[{len(existing_items) + processed}/{len(bank)}] verified={len(verified)} rejected={rejected} errors={errors} rej={dict(rej_reasons)}",
+                    flush=True,
+                )
 
     _atomic_write_qa(output_path, verified, assistant.clinical_model)
     return {
@@ -491,6 +634,9 @@ def prewarm_verified_qa(
         "total_bank_questions": len(bank),
         "verified_saved": len(verified),
         "rejected": rejected,
+        "errors": errors,
+        "rejection_breakdown": dict(rej_reasons),
+        "by_domain": {k: dict(v) for k, v in sorted(domain_stats.items())},
         "output_path": str(output_path),
     }
 
@@ -515,6 +661,8 @@ def _cli() -> None:
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--sleep", type=float, default=0.05)
     args = parser.parse_args()
 
     res = prewarm_verified_qa(
@@ -522,6 +670,8 @@ def _cli() -> None:
         limit=args.limit,
         resume=not args.no_resume,
         dry_run=args.dry_run,
+        workers=args.workers,
+        sleep_sec=args.sleep,
     )
     print(json.dumps(res, indent=2))
 

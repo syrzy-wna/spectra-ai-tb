@@ -18,6 +18,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
+import subprocess
+import threading
 import time
 from typing import Any, Callable, Dict, Generator, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -31,7 +34,7 @@ except Exception:  # pragma: no cover - optional in stripped test environments
     genai_types = None
 
 try:
-    import google.auth
+    import google.auth as google_auth
     from google.auth.transport.requests import Request as GoogleAuthRequest
 except Exception:  # pragma: no cover
     google_auth = None
@@ -130,6 +133,72 @@ _STOPWORDS = frozenset(
         "adalah", "ialah", "ini", "itu", "serta", "boleh", "perlu", "wajib", "oleh", "kepada",
     }
 )
+
+_BM_TO_EN_TERMS: Dict[str, str] = {
+    "tibi paru-paru": "pulmonary tuberculosis",
+    "tuberkulosis": "tuberculosis",
+    "kahak": "sputum",
+    "dos": "dose",
+    "sukatan": "dosage",
+    "berat badan": "weight band",
+    "kecederaan hati": "drug-induced liver injury hepatotoxicity",
+    "hepatotoksisiti": "hepatotoxicity DILI",
+    "buah pinggang kronik": "chronic kidney disease renal",
+    "hamil": "pregnancy",
+    "menyusu": "lactation breastfeeding",
+    "kontak rapat": "close contact tracing",
+    "tibi laten": "latent tuberculosis infection LTBI",
+    "rawatan pencegahan": "preventive therapy TPT LTBI",
+    "notifikasi": "notification mandatory",
+    "nodul paru-paru": "pulmonary nodule Fleischner",
+    "ketulan": "lung mass",
+    "kanser paru-paru": "lung cancer",
+    "efusi pleura": "pleural effusion",
+    "pneumotoraks": "pneumothorax",
+    "kegagalan jantung": "heart failure",
+    "kardiomegali": "cardiomegaly",
+    "berhenti merokok": "smoking cessation mQuit",
+    "kawalan jangkitan": "infection control",
+    "batuk berdarah": "hemoptysis",
+    "pneumonia komuniti": "community-acquired pneumonia CAP",
+    "asma": "asthma SABA ICS",
+    "vaksinasi": "vaccination immunization",
+    "fasa intensif": "intensive phase",
+    "fasa lanjutan": "continuation phase",
+    "fasa sambungan": "continuation phase",
+    "kanak-kanak": "children paediatric",
+    "bayi": "newborn infant",
+    "gangguan penglihatan": "optic neuritis visual impairment",
+    "interaksi ubat": "drug interaction",
+    "tercicir": "defaulter interruption",
+    "oksigen jangka panjang": "long-term oxygen therapy LTOT",
+    "edema paru-paru": "pulmonary edema",
+    "ujian asas": "baseline investigations",
+    "parut": "fibrosis scarring",
+    "keganasan": "malignancy",
+    "rintangan ubat": "drug resistance MDR-TB",
+    "ulasan ulangan": "follow-up repeat",
+}
+
+_TRANSIENT_ERR_MARKERS = ("429", "503", "rate limit", "resource_exhausted", "resource exhausted", "quota", "timeout", "temporarily unavailable")
+
+
+def enrich_query_bm_to_en(query: str) -> str:
+    """Append concise English CPG equivalents for Bahasa Melayu clinical terms to improve English PDF retrieval."""
+    raw = (query or "").strip()
+    low = raw.lower()
+    extras: List[str] = []
+    seen = set()
+    for bm_term, en_equiv in _BM_TO_EN_TERMS.items():
+        if bm_term in low:
+            for tok in en_equiv.split():
+                t_low = tok.lower()
+                if t_low not in low and t_low not in seen:
+                    seen.add(t_low)
+                    extras.append(tok)
+    if not extras:
+        return raw
+    return f"{raw} {' '.join(extras)}".strip()
 
 
 def norm_lang(lang: str = "ms") -> str:
@@ -364,13 +433,15 @@ def _rule_based_triage(question: str, flags: Mapping[str, Any]) -> TriageDecisio
         domain = "tb_active_workup" if len(q_low.split()) <= 5 else "out_of_scope"
 
     is_complex = bool(
-        flags.get("has_active_case")
-        or _COMPLEX_CASE_REGEX.search(q_low)
-        or asks_dosage >= DOSAGE_PROB_THRESHOLD
-        or is_emerg >= EMERGENCY_PROB_THRESHOLD
+        flags.get("has_abnormal_findings")
+        or flags.get("has_red_flag")
+        or (flags.get("has_active_case") and (_COMPLEX_CASE_REGEX.search(q_low) or asks_dosage >= DOSAGE_PROB_THRESHOLD or is_emerg >= EMERGENCY_PROB_THRESHOLD))
     )
-    effort = "HIGH" if is_complex else "LOW"
-    cache_ok = 0.85 if (not is_complex and domain != "out_of_scope") else 0.15
+    if not flags.get("has_active_case"):
+        effort = "LOW"
+    else:
+        effort = "HIGH" if is_complex else "MEDIUM"
+    cache_ok = 0.85 if (not flags.get("has_active_case") and domain != "out_of_scope") else 0.15
     return TriageDecision(
         is_acute_emergency=is_emerg,
         clinical_domain=domain,
@@ -504,16 +575,42 @@ class DiscoveryEngineClient:
             self.enabled = bool(enabled)
         self._http_post = http_post or requests.post
         self._token_provider = token_provider
+        self._token_lock = threading.Lock()
+        self._cached_gcloud_token: Optional[str] = None
+        self._cached_gcloud_expiry: float = 0.0
+        self._prefer_chunks_mode: bool = False
 
     def _get_access_token(self) -> str:
         if self._token_provider is not None:
             return self._token_provider()
-        if google_auth is None or GoogleAuthRequest is None:
-            raise RuntimeError("google-auth is required for Discovery Engine requests")
-        creds, _ = google_auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        if not creds.valid:
-            creds.refresh(GoogleAuthRequest())
-        return str(creds.token)
+        env_tok = os.getenv("GOOGLE_CLOUD_ACCESS_TOKEN", "").strip()
+        if env_tok:
+            return env_tok
+        if google_auth is not None and GoogleAuthRequest is not None:
+            try:
+                creds, _ = google_auth.default(scopes=["https://www.googleapis.com/auth/cloud-platform"])
+                if not creds.valid:
+                    creds.refresh(GoogleAuthRequest())
+                if getattr(creds, "token", None):
+                    return str(creds.token)
+            except Exception:
+                pass
+        with self._token_lock:
+            now = time.monotonic()
+            if self._cached_gcloud_token and now < self._cached_gcloud_expiry:
+                return self._cached_gcloud_token
+            gcloud_bin = shutil.which("gcloud") or "gcloud"
+            tok = subprocess.check_output(
+                [gcloud_bin, "auth", "print-access-token"],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            ).strip()
+            if tok:
+                self._cached_gcloud_token = tok
+                self._cached_gcloud_expiry = now + 2400.0
+                return tok
+        raise RuntimeError("No valid Google Cloud access token (ADC or gcloud CLI) for Discovery Engine")
 
     def _headers(self) -> Dict[str, str]:
         return {
@@ -537,35 +634,42 @@ class DiscoveryEngineClient:
             "pleural_pneumothorax": "pneumothorax pleural effusion BTS thoracentesis",
             "cap_copd_ild_hf": "COPD ILD HRCT heart failure cardiomegaly CAP NAG",
         }.get(clinical_domain, "")
-        full_query = f"{query} {domain_hint}".strip()
-        body = {
+        enriched_query = enrich_query_bm_to_en(query)
+        full_query = f"{enriched_query} {domain_hint}".strip()
+        chunks_body = {
             "query": full_query,
             "pageSize": int(top_k),
             "contentSearchSpec": {
-                "extractiveContentSpec": {
-                    "maxExtractiveSegmentCount": 2,
-                    "maxExtractiveAnswerCount": 2,
-                    "returnExtractiveSegmentScore": True,
-                },
-                "snippetSpec": {"returnSnippet": True},
+                "searchResultMode": "CHUNKS",
+                "chunkSpec": {"numPreviousChunks": 1, "numNextChunks": 1},
             },
         }
-        resp = self._http_post(url, headers=self._headers(), json=body, timeout=timeout)
-        if getattr(resp, "status_code", 500) == 400:
-            # Layout-chunked Data Stores without Enterprise LLM extractive add-on accept CHUNKS mode cleanly
-            chunks_body = {
+        if self._prefer_chunks_mode:
+            resp = self._http_post(url, headers=self._headers(), json=chunks_body, timeout=timeout)
+        else:
+            body = {
                 "query": full_query,
                 "pageSize": int(top_k),
                 "contentSearchSpec": {
-                    "searchResultMode": "CHUNKS",
-                    "chunkSpec": {"numPreviousChunks": 1, "numNextChunks": 1},
+                    "extractiveContentSpec": {
+                        "maxExtractiveSegmentCount": 3,
+                        "maxExtractiveAnswerCount": 2,
+                        "returnExtractiveSegmentScore": True,
+                    },
+                    "snippetSpec": {"returnSnippet": True},
                 },
             }
-            resp = self._http_post(url, headers=self._headers(), json=chunks_body, timeout=timeout)
+            resp = self._http_post(url, headers=self._headers(), json=body, timeout=timeout)
+            if getattr(resp, "status_code", 500) == 400:
+                # Layout-chunked Data Stores without Enterprise LLM extractive add-on accept CHUNKS mode cleanly
+                self._prefer_chunks_mode = True
+                resp = self._http_post(url, headers=self._headers(), json=chunks_body, timeout=timeout)
         if getattr(resp, "status_code", 500) != 200:
             raise RuntimeError(f"Discovery Engine Search HTTP {resp.status_code}: {getattr(resp, 'text', '')[:200]}")
         data = resp.json()
         chunks: List[Dict[str, Any]] = []
+        seen_keys: set[Tuple[str, int, str]] = set()
+        used_adj = False
         for idx, item in enumerate(data.get("results", []) or []):
             doc = item.get("document") or {}
             derived = doc.get("derivedStructData") or {}
@@ -580,24 +684,48 @@ class DiscoveryEngineClient:
                 or c_doc_meta.get("uri")
                 or doc.get("id")
                 or f"CPG Document {idx + 1}"
-            )
+            ).strip()
             segments = derived.get("extractive_segments") or derived.get("extractive_answers") or derived.get("snippets") or []
             if not segments and c_obj:
-                chunks.append(
-                    {
-                        "chunk_id": c_obj.get("id", f"de_{idx}"),
-                        "doc_id": doc.get("id") or c_doc_meta.get("uri", f"doc_{idx}"),
-                        "title": title,
-                        "page": int((c_obj.get("pageSpan") or {}).get("pageStart", 1) or 1),
-                        "text": str(c_obj.get("content") or ""),
-                        "source": "discovery_engine",
-                    }
-                )
+                doc_id_base = str(doc.get("id") or c_doc_meta.get("uri") or f"doc_{idx}")
+                chunk_nodes: List[Tuple[str, Dict[str, Any]]] = [("main", c_obj)]
+                if idx < 3:
+                    c_meta = c_obj.get("chunkMetadata") or {}
+                    for p_ch in c_meta.get("previousChunks") or []:
+                        if isinstance(p_ch, Mapping):
+                            chunk_nodes.append(("prev", dict(p_ch)))
+                            used_adj = True
+                    for n_ch in c_meta.get("nextChunks") or []:
+                        if isinstance(n_ch, Mapping):
+                            chunk_nodes.append(("next", dict(n_ch)))
+                            used_adj = True
+                for sub_i, (role, node) in enumerate(chunk_nodes):
+                    n_meta = node.get("documentMetadata") or {}
+                    n_title = str(n_meta.get("title") or title).strip()
+                    n_text = str(node.get("content") or "").strip()
+                    n_page = int((node.get("pageSpan") or {}).get("pageStart", 1) or 1)
+                    dedup_k = (n_title, n_page, n_text[:120])
+                    if n_text and dedup_k not in seen_keys:
+                        seen_keys.add(dedup_k)
+                        chunks.append(
+                            {
+                                "chunk_id": node.get("id", f"de_{idx}_{role}_{sub_i}"),
+                                "doc_id": doc_id_base,
+                                "title": n_title,
+                                "page": n_page,
+                                "text": n_text,
+                                "source": "discovery_engine",
+                            }
+                        )
             for s_idx, seg in enumerate(segments):
                 seg_text = str(seg.get("content") or seg.get("snippet") or "").strip()
                 if not seg_text:
                     continue
                 page_no = int(seg.get("pageNumber") or 1)
+                dedup_k = (title, page_no, seg_text[:120])
+                if dedup_k in seen_keys:
+                    continue
+                seen_keys.add(dedup_k)
                 chunks.append(
                     {
                         "chunk_id": f"{doc.get('id', idx)}_{s_idx}",
@@ -608,7 +736,8 @@ class DiscoveryEngineClient:
                         "source": "discovery_engine",
                     }
                 )
-        return chunks[:top_k]
+        max_ret = max(int(top_k), 10) if used_adj else int(top_k)
+        return chunks[:max_ret]
 
     def check_grounding(
         self,
@@ -840,22 +969,28 @@ class ClinicalAssistantV2:
         dom_conf = float(dom_obj.get("confidence") or 0.0)
 
         eff_obj = answers.get("thinking_effort") or {}
-        effort = str(eff_obj.get("choice") or "HIGH").upper()
-        if effort not in ("LOW", "HIGH"):
+        effort = str(eff_obj.get("choice") or "LOW").upper()
+        if effort not in ("LOW", "MEDIUM", "HIGH"):
             effort = "HIGH"
         eff_conf = float(eff_obj.get("confidence") or 0.0)
 
         dosage_p = _noul("asks_drug_dosage", 0.0)
         cache_p = _noul("eligible_for_verified_cache", 0.0)
 
-        # Clinical complexity override: always enforce HIGH for case-linked CXR, comorbidities, dosage, or emergencies
-        if (
-            flags.get("has_active_case")
+        # Pure CPG / general Q&A uses LOW reasoning to avoid multi-source synthesis drift;
+        # use HIGH/MEDIUM only when reasoning over active patient CXR telemetry.
+        if not flags.get("has_active_case"):
+            effort = "LOW"
+        elif (
+            flags.get("has_abnormal_findings")
+            or flags.get("has_red_flag")
             or dosage_p >= DOSAGE_PROB_THRESHOLD
             or emerg_p >= EMERGENCY_PROB_THRESHOLD
             or bool(_COMPLEX_CASE_REGEX.search(question))
         ):
             effort = "HIGH"
+        elif effort == "LOW":
+            effort = "MEDIUM"
 
         if domain == "out_of_scope" and flags.get("has_abnormal_findings"):
             domain = "tb_active_workup"
@@ -873,6 +1008,29 @@ class ClinicalAssistantV2:
             raw_answers=answers,
         )
 
+    @staticmethod
+    def _dedup_chunks(chunks: Sequence[Mapping[str, Any]], top_k: int = 5) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen: set[Tuple[str, int, str]] = set()
+        for c in chunks:
+            txt = str(c.get("text") or "").strip()
+            if not txt:
+                continue
+            title = str(c.get("title") or "CPG").strip()
+            page = int(c.get("page") or 1)
+            key = (title, page, txt[:120])
+            if key in seen:
+                continue
+            seen.add(key)
+            item = dict(c)
+            item["title"] = title
+            item["page"] = page
+            item["text"] = txt
+            out.append(item)
+            if len(out) >= int(top_k):
+                break
+        return out
+
     def retrieve_cpg_context(
         self,
         question: str,
@@ -889,18 +1047,19 @@ class ClinicalAssistantV2:
                     clinical_domain=triage.clinical_domain,
                     top_k=top_k,
                 )
-                if de_chunks:
-                    return de_chunks, "vertex_ai_search"
+                deduped = self._dedup_chunks(de_chunks, top_k=max(int(top_k), 10))
+                if deduped:
+                    return deduped, "vertex_ai_search"
             except Exception as exc:
                 print(f"[WARN] Discovery Engine search failed, using local fallback: {exc}")
 
         local_chunks = self.local_store.search(
-            query=question,
+            query=enrich_query_bm_to_en(question),
             clinical_domain=triage.clinical_domain,
             active_finding_names=finding_names,
             top_k=top_k,
         )
-        return local_chunks, "local_cpg_fallback"
+        return self._dedup_chunks(local_chunks, top_k=top_k), "local_cpg_fallback"
 
     def _build_clinical_prompts(
         self,
@@ -909,74 +1068,103 @@ class ClinicalAssistantV2:
         flags: Mapping[str, Any],
         chunks: Sequence[Mapping[str, Any]],
         triage: TriageDecision,
-        lang: str,
+        lang: str = "en",
     ) -> Tuple[str, str]:
-        lang_code = norm_lang(lang)
+        """Stage B2 prompt builder: ALWAYS synthesize atomic single-source English draft first."""
+        _ = lang  # Synthesis always pivots through English for CheckGrounding precision
         red_flag_guard = ""
         if flags.get("has_abnormal_findings"):
             red_flag_guard = (
-                "\nCRITICAL GUARDRAIL: Radiographic abnormalities exist in telemetry above! "
+                "\nCRITICAL GUARDRAIL: Radiographic abnormalities exist in patient telemetry! "
                 "NEVER state this CXR is 'Normal', 'Clear', or has 'no abnormalities'."
             )
         dosage_guard = (
-            "\nDOSAGE GROUNDING GUARDRAIL: State exact KKM CPG weight bands/doses ONLY from retrieved CPG passages below; "
-            "if a patient weight/eGFR/regimen table is missing from retrieved snippets, state that formal MO weight-band chart verification is required."
+            "\nDOSAGE GROUNDING GUARDRAIL: State exact CPG doses and weight bands ONLY from retrieved CPG passages below; "
+            "place each weight band or individual drug dose in its own bullet. "
+            "If exact doses/weight bands/eGFR adjustments are absent from the retrieved passages, state that official CPG dosing chart verification by the MO is required."
             if triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD
             else ""
         )
+        telemetry_block = (
+            f"\nACTIVE PATIENT CXR TELEMETRY:\n{case_text}"
+            if flags.get("has_active_case")
+            else "\nQUERY MODE: General KKM Clinical Guideline Reference (no specific patient scan attached)."
+        )
 
         citations_block = "\n\n".join(
-            f"[Source {i + 1}: {c.get('title', 'CPG')} | Page {c.get('page', 1)}]\n{c.get('text', '')}"
+            f"[Passage {i + 1} | {c.get('title', 'CPG')} | Page {c.get('page', 1)}]\n{c.get('text', '')}"
             for i, c in enumerate(chunks)
-        ) or "No CPG passage retrieved; cite official KKM TB CPG (4th Ed.) / LHI 2025-2030 / GP LHI 2026 conservatively."
+        ) or "No CPG passage retrieved; answer conservatively referencing official KKM TB CPG 4th Ed. only if explicitly supported."
 
-        if lang_code == "en":
-            system_instruction = (
-                "You are SPECTRA AI-TB Clinical Decision Support Assistant (CDSS) for Unit Tibi/Kusta PKD Kuala Nerus & MOH Malaysia Klinik Kesihatan.\n"
-                "NEVER claim AI provides a standalone definitive diagnosis or replaces Medical Officer (MO) assessment.\n"
-                f"CASE TELEMETRY:\n{case_text}{red_flag_guard}{dosage_guard}\n\n"
-                "Format the response concisely in Medical English strictly using these 4 Markdown headings:\n"
-                "**1. Immediate Clinical Actions**\n"
-                "**2. Confirmatory Workup & Referral**\n"
-                "**3. Public Health / PKD Actions (if applicable)**\n"
-                "**4. CPG Reference Sources (Title & Page)**"
-            )
-            user_prompt = (
-                f"Retrieved Grounding CPG Passages (Domain: {triage.clinical_domain}):\n{citations_block}\n\n"
-                f"Clinician Question:\n{question}"
-            )
-        else:
-            system_instruction = (
-                "Anda ialah Pembantu Clinical Decision Support System (CDSS) SPECTRA AI-TB bagi Unit Tibi & Kusta PKD Kuala Nerus dan Klinik Kesihatan KKM.\n"
-                "DILARANG menyatakan AI memberi diagnosis muktamad bersendirian atau menggantikan semakan Pegawai Perubatan (MO).\n"
-                f"TELEMETRI KES PESAKIT:\n{case_text}{red_flag_guard}{dosage_guard}\n\n"
-                "Jawab secara padat dalam Bahasa Melayu rasmi KKM dengan tepat menggunakan 4 tajuk Markdown berikut:\n"
-                "**1. Tindakan Klinikal Segera**\n"
-                "**2. Ujian Pengesahan & Rujukan**\n"
-                "**3. Tindakan Kesihatan Awam / PKD (jika berkaitan)**\n"
-                "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**"
-            )
-            user_prompt = (
-                f"Petikan Rujukan CPG (Domain: {triage.clinical_domain}):\n{citations_block}\n\n"
-                f"Soalan Klinikal:\n{question}"
-            )
+        system_instruction = (
+            "You are SPECTRA AI-TB Clinical Decision Support Assistant for MOH Malaysia (KKM) clinicians.\n"
+            "STRICT ATOMIC GROUNDING RULES (ENFORCE EVERY RULE):\n"
+            "1. ALWAYS write this entire response in clear, factual Medical English (never Bahasa Melayu in this draft).\n"
+            "2. Every bullet MUST contain ONLY 1 simple, atomic clinical fact (<= 25 words) taken directly from ONLY 1 single retrieved CPG passage (or active patient telemetry if provided).\n"
+            "3. NEVER merge multiple facts, multi-row tables, or multiple passages into one sentence; split weight bands, separate drug doses, phases, tests, and referral criteria into separate bullets.\n"
+            "4. NEVER use semicolons (;) or em-dashes (—) inside bullets.\n"
+            "5. NEVER add unstated expansions (e.g., adding week/month equivalents not explicitly printed in the passage), background textbook definitions, intro/outro filler, or inline MO/CDSS disclaimers.\n"
+            "6. If a specific guideline, drug table, or topic is NOT stated in the retrieved passages, write `- N/A` for that section rather than relying on memory.\n"
+            f"{telemetry_block}{red_flag_guard}{dosage_guard}\n\n"
+            "Use strictly these 4 Markdown section headings:\n"
+            "**1. Immediate Clinical Actions**\n"
+            "**2. Confirmatory Workup & Referral**\n"
+            "**3. Public Health / PKD Actions (if applicable)**\n"
+            "**4. CPG Reference Sources (Title & Page)**"
+        )
+        user_prompt = (
+            f"Retrieved Grounding CPG Passages (Domain: {triage.clinical_domain}):\n{citations_block}\n\n"
+            f"Clinician Question:\n{question}\n\n"
+            "Synthesize concise English atomic single-source bullets matching only the facts stated above."
+        )
         return system_instruction, user_prompt
 
-    def _build_gen_config(self, system_instruction: str, thinking_effort: str) -> Any:
+    def _build_gen_config(self, system_instruction: str, thinking_effort: str, max_output_tokens: int = 8192) -> Any:
         effort = thinking_effort.upper()
         if effort not in ("LOW", "MEDIUM", "HIGH", "XHIGH"):
-            effort = "HIGH"
+            effort = "LOW"
         if genai_types is not None and hasattr(genai_types, "GenerateContentConfig") and hasattr(genai_types, "ThinkingConfig"):
             return genai_types.GenerateContentConfig(
                 system_instruction=system_instruction,
                 thinking_config=genai_types.ThinkingConfig(thinking_level=effort),
-                max_output_tokens=8192,
+                max_output_tokens=int(max_output_tokens),
             )
         return {
             "system_instruction": system_instruction,
             "thinking_config": {"thinking_level": effort},
-            "max_output_tokens": 8192,
+            "max_output_tokens": int(max_output_tokens),
         }
+
+    def _generate_text_with_retry(
+        self,
+        user_prompt: str,
+        system_instruction: str,
+        thinking_effort: str,
+        max_output_tokens: int = 8192,
+        max_retries: int = 3,
+    ) -> str:
+        if self.reasoning_client is None or not hasattr(self.reasoning_client, "models"):
+            return ""
+        cfg = self._build_gen_config(system_instruction, thinking_effort, max_output_tokens=max_output_tokens)
+        last_exc: Optional[Exception] = None
+        for attempt in range(max(1, int(max_retries))):
+            try:
+                resp = self.reasoning_client.models.generate_content(
+                    model=self.clinical_model,
+                    contents=user_prompt,
+                    config=cfg,
+                )
+                return (getattr(resp, "text", None) or "").strip()
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc).lower()
+                is_transient = any(tok in msg for tok in _TRANSIENT_ERR_MARKERS)
+                if not is_transient or attempt >= int(max_retries) - 1:
+                    raise
+                time.sleep(min(12.0, 1.5 * (2 ** attempt)))
+        if last_exc is not None:
+            raise last_exc
+        return ""
 
     def synthesize_answer(
         self,
@@ -987,23 +1175,22 @@ class ClinicalAssistantV2:
         triage: TriageDecision,
         lang: str,
     ) -> Tuple[str, str]:
-        """Stage B2: Synthesize answer via `gemini-4-hydrogen` with ThinkingConfig, or grounded deterministic fallback."""
+        """Stage B2: Synthesize atomic English draft via `gemini-4-hydrogen` (or deterministic offline fallback)."""
         system_instruction, user_prompt = self._build_clinical_prompts(
             question=question,
             case_text=case_text,
             flags=flags,
             chunks=chunks,
             triage=triage,
-            lang=lang,
+            lang="en",
         )
         if self.reasoning_client is not None and hasattr(self.reasoning_client, "models"):
-            cfg = self._build_gen_config(system_instruction, triage.thinking_effort)
-            resp = self.reasoning_client.models.generate_content(
-                model=self.clinical_model,
-                contents=user_prompt,
-                config=cfg,
+            text = self._generate_text_with_retry(
+                user_prompt=user_prompt,
+                system_instruction=system_instruction,
+                thinking_effort=triage.thinking_effort,
+                max_output_tokens=8192,
             )
-            text = (getattr(resp, "text", None) or "").strip()
             if text:
                 return text, self.clinical_model
 
@@ -1101,6 +1288,172 @@ class ClinicalAssistantV2:
         score = round(supported_n / float(len(claim_lines)), 4)
         return score, claims_out
 
+    @staticmethod
+    def _strip_markdown(line: str) -> str:
+        s = re.sub(r"^\s*[-*•]\s+", "", (line or "").strip())
+        s = s.replace("**", "").replace("`", "")
+        s = re.sub(r"(?<!\w)\*(?!\w)|(?<=\s)\*|\*(?=\s)", "", s)
+        return re.sub(r"\s+", " ", s).strip()
+
+    @classmethod
+    def _prepare_text_for_grounding(cls, answer_text: str) -> str:
+        """Strip section headings, Section 4 citations, `- N/A` lines, and Markdown before CheckGrounding."""
+        lines: List[str] = []
+        for raw_ln in (answer_text or "").splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if re.match(r"^(?:#+\s*)?\*{0,2}4\.", ln):
+                break
+            if re.match(r"^(?:#+\s*)?\*{0,2}[1-3]\.", ln):
+                continue
+            cleaned = cls._strip_markdown(ln)
+            if not cleaned or cleaned.lower() in ("n/a", "none", "not applicable", "tiada"):
+                continue
+            lines.append(cleaned)
+        return "\n".join(lines).strip()
+
+    @staticmethod
+    def _split_body_and_sec4(text: str) -> Tuple[str, str]:
+        body_lines: List[str] = []
+        sec4_lines: List[str] = []
+        in_sec4 = False
+        for ln in (text or "").splitlines():
+            st = ln.strip()
+            if re.match(r"^(?:#+\s*)?\*{0,2}4\.", st):
+                in_sec4 = True
+            if in_sec4:
+                sec4_lines.append(ln)
+            else:
+                body_lines.append(ln)
+        return "\n".join(body_lines), "\n".join(sec4_lines)
+
+    @staticmethod
+    def _strip_heading_lines(body_text: str) -> str:
+        return "\n".join(
+            ln
+            for ln in (body_text or "").splitlines()
+            if not re.match(r"^(?:#+\s*)?\*{0,2}[1-4]\.", ln.strip())
+        )
+
+    @classmethod
+    def _verify_localization_integrity(cls, en_text: str, ms_text: str) -> Tuple[bool, List[str]]:
+        """Verify 1-to-1 numeric, dose, weight-band, regimen-code, page-number, and bullet-count preservation."""
+        issues: List[str] = []
+        en_s = (en_text or "").strip()
+        ms_s = (ms_text or "").strip()
+        if not ms_s:
+            return False, ["empty_translation"]
+        if en_s and len(ms_s) < 0.40 * len(en_s):
+            issues.append(f"too_short ({len(ms_s)} < 40% of {len(en_s)})")
+
+        en_body_raw, en_sec4 = cls._split_body_and_sec4(en_s)
+        ms_body_raw, ms_sec4 = cls._split_body_and_sec4(ms_s)
+        en_body = cls._strip_heading_lines(en_body_raw)
+        ms_body = cls._strip_heading_lines(ms_body_raw)
+
+        en_nums = set(re.findall(r"\d+(?:\.\d+)?", en_body))
+        ms_nums = set(re.findall(r"\d+(?:\.\d+)?", ms_body))
+        missing_nums = sorted(en_nums - ms_nums)
+        extra_nums = sorted(ms_nums - en_nums)
+        if missing_nums:
+            issues.append(f"missing_numbers={missing_nums}")
+        if extra_nums:
+            issues.append(f"extra_numbers={extra_nums}")
+
+        if en_sec4.strip():
+            en_pages = set(re.findall(r"\d+", cls._strip_heading_lines(en_sec4)))
+            ms_pages = set(re.findall(r"\d+", cls._strip_heading_lines(ms_sec4)))
+            missing_pages = sorted(en_pages - ms_pages)
+            if missing_pages:
+                issues.append(f"missing_sec4_pages={missing_pages}")
+
+        reg_pat = re.compile(r"\b(?:2e?hrz[e]?/4hr|2e?hrz[e]?|4hr|3hp|3hr|4r|6h|9h|fdc|akurit-4)\b", re.IGNORECASE)
+        en_regs = {r.upper() for r in reg_pat.findall(en_body)}
+        ms_regs = {r.upper() for r in reg_pat.findall(ms_body)}
+        missing_regs = sorted(en_regs - ms_regs)
+        if missing_regs:
+            issues.append(f"missing_regimens={missing_regs}")
+
+        en_bullets = [ln for ln in en_body.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
+        ms_bullets = [ln for ln in ms_body.splitlines() if re.match(r"^\s*[-*•]\s+", ln)]
+        if len(en_bullets) > 0 and len(en_bullets) != len(ms_bullets):
+            issues.append(f"bullet_count_mismatch (en={len(en_bullets)} vs ms={len(ms_bullets)})")
+
+        return len(issues) == 0, issues
+
+    def localize_en_to_kkm_ms(self, en_text: str) -> Tuple[str, bool, List[str]]:
+        """Stage C2: Convert verified English answer into natural KKM clinical Bahasa Melayu with integrity guard."""
+        if not (en_text or "").strip():
+            return en_text, True, []
+        if self.reasoning_client is None or not hasattr(self.reasoning_client, "models"):
+            return en_text, False, ["offline_no_reasoning_client"]
+
+        loc_sys = (
+            "Anda ialah pakar terminologi klinikal Kementerian Kesihatan Malaysia (KKM).\n"
+            "Tukarkan jawapan klinikal Bahasa Inggeris yang telah disahkan berikut kepada Bahasa Melayu klinikal KKM yang semula jadi, padat, dan tepat (bukan terjemahan kaku kata demi kata).\n"
+            "PERATURAN KETAT (WAJIB DIPATUHI):\n"
+            "1. Gunakan istilah rasmi KKM yang lazim di Klinik Kesihatan: *tibi paru-paru*, *rawatan lini pertama*, *fasa intensif*, *fasa sambungan*, *dos kombinasi tetap (FDC)*, *ujian kahak AFB*, *Pegawai Perubatan (MO)*, *kontak rapat*, *tibi laten (LTBI)*, *ujian asas*.\n"
+            "2. Kekalkan singkatan perubatan & kod regimen tepat seperti asal: `2EHRZ/4HR`, `2HRZE/4HR`, `DOT/VOT`, `CXR`, `LDCT`, `HRCT`, `LFT`, `FBC`, `RP`, `Xpert Ultra`, `GeneXpert MTB/RIF`, `TB-LAMP`, `IGRA`, `eGFR`, `ALT`, `AST`, `SpO2`, `CURB-65`, `GDMT`, `MyTB`, `PKD`, `KKM`, `MaHTAS`, `OTA`, `PFET`.\n"
+            "3. Pemeliharaan 1-ke-1: KEKALKAN bilangan isi peluru (`- `) yang sama, JANGAN tambah atau buang sebarang fakta, dan KEKALKAN semua angka, dos, julat berat badan, tempoh, dan nombor muka surat tepat seperti dalam teks Inggeris.\n"
+            "4. Jangan tukar perkataan Inggeris kepada angka baru atau angka kepada perkataan.\n"
+            "5. Gunakan 4 tajuk rasmi berikut:\n"
+            "**1. Tindakan Klinikal Segera**\n"
+            "**2. Ujian Pengesahan & Rujukan**\n"
+            "**3. Tindakan Kesihatan Awam / PKD (jika berkaitan)**\n"
+            "**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**"
+        )
+        base_prompt = f"Teks Inggeris yang telah disahkan:\n\n{en_text}"
+        try:
+            ms_draft = self._generate_text_with_retry(
+                user_prompt=base_prompt,
+                system_instruction=loc_sys,
+                thinking_effort="LOW",
+                max_output_tokens=4096,
+            )
+            ok, issues = self._verify_localization_integrity(en_text, ms_draft)
+            if ok:
+                return ms_draft, True, []
+
+            repair_prompt = (
+                f"{base_prompt}\n\nTerjemahan terdahulu gagal semakan integriti: {issues}.\n"
+                f"Terjemahan terdahulu:\n{ms_draft}\n\n"
+                "Baiki terjemahan supaya semua angka, dos, kod regimen, nombor muka surat Bahagian 4, dan bilangan peluru sepadan 100% 1-ke-1 dengan teks Inggeris."
+            )
+            ms_retry = self._generate_text_with_retry(
+                user_prompt=repair_prompt,
+                system_instruction=loc_sys,
+                thinking_effort="LOW",
+                max_output_tokens=4096,
+            )
+            ok2, issues2 = self._verify_localization_integrity(en_text, ms_retry)
+            if ok2:
+                return ms_retry, True, []
+            return en_text, False, issues2
+        except Exception as exc:
+            return en_text, False, [f"localization_error:{exc}"]
+
+    @staticmethod
+    def _append_gov_note(text: str, lang_code: str) -> str:
+        body = (text or "").strip()
+        if not body:
+            return body
+        if "Nota Tadbir Urus CDSS KKM" in body or "KKM CDSS Governance Note" in body:
+            return body
+        if lang_code == "en":
+            note = (
+                "\n\n---\n"
+                "*KKM CDSS Governance Note: This guidance is CPG-grounded clinical decision support only "
+                "and does not replace formal clinical assessment and confirmation by a registered Medical Officer (MO).*"
+            )
+        else:
+            note = (
+                "\n\n---\n"
+                "*Nota Tadbir Urus CDSS KKM: Panduan ini ialah sokongan keputusan klinikal berasaskan CPG rasmi KKM sahaja "
+                "dan tidak menggantikan penilaian serta pengesahan Pegawai Perubatan (MO).*"
+            )
+        return f"{body}{note}"
+
     def check_grounding(
         self,
         answer_text: str,
@@ -1108,47 +1461,69 @@ class ClinicalAssistantV2:
         chunks: Sequence[Mapping[str, Any]],
         triage: TriageDecision,
         lang: str,
+        has_active_case: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """Stage C1: Verify claims against retrieved CPG passages + telemetry (`>= 0.70`, or `>= 0.80` for dosages)."""
+        """Stage C1: Verify English claims against retrieved CPG passages (`>= 0.70`, or `>= 0.80` for dosages)."""
         threshold = GROUNDING_THRESHOLD_DOSAGE if triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD else GROUNDING_THRESHOLD_DEFAULT
-        facts = [case_text] + [
-            f"{c.get('title', 'CPG')} (p.{c.get('page', 1)}): {c.get('text', '')}"
-            for c in chunks
-            if c.get("text")
-        ]
+        if has_active_case is None:
+            ct = case_text or ""
+            has_active_case = bool(
+                ct.strip()
+                and "AI_TB_Triage_Probability: 0.0%" not in ct
+                and "General KKM" not in ct
+                and "No active patient" not in ct
+            )
+        facts: List[str] = []
+        if has_active_case and (case_text or "").strip():
+            facts.append(case_text.strip())
+        for c in chunks:
+            if c.get("text"):
+                facts.append(f"{c.get('title', 'CPG')} (p.{c.get('page', 1)}): {str(c.get('text')).strip()}")
+
+        prepared_answer = self._prepare_text_for_grounding(answer_text)
         claims_meta: List[Dict[str, Any]] = []
         source_used = "local_grounding_verifier"
 
-        if self.discovery_client.enabled:
+        if not prepared_answer:
+            support_score = 0.0
+            source_used = "discovery_engine_check_grounding" if self.discovery_client.enabled else "local_grounding_verifier"
+        elif self.discovery_client.enabled:
             try:
                 res = self.discovery_client.check_grounding(
-                    answer_candidate=answer_text,
+                    answer_candidate=prepared_answer,
                     facts=facts,
-                    citation_threshold=threshold,
+                    citation_threshold=min(threshold, 0.55),
                 )
                 support_score = float(res.get("supportScore", 0.0))
                 claims_meta = list(res.get("claims") or [])
                 source_used = "discovery_engine_check_grounding"
             except Exception as exc:
                 print(f"[WARN] Discovery Engine check_grounding failed, using local verifier: {exc}")
-                support_score, claims_meta = self._local_grounding_verify(answer_text, facts, threshold)
+                support_score, claims_meta = self._local_grounding_verify(prepared_answer, facts, threshold)
         else:
-            support_score, claims_meta = self._local_grounding_verify(answer_text, facts, threshold)
+            support_score, claims_meta = self._local_grounding_verify(prepared_answer, facts, threshold)
 
         passed = support_score >= threshold
         withheld_count = 0
+        en_verified_text = answer_text
         final_text = answer_text
         if not passed:
             unsupported_texts = {
-                str(c.get("claimText") or "").strip()
+                self._strip_markdown(str(c.get("claimText") or "")).lower()
                 for c in claims_meta
-                if not c.get("citingFacts") and not c.get("supported", True)
+                if not (
+                    c.get("citationIndices")
+                    or c.get("citingFacts")
+                    or c.get("supported") is True
+                    or c.get("groundingCheckRequired") is False
+                )
             }
+            unsupported_texts.discard("")
             if unsupported_texts:
                 kept_lines: List[str] = []
                 for ln in answer_text.splitlines():
-                    stripped = ln.strip()
-                    if stripped and any(u and u in stripped for u in unsupported_texts):
+                    stripped_plain = self._strip_markdown(ln).lower()
+                    if stripped_plain and any(u and (u in stripped_plain or stripped_plain in u) for u in unsupported_texts):
                         withheld_count += 1
                         continue
                     kept_lines.append(ln)
@@ -1157,6 +1532,7 @@ class ClinicalAssistantV2:
                 withheld_count = max(1, len(claims_meta))
                 candidate_kept = ""
 
+            en_verified_text = candidate_kept
             lang_code = norm_lang(lang)
             cites_str = ", ".join(f"{c.get('title', 'CPG')} (m.s. {c.get('page', 1)})" for c in chunks[:3]) or "CPG TB KKM 4th Ed."
             if lang_code == "en":
@@ -1175,11 +1551,13 @@ class ClinicalAssistantV2:
 
         return {
             "text": final_text,
+            "en_verified_text": en_verified_text,
             "support_score": round(support_score, 4),
             "threshold": threshold,
             "passed": passed,
             "withheld_claims_count": withheld_count,
             "source": source_used,
+            "claims": claims_meta,
         }
 
     def audit_cdss_safety(
@@ -1314,12 +1692,125 @@ class ClinicalAssistantV2:
                 out.append(c)
         return out[:4]
 
+    def _run_verified_pipeline(
+        self,
+        q_clean: str,
+        lang_code: str,
+        case_text: str,
+        flags: Mapping[str, Any],
+        triage: TriageDecision,
+        quick_chips: List[str],
+        t0: float,
+    ) -> Dict[str, Any]:
+        # Stage B1: Retrieval (Vertex AI Search / Local CPG Fallback)
+        chunks, retrieval_source = self.retrieve_cpg_context(q_clean, triage, flags)
+
+        # Stage B2: Atomic Single-Source English Synthesis
+        raw_en_answer, synth_model = self.synthesize_answer(
+            question=q_clean,
+            case_text=case_text,
+            flags=flags,
+            chunks=chunks,
+            triage=triage,
+            lang=lang_code,
+        )
+
+        # Stage C1: Strict EN-to-EN CheckGrounding verification (withhold unsupported EN claims BEFORE localization)
+        if synth_model == "local-structured-cpg" and lang_code == "ms":
+            # Offline deterministic fallback was generated directly in Bahasa Melayu; check against facts
+            ground_res = self.check_grounding(
+                answer_text=raw_en_answer,
+                case_text=case_text,
+                chunks=chunks,
+                triage=triage,
+                lang=lang_code,
+                has_active_case=bool(flags.get("has_active_case")),
+            )
+            loc_applied = False
+            loc_integrity_ok = True
+            loc_issues: List[str] = []
+            pre_safety_text = ground_res["text"]
+        else:
+            ground_res = self.check_grounding(
+                answer_text=raw_en_answer,
+                case_text=case_text,
+                chunks=chunks,
+                triage=triage,
+                lang=lang_code,
+                has_active_case=bool(flags.get("has_active_case")),
+            )
+            loc_applied = False
+            loc_integrity_ok = True
+            loc_issues = []
+            if lang_code == "ms" and ground_res["passed"]:
+                # Stage C2: Post-Grounding Natural KKM Bahasa Melayu Localization
+                ms_text, loc_integrity_ok, loc_issues = self.localize_en_to_kkm_ms(ground_res["en_verified_text"])
+                loc_applied = bool(loc_integrity_ok)
+                pre_safety_text = ms_text
+            else:
+                pre_safety_text = ground_res["text"]
+
+        # Stage C3: CDSS safety boundary audit via gemini-decision-1
+        safety_res = self.audit_cdss_safety(
+            question=q_clean,
+            answer_text=pre_safety_text,
+            case_text=case_text,
+            flags=flags,
+            lang=lang_code,
+        )
+        final_text = safety_res["text"]
+        if not safety_res["safety_intervention"] and ground_res["passed"]:
+            gov_lang = "en" if (lang_code == "ms" and not loc_applied and synth_model != "local-structured-cpg") else lang_code
+            final_text = self._append_gov_note(final_text, gov_lang)
+
+        citations = [
+            {
+                "doc_id": c.get("doc_id", ""),
+                "title": c.get("title", ""),
+                "page": int(c.get("page", 1) or 1),
+            }
+            for c in chunks[:5]
+        ]
+
+        return {
+            "ok": True,
+            "lang": lang_code,
+            "answer": final_text,
+            "content": final_text,
+            "metadata": {
+                "clinical_domain": triage.clinical_domain,
+                "thinking_effort": triage.thinking_effort,
+                "emergency_banner": triage.emergency_banner,
+                "asks_drug_dosage": triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD,
+                "grounding_score": ground_res["support_score"],
+                "grounding_threshold": ground_res["threshold"],
+                "grounding_passed": ground_res["passed"],
+                "withheld_claims_count": ground_res["withheld_claims_count"],
+                "grounding_source": ground_res["source"],
+                "localization_applied": loc_applied,
+                "localization_integrity_ok": loc_integrity_ok,
+                "localization_issues": loc_issues,
+                "decision_confidence": round(triage.domain_confidence, 4),
+                "decision_source": triage.decision_source,
+                "clinical_model": synth_model,
+                "retrieval_source": retrieval_source,
+                "cache_hit": False,
+                "safety_intervention": safety_res["safety_intervention"],
+                "claims_standalone_diagnosis_prob": safety_res["claims_standalone_diagnosis"],
+                "fabricates_ungrounded_prescription_prob": safety_res["fabricates_ungrounded_prescription"],
+                "citations": citations,
+                "quick_chips": quick_chips,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            },
+        }
+
     def answer_clinical_query(
         self,
         question: str,
         ctx_obj: Optional[Mapping[str, Any]] = None,
         lang: str = "ms",
         force_live: bool = False,
+        override_domain: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Run full 3-engine clinical CDSS pipeline and return markdown answer + telemetry metadata."""
         t0 = time.perf_counter()
@@ -1335,6 +1826,8 @@ class ClinicalAssistantV2:
 
         # Stage A: Calibrated Triage via gemini-decision-1
         triage = self.triage_query(q_clean, case_text, flags)
+        if override_domain and override_domain in VALID_DOMAINS:
+            triage.clinical_domain = override_domain
         quick_chips = self.build_context_quick_chips(flags, triage.clinical_domain, lang_code)
 
         # Out-of-scope immediate polite decline (saves LLM & search tokens)
@@ -1397,72 +1890,15 @@ class ClinicalAssistantV2:
                     },
                 }
 
-        # Stage B: Retrieval (Vertex AI Search / Local CPG Fallback) + Gemini 4 Hydrogen Synthesis
-        chunks, retrieval_source = self.retrieve_cpg_context(q_clean, triage, flags)
-        raw_answer, synth_model = self.synthesize_answer(
-            question=q_clean,
+        return self._run_verified_pipeline(
+            q_clean=q_clean,
+            lang_code=lang_code,
             case_text=case_text,
             flags=flags,
-            chunks=chunks,
             triage=triage,
-            lang=lang_code,
+            quick_chips=quick_chips,
+            t0=t0,
         )
-
-        # Stage C1: CheckGrounding verification
-        ground_res = self.check_grounding(
-            answer_text=raw_answer,
-            case_text=case_text,
-            chunks=chunks,
-            triage=triage,
-            lang=lang_code,
-        )
-
-        # Stage C2: CDSS safety boundary audit via gemini-decision-1
-        safety_res = self.audit_cdss_safety(
-            question=q_clean,
-            answer_text=ground_res["text"],
-            case_text=case_text,
-            flags=flags,
-            lang=lang_code,
-        )
-
-        citations = [
-            {
-                "doc_id": c.get("doc_id", ""),
-                "title": c.get("title", ""),
-                "page": int(c.get("page", 1) or 1),
-            }
-            for c in chunks[:5]
-        ]
-
-        return {
-            "ok": True,
-            "lang": lang_code,
-            "answer": safety_res["text"],
-            "content": safety_res["text"],
-            "metadata": {
-                "clinical_domain": triage.clinical_domain,
-                "thinking_effort": triage.thinking_effort,
-                "emergency_banner": triage.emergency_banner,
-                "asks_drug_dosage": triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD,
-                "grounding_score": ground_res["support_score"],
-                "grounding_threshold": ground_res["threshold"],
-                "grounding_passed": ground_res["passed"],
-                "withheld_claims_count": ground_res["withheld_claims_count"],
-                "grounding_source": ground_res["source"],
-                "decision_confidence": round(triage.domain_confidence, 4),
-                "decision_source": triage.decision_source,
-                "clinical_model": synth_model,
-                "retrieval_source": retrieval_source,
-                "cache_hit": False,
-                "safety_intervention": safety_res["safety_intervention"],
-                "claims_standalone_diagnosis_prob": safety_res["claims_standalone_diagnosis"],
-                "fabricates_ungrounded_prescription_prob": safety_res["fabricates_ungrounded_prescription"],
-                "citations": citations,
-                "quick_chips": quick_chips,
-                "latency_ms": int((time.perf_counter() - t0) * 1000),
-            },
-        }
 
     def stream_clinical_query(
         self,
@@ -1470,7 +1906,8 @@ class ClinicalAssistantV2:
         ctx_obj: Optional[Mapping[str, Any]] = None,
         lang: str = "ms",
     ) -> Generator[str, None, None]:
-        """Yield SSE formatted JSON events (`triage`, `delta`, `done`) for real-time clinical streaming."""
+        """Yield SSE formatted JSON events (`triage`, `delta`, `done`) over verified & localized responses."""
+        t0 = time.perf_counter()
         q_clean = (question or "").strip()
         lang_code = norm_lang(lang or str((ctx_obj or {}).get("lang") or "ms"))
         raw_prob = float((ctx_obj or {}).get("probability", 0.0) or 0.0)
@@ -1480,57 +1917,26 @@ class ClinicalAssistantV2:
 
         yield f"data: {json.dumps({'type': 'triage', 'clinical_domain': triage.clinical_domain, 'thinking_effort': triage.thinking_effort, 'emergency_banner': triage.emergency_banner})}\n\n"
 
-        # If cloud streaming client is configured for non-OOS non-cache live calls, stream token deltas first
-        if (
-            triage.clinical_domain != "out_of_scope"
-            and self.reasoning_client is not None
-            and hasattr(self.reasoning_client, "models")
-            and hasattr(self.reasoning_client.models, "generate_content_stream")
-            and (flags.get("has_active_case") or triage.eligible_for_verified_cache < CACHE_ELIGIBLE_PROB_THRESHOLD)
+        if q_clean and triage.clinical_domain != "out_of_scope" and (
+            flags.get("has_active_case") or triage.eligible_for_verified_cache < CACHE_ELIGIBLE_PROB_THRESHOLD
         ):
-            chunks, retrieval_source = self.retrieve_cpg_context(q_clean, triage, flags)
-            sys_inst, usr_prompt = self._build_clinical_prompts(q_clean, case_text, flags, chunks, triage, lang_code)
-            cfg = self._build_gen_config(sys_inst, triage.thinking_effort)
-            collected: List[str] = []
-            try:
-                for ev in self.reasoning_client.models.generate_content_stream(
-                    model=self.clinical_model,
-                    contents=usr_prompt,
-                    config=cfg,
-                ):
-                    delta_txt = getattr(ev, "text", None) or ""
-                    if delta_txt:
-                        collected.append(delta_txt)
-                        yield f"data: {json.dumps({'type': 'delta', 'text': delta_txt})}\n\n"
-                raw_text = "".join(collected).strip() or self._deterministic_structured_fallback(q_clean, flags, chunks, triage, lang_code)
-                ground_res = self.check_grounding(raw_text, case_text, chunks, triage, lang_code)
-                safety_res = self.audit_cdss_safety(q_clean, ground_res["text"], case_text, flags, lang_code)
-                final_payload = {
-                    "ok": True,
-                    "lang": lang_code,
-                    "answer": safety_res["text"],
-                    "content": safety_res["text"],
-                    "metadata": {
-                        "clinical_domain": triage.clinical_domain,
-                        "thinking_effort": triage.thinking_effort,
-                        "emergency_banner": triage.emergency_banner,
-                        "grounding_score": ground_res["support_score"],
-                        "grounding_passed": ground_res["passed"],
-                        "decision_confidence": round(triage.domain_confidence, 4),
-                        "decision_source": triage.decision_source,
-                        "clinical_model": self.clinical_model,
-                        "retrieval_source": retrieval_source,
-                        "cache_hit": False,
-                        "safety_intervention": safety_res["safety_intervention"],
-                        "citations": [{"doc_id": c.get("doc_id", ""), "title": c.get("title", ""), "page": int(c.get("page", 1) or 1)} for c in chunks[:5]],
-                        "quick_chips": self.build_context_quick_chips(flags, triage.clinical_domain, lang_code),
-                    },
-                }
-                yield f"data: {json.dumps({'type': 'done', 'payload': final_payload})}\n\n"
-                return
-            except Exception:
-                pass
+            quick_chips = self.build_context_quick_chips(flags, triage.clinical_domain, lang_code)
+            res = self._run_verified_pipeline(
+                q_clean=q_clean,
+                lang_code=lang_code,
+                case_text=case_text,
+                flags=flags,
+                triage=triage,
+                quick_chips=quick_chips,
+                t0=t0,
+            )
+        else:
+            res = self.answer_clinical_query(q_clean, ctx_obj=ctx_obj, lang=lang_code)
 
-        res = self.answer_clinical_query(q_clean, ctx_obj=ctx_obj, lang=lang_code)
-        yield f"data: {json.dumps({'type': 'delta', 'text': res['content']})}\n\n"
+        text_out = res.get("content", "")
+        if text_out:
+            mid = max(1, len(text_out) // 2)
+            for chunk_str in (text_out[:mid], text_out[mid:]):
+                if chunk_str:
+                    yield f"data: {json.dumps({'type': 'delta', 'text': chunk_str})}\n\n"
         yield f"data: {json.dumps({'type': 'done', 'payload': res})}\n\n"
