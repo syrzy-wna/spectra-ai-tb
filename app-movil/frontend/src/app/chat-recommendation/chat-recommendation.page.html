@@ -89,8 +89,48 @@
 
       <!-- Gelembung Mesej -->
       <div class="sp-bubble" [class.sp-bubble--user]="msg.isUser" [class.sp-bubble--ai]="!msg.isUser">
+        <div class="sp-chat-emergency-banner" *ngIf="!msg.isUser && msg.metadata?.emergency_banner">
+          <ion-icon name="alert-circle-outline"></ion-icon>
+          <span>{{ t('AMARAN KECEMASAN KLINIKAL — Penilaian serta-merta oleh Pegawai Perubatan (MO) dan tanda vital diperlukan.', 'URGENT CLINICAL EMERGENCY — Immediate Medical Officer (MO) assessment & vital signs required.') }}</span>
+        </div>
         <div [innerHTML]="msg.renderedText | markdownFormat"></div>
         <span *ngIf="msg.isTyping" class="sp-caret" aria-hidden="true"></span>
+        <div class="sp-chat-meta-badges" *ngIf="!msg.isUser && !msg.isTyping && msg.metadata as meta">
+          <span class="sp-meta-pill domain" *ngIf="meta.clinical_domain">
+            {{ formatDomainLabel(meta.clinical_domain) }}
+          </span>
+          <span
+            class="sp-meta-pill"
+            [class.grounded]="meta.grounding_passed !== false"
+            [class.warn]="meta.grounding_passed === false"
+            *ngIf="meta.grounding_score != null"
+          >
+            <ion-icon name="checkmark-circle-outline"></ion-icon>
+            {{ t('Grounding', 'Grounded') }} {{ (meta.grounding_score * 100) | number:'1.0-0' }}%
+          </span>
+          <span class="sp-meta-pill effort" *ngIf="meta.thinking_effort && meta.thinking_effort !== 'NONE'">
+            <ion-icon name="flash-outline"></ion-icon>
+            {{ meta.thinking_effort }}<ng-container *ngIf="meta.decision_confidence"> · {{ (meta.decision_confidence * 100) | number:'1.0-0' }}%</ng-container>
+          </span>
+          <span class="sp-meta-pill cache" *ngIf="meta.cache_hit">
+            {{ t('Q&A Disahkan', 'Verified Q&A') }}
+          </span>
+          <span class="sp-meta-pill warn" *ngIf="meta.safety_intervention">
+            <ion-icon name="warning-outline"></ion-icon>
+            {{ t('Semakan CDSS', 'CDSS Guard') }}
+          </span>
+        </div>
+        <div class="sp-chat-citations" *ngIf="!msg.isUser && !msg.isTyping && msg.metadata?.citations?.length">
+          <div class="sp-citations-title">
+            <ion-icon name="book-outline"></ion-icon>
+            <span>{{ t('Sumber Rujukan CPG:', 'CPG Citations:') }}</span>
+          </div>
+          <ul>
+            <li *ngFor="let c of msg.metadata!.citations">
+              {{ c.title }} <span class="sp-cite-page">(m.s. {{ c.page }})</span>
+            </li>
+          </ul>
+        </div>
         <div class="sp-bubble-actions" *ngIf="!msg.isUser && !msg.isTyping && msg.text">
           <button
             type="button"

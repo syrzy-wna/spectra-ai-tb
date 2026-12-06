@@ -1,0 +1,205 @@
+{
+  "corpus_name": "SPECTRA-LHI Malaysia Cardiopulmonary & Tuberculosis Clinical Guidelines Corpus",
+  "version": "1.0.0",
+  "calibrated_spectra_findings": [
+    "TB_ACT_INFILTRATE",
+    "TB_ACT_CONSOLIDATION",
+    "TB_INACT_FIBROSIS",
+    "CA_SPN_NODULE",
+    "CA_MASS",
+    "CARDIO_CARDIOMEGALY",
+    "CRIT_PNEUMOTHORAX",
+    "AIR_HYPERINFLATION",
+    "ILD_RETICULAR",
+    "PLEURA_EFFUSION_RIGHT",
+    "PLEURA_EFFUSION_LEFT"
+  ],
+  "documents": [
+    {
+      "id": "kkm_nsp_end_tb_2021_2030",
+      "title": "National Strategic Plan To End TB (2021-2030) KKM",
+      "issuer": "Ministry of Health Malaysia (KKM)",
+      "year": 2021,
+      "filename": "kkm_nsp_end_tb_2021_2030.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/pelan-strategik/Buku_Garis_Panduan_NSPTB_2021-2023_compressed.pdf",
+      "landing_url": "https://www.moh.gov.my/penerbitan-dan-laporan/dasar-akta-polisi-garis-panduan/pelan-strategik/senarai-pelan-strategik/national-strategic-plan-to-end-tb-2021-2030",
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi"],
+      "spectra_findings": ["TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_INACT_FIBROSIS"],
+      "kkm_workflow_tags": ["pkd_mytb", "acd_contact_tracing", "ltbi", "end_tb_2030"]
+    },
+    {
+      "id": "mahtas_cpg_tb_4th_ed",
+      "title": "CPG Management of Tuberculosis (4th Edition) MaHTAS KKM",
+      "issuer": "MaHTAS / Ministry of Health Malaysia",
+      "year": 2021,
+      "filename": "mahtas_cpg_tb_4th_ed.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/penerbitan-klinikal/panduan-amalan-klinikal/CPG-_Management_of_Tuberculosis_4th_Edition.pdf",
+      "landing_url": null,
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi", "pleural_pneumothorax"],
+      "spectra_findings": [
+        "TB_ACT_INFILTRATE",
+        "TB_ACT_CONSOLIDATION",
+        "TB_INACT_FIBROSIS",
+        "PLEURA_EFFUSION_RIGHT",
+        "PLEURA_EFFUSION_LEFT"
+      ],
+      "kkm_workflow_tags": ["mo_workup", "genexpert", "afb_smear", "2hrze_4hr", "ltbi", "pkd_contact"]
+    },
+    {
+      "id": "mahtas_qr_tb_4th_ed",
+      "title": "Quick Reference Management of Tuberculosis (4th Edition) MaHTAS KKM",
+      "issuer": "MaHTAS / Ministry of Health Malaysia",
+      "year": 2021,
+      "filename": "mahtas_qr_tb_4th_ed.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/penerbitan-klinikal/panduan-amalan-klinikal/QR_-_Management_of_Tuberculosis_4th_Edition.pdf",
+      "landing_url": null,
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi"],
+      "spectra_findings": ["TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_INACT_FIBROSIS"],
+      "kkm_workflow_tags": ["quick_reference", "drug_dosage", "2hrze_4hr", "hepatotoxicity", "dot_vot"]
+    },
+    {
+      "id": "kkm_nsp_lhi_2025_2030",
+      "title": "National Strategic Plan for Lung Health Initiative (LHI) Malaysia 2025-2030 KKM",
+      "issuer": "Ministry of Health Malaysia (KKM)",
+      "year": 2025,
+      "filename": "kkm_nsp_lhi_2025_2030.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/garis-panduan-kkm/bahagian-kawalan-penyakit/National_Strategic_Plan_for_Lung_Health_Initiative_Malaysia_2025-_2030.pdf",
+      "landing_url": null,
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi", "lhi_nodule_cancer", "cap_copd_ild_hf"],
+      "spectra_findings": [
+        "TB_ACT_INFILTRATE",
+        "TB_ACT_CONSOLIDATION",
+        "CA_SPN_NODULE",
+        "CA_MASS",
+        "AIR_HYPERINFLATION"
+      ],
+      "kkm_workflow_tags": ["lhi_2025_2030", "wha78_5", "ldct", "spirometry", "act_852", "ota_pfet", "registry"]
+    },
+    {
+      "id": "kkm_gp_lhi_2026",
+      "title": "Garis Panduan Pelaksanaan Inisiatif Kesihatan Paru-paru Kebangsaan 2026 KKM",
+      "issuer": "Ministry of Health Malaysia (KKM)",
+      "year": 2026,
+      "filename": "kkm_gp_lhi_2026.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/garis-panduan-kkm/bahagian-kawalan-penyakit/Garis_Panduan_Pelaksanaan_Insiatif_Kesihatan_Paru-paru_Kebangsaan_2026.pdf",
+      "landing_url": null,
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi", "lhi_nodule_cancer", "cap_copd_ild_hf"],
+      "spectra_findings": [
+        "TB_ACT_INFILTRATE",
+        "CA_SPN_NODULE",
+        "CA_MASS",
+        "AIR_HYPERINFLATION",
+        "ILD_RETICULAR"
+      ],
+      "kkm_workflow_tags": ["klinik_kesihatan", "pkd_sop", "lhi_2026", "ai_cxr_triage", "nhsi"]
+    },
+    {
+      "id": "who_tb_screening_mod2",
+      "title": "WHO Consolidated Guidelines on Tuberculosis Module 2: Systematic Screening (CAD CXR)",
+      "issuer": "World Health Organization (WHO)",
+      "year": 2021,
+      "filename": "who_tb_screening_mod2.pdf",
+      "url": "https://iris.who.int/server/api/core/bitstreams/0633a78b-581c-47f2-a148-bad704cc0e50/content",
+      "landing_url": null,
+      "clinical_domains": ["tb_active_workup", "pkd_contact_ltbi"],
+      "spectra_findings": ["TB_ACT_INFILTRATE", "TB_ACT_CONSOLIDATION", "TB_INACT_FIBROSIS"],
+      "kkm_workflow_tags": ["cad_cxr", "systematic_screening", "w4ss", "xpert_mwrdd", "high_risk_groups"]
+    },
+    {
+      "id": "mts_lcnm_lung_cancer_cpg",
+      "title": "1st Lung Cancer CPG Malaysia (Early-Stage Resectable NSCLC & LDCT Screening) - LCNM / MTS",
+      "issuer": "Malaysian Thoracic Society (MTS) / LCNM",
+      "year": 2023,
+      "filename": "mts_lcnm_lung_cancer_cpg.pdf",
+      "url": "https://mts.org.my/resources/LCNM_1st_LungCancer_CPG_Malaysia.pdf",
+      "landing_url": null,
+      "clinical_domains": ["lhi_nodule_cancer"],
+      "spectra_findings": ["CA_SPN_NODULE", "CA_MASS"],
+      "kkm_workflow_tags": ["ldct_screening", "stage_1_2_downstaging", "respiratory_referral", "biopsy"]
+    },
+    {
+      "id": "fleischner_2017_spn",
+      "title": "Fleischner Society 2017 Guidelines for Incidental Pulmonary Nodules",
+      "issuer": "Fleischner Society / RSNA Radiology",
+      "year": 2017,
+      "filename": "fleischner_2017_spn.pdf",
+      "url": "https://pubs.rsna.org/doi/pdf/10.1148/radiol.2017161659",
+      "landing_url": "https://pubs.rsna.org/doi/10.1148/radiol.2017161659",
+      "clinical_domains": ["lhi_nodule_cancer"],
+      "spectra_findings": ["CA_SPN_NODULE", "CA_MASS"],
+      "kkm_workflow_tags": ["incidental_nodule", "ct_surveillance", "solid_subsolid_nodules"]
+    },
+    {
+      "id": "bts_pleural_disease_2023",
+      "title": "British Thoracic Society Guideline for Pleural Disease 2023 (Pneumothorax & Pleural Effusion)",
+      "issuer": "British Thoracic Society (BTS) / Thorax",
+      "year": 2023,
+      "filename": "bts_pleural_disease_2023.pdf",
+      "url": "https://thorax.bmj.com/content/thoraxjnl/early/2023/08/08/thorax-2023-220304.full.pdf",
+      "landing_url": "https://thorax.bmj.com/content/early/2023/08/08/thorax-2023-220304",
+      "clinical_domains": ["pleural_pneumothorax"],
+      "spectra_findings": ["CRIT_PNEUMOTHORAX", "PLEURA_EFFUSION_RIGHT", "PLEURA_EFFUSION_LEFT"],
+      "kkm_workflow_tags": ["pneumothorax_emergency", "needle_decompression", "thoracentesis", "pleural_ultrasound"]
+    },
+    {
+      "id": "mts_ild_referral_kit",
+      "title": "MTS Interstitial Lung Disease (ILD) Primary Care Training & HRCT Referral Kit",
+      "issuer": "Malaysian Thoracic Society (MTS)",
+      "year": 2022,
+      "filename": "mts_ild_referral_kit.pdf",
+      "url": "https://mts.org.my/download/ILD_Training_Kit.pdf",
+      "landing_url": null,
+      "clinical_domains": ["cap_copd_ild_hf"],
+      "spectra_findings": ["ILD_RETICULAR", "TB_INACT_FIBROSIS"],
+      "kkm_workflow_tags": ["ild_primary_care", "hrct_referral", "velcro_crackles", "fibrosis"]
+    },
+    {
+      "id": "mts_copd_primary_care",
+      "title": "MTS Holistic Management of COPD in Primary Care Malaysia",
+      "issuer": "Malaysian Thoracic Society (MTS)",
+      "year": 2022,
+      "filename": "mts_copd_primary_care.pdf",
+      "url": "https://mts.org.my/download/Malaysia_COPD.pdf",
+      "landing_url": null,
+      "clinical_domains": ["cap_copd_ild_hf", "lhi_nodule_cancer"],
+      "spectra_findings": ["AIR_HYPERINFLATION"],
+      "kkm_workflow_tags": ["copd_primary_care", "spirometry", "gold_classification", "laba_lama", "mquit"]
+    },
+    {
+      "id": "kkm_cpg_heart_failure_5th_ed",
+      "title": "e-CPG on Management of Heart Failure 2023 (5th Edition) KKM / NHAM",
+      "issuer": "Ministry of Health Malaysia / NHAM",
+      "year": 2023,
+      "filename": "kkm_cpg_heart_failure_5th_ed.pdf",
+      "url": "https://www.moh.gov.my/images/04-penerbitan/penerbitan-klinikal/panduan-amalan-klinikal/e-CPG_on_Heart_Failure_2023_5th_Ed.pdf",
+      "landing_url": null,
+      "clinical_domains": ["cap_copd_ild_hf", "pleural_pneumothorax"],
+      "spectra_findings": ["CARDIO_CARDIOMEGALY", "PLEURA_EFFUSION_RIGHT", "PLEURA_EFFUSION_LEFT"],
+      "kkm_workflow_tags": ["cardiomegaly_ctr", "heart_failure", "bnp_ntprobnp", "echocardiography"]
+    },
+    {
+      "id": "kkm_nag_antimicrobial",
+      "title": "National Antimicrobial Guideline (NAG) Ministry of Health Malaysia",
+      "issuer": "Ministry of Health Malaysia (KKM)",
+      "year": 2019,
+      "filename": "kkm_nag_antimicrobial.pdf",
+      "url": "https://hctm.ukm.my/farmasi/wp-content/uploads/2023/05/NAG-2019.pdf",
+      "landing_url": null,
+      "clinical_domains": ["cap_copd_ild_hf", "tb_active_workup"],
+      "spectra_findings": ["TB_ACT_CONSOLIDATION", "TB_ACT_INFILTRATE"],
+      "kkm_workflow_tags": ["cap_empiric_antibiotics", "amoxicillin_clavulanate", "avoid_fluoroquinolone_before_tb_ruleout"]
+    },
+    {
+      "id": "malaysia_cap_perspective",
+      "title": "Community-Acquired Pneumonia - A Malaysian Perspective (Differential vs PTB)",
+      "issuer": "Medical Journal of Malaysia (MJM)",
+      "year": 2005,
+      "filename": "malaysia_cap_perspective.pdf",
+      "url": "https://www.e-mjm.org/2005/v60n2/Community_Acquired_Pneumonia.pdf",
+      "landing_url": null,
+      "clinical_domains": ["cap_copd_ild_hf", "tb_active_workup"],
+      "spectra_findings": ["TB_ACT_CONSOLIDATION", "TB_ACT_INFILTRATE"],
+      "kkm_workflow_tags": ["cap_vs_ptb_differential", "curb65", "malaysia_etiology"]
+    }
+  ]
+}

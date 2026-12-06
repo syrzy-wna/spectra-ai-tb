@@ -27,7 +27,9 @@ regex>=2023.0.0
 tqdm>=4.65.0
 git+https://github.com/openai/CLIP.git
 
-# Backend 3: Pembantu Klinikal AI RAG (FAISS + Multilingual Sentence-Transformers)
+# Backend 3: Pembantu Klinikal AI RAG (Gemini Decisions + Gemini 4 Hydrogen + Discovery Engine + Legacy FAISS)
+google-genai>=2.34.0
+pypdf>=4.0.0
 faiss-cpu>=1.7.4
 sentence-transformers>=2.2.2
 

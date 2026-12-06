@@ -11,6 +11,10 @@ export interface DiagnosisContext {
   probability: number;        // Nilai 0..1 (contoh: 0.82 bersamaan 82%)
   imageUrl?: string;          // Pilihan: pratonton atau rujukan imej
   patientId?: string;         // Pilihan: ID pesakit
+  patientAge?: string;
+  patientGender?: string;
+  patientCategory?: string;
+  safetyBanners?: any[];
   timestamp?: string;         // Pilihan: masa analisis dalam format ISO
   diagnosis?: string;
   modelVersion?: string;

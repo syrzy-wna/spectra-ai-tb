@@ -477,3 +477,106 @@
     outline-offset: 2px;
   }
 }
+
+.sp-chat-emergency-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  border-radius: $radius-sm;
+  background: $color-danger-bg;
+  border: 1px solid rgba($color-danger, 0.35);
+  color: $color-danger;
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.4;
+
+  ion-icon {
+    font-size: 18px;
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+}
+
+.sp-chat-meta-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 10px;
+}
+
+.sp-meta-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: $radius-pill;
+  font-size: 0.68rem;
+  font-weight: 700;
+  background: $color-bg;
+  color: $color-text-muted;
+  border: 1px solid $color-border;
+
+  ion-icon { font-size: 12px; }
+
+  &.domain {
+    background: $kkm-blue-light;
+    color: $kkm-blue-dark;
+    border-color: rgba($kkm-blue, 0.25);
+  }
+  &.grounded {
+    background: $color-success-bg;
+    color: $color-success;
+    border-color: rgba($color-success, 0.25);
+  }
+  &.warn {
+    background: $color-warning-bg;
+    color: #805000;
+    border-color: rgba($color-warning, 0.35);
+  }
+  &.effort {
+    background: #eef2ff;
+    color: #3730a3;
+    border-color: rgba(#3730a3, 0.2);
+  }
+  &.cache {
+    background: #ecfeff;
+    color: #0e7490;
+    border-color: rgba(#0e7490, 0.25);
+  }
+}
+
+.sp-chat-citations {
+  margin-top: 8px;
+  padding: 6px 9px;
+  border-radius: $radius-sm;
+  background: rgba($color-bg, 0.85);
+  border: 1px solid $color-border;
+  font-size: 0.71rem;
+  color: $color-text-muted;
+
+  .sp-citations-title {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: 700;
+    color: $color-text-dark;
+    margin-bottom: 3px;
+    ion-icon { font-size: 13px; color: $kkm-teal; }
+  }
+
+  ul {
+    margin: 0;
+    padding-left: 16px;
+  }
+
+  li {
+    margin-bottom: 2px;
+  }
+
+  .sp-cite-page {
+    font-weight: 600;
+    color: $kkm-blue-dark;
+  }
+}

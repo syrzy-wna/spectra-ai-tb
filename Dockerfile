@@ -74,10 +74,12 @@ COPY app-movil/report_generator.py /app/app-movil/report_generator.py
 COPY app-movil/gcs_archive.py /app/app-movil/gcs_archive.py
 COPY app-movil/auth_store.py /app/app-movil/auth_store.py
 COPY app-movil/auth_service.py /app/app-movil/auth_service.py
+COPY app-movil/clinical_assistant_v2.py /app/app-movil/clinical_assistant_v2.py
 COPY app-movil/cloud_run_server.py /app/app-movil/cloud_run_server.py
 COPY app-movil/backend-cnn/ /app/app-movil/backend-cnn/
 COPY app-movil/backend-validate-xrays/ /app/app-movil/backend-validate-xrays/
 COPY app-movil/backend-chat/ /app/app-movil/backend-chat/
+COPY data/cpg_spectra/ /app/data/cpg_spectra/
 
 # 3. Salin hasil binaan Angular (www/) & aset logo rasmi KKM/PKDKN untuk report_generator.py
 COPY --from=frontend-builder /frontend/www /app/app-movil/frontend/www

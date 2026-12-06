@@ -1,6 +1,7 @@
 import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { firstValueFrom, timeout } from 'rxjs';
+import { ClinicalAssistantMetadata } from 'src/models/chat.model';
 import { DiagnosisContext } from './chat-context.service';
 import { AppLang, LanguageService } from './language.service';
 import { environment } from 'src/environments/environment';
@@ -8,8 +9,7 @@ import { environment } from 'src/environments/environment';
 /**
  * ChatService
  *
- * Perkhidmatan yang bertanggungjawab menghantar soalan ke pelayan pembantu AI
- * dan menerima cadangan klinikal dalam Bahasa Melayu (KKM) atau Medical English.
+ * Perkhidmatan Pembantu Klinikal AI 3-Enjin (`gemini-decision-1` + Vertex AI Search/CheckGrounding + `gemini-4-hydrogen`).
  */
 
 export interface AskRecommendationRequest {
@@ -20,7 +20,8 @@ export interface AskRecommendationRequest {
 
 export interface AskRecommendationResponse {
   ok: boolean;
-  content: string;   // Kandungan Markdown yang dijana oleh pelayan
+  content: string;
+  metadata?: ClinicalAssistantMetadata;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
@@ -36,11 +37,11 @@ export interface AskRecommendationResponse {
 export class ChatService {
   private readonly BASE = environment.chatApiUrl;
   private readonly PATH = '/recommendation';
-  private readonly TIMEOUT_MS = 45_000;
+  private readonly STREAM_PATH = '/stream';
+  private readonly TIMEOUT_MS = 60_000;
 
   constructor(private http: HttpClient, private langSvc: LanguageService) {}
 
-  // Pengekstrak fleksibel yang menyokong pelbagai format respons pelayan
   private extractMarkdown(res: any): string | null {
     if (res == null) return null;
 
@@ -57,12 +58,22 @@ export class ChatService {
     return null;
   }
 
-  async askRecommendation(question: string, context: DiagnosisContext, lang?: AppLang): Promise<string> {
+  private sanitizeContext(context: DiagnosisContext, code: AppLang): DiagnosisContext {
+    const clean: any = { ...(context || {}), lang: code };
+    delete clean.patientId;
+    return clean;
+  }
+
+  async askClinicalAssistant(
+    question: string,
+    context: DiagnosisContext,
+    lang?: AppLang
+  ): Promise<AskRecommendationResponse> {
     const code: AppLang = (lang ?? context?.lang ?? this.langSvc.getLang()) === 'en' ? 'en' : 'ms';
     const url = `${this.BASE}${this.PATH}`;
     const payload: AskRecommendationRequest = {
       question: question.trim(),
-      context: { ...context, lang: code },
+      context: this.sanitizeContext(context, code),
       lang: code,
     };
 
@@ -75,44 +86,139 @@ export class ChatService {
 
       if (res && res.ok === false) {
         const msg = this.extractMarkdown(res);
-        return msg ?? (code === 'en'
-          ? 'The AI Clinical Assistant service is currently unavailable.'
-          : 'Perkhidmatan pembantu AI tidak tersedia buat masa ini.');
+        return {
+          ok: false,
+          content: msg ?? (code === 'en'
+            ? 'The AI Clinical Assistant service is currently unavailable.'
+            : 'Perkhidmatan pembantu AI tidak tersedia buat masa ini.'),
+          metadata: res?.metadata,
+        };
       }
 
       const md = this.extractMarkdown(res);
-      if (md && md.trim()) return md;
+      if (md && md.trim()) {
+        return { ok: true, content: md, metadata: res?.metadata };
+      }
 
-      return code === 'en'
-        ? 'Unable to parse response from the clinical assistant server.'
-        : 'Tidak dapat mentafsirkan maklum balas daripada pelayan.';
+      return {
+        ok: false,
+        content: code === 'en'
+          ? 'Unable to parse response from the clinical assistant server.'
+          : 'Tidak dapat mentafsirkan maklum balas daripada pelayan.',
+      };
     } catch (err) {
       const e = err as HttpErrorResponse | Error;
 
       if (e instanceof HttpErrorResponse) {
         if (e.status === 0) {
-          return code === 'en'
-            ? '**AI Clinical Assistant is unreachable.**\n\nPlease verify that the chat server is active on port 5001.'
-            : '**Pembantu AI tidak dapat dihubungi.**\n\nSila pastikan pelayan pembantu klinikal aktif pada port 5001.';
+          return {
+            ok: false,
+            content: code === 'en'
+              ? '**AI Clinical Assistant is unreachable.**\n\nPlease verify that the chat server is active on port 5001.'
+              : '**Pembantu AI tidak dapat dihubungi.**\n\nSila pastikan pelayan pembantu klinikal aktif pada port 5001.',
+          };
         }
 
         const body = e.error;
         const extracted = this.extractMarkdown(body);
-        if (extracted) return extracted;
+        if (extracted) return { ok: false, content: extracted, metadata: body?.metadata };
 
-        return code === 'en'
-          ? `Server error (${e.status}): ${e.statusText || 'Request failed'}.`
-          : `Ralat pelayan (${e.status}): ${e.statusText || 'Permintaan gagal'}.`;
+        return {
+          ok: false,
+          content: code === 'en'
+            ? `Server error (${e.status}): ${e.statusText || 'Request failed'}.`
+            : `Ralat pelayan (${e.status}): ${e.statusText || 'Permintaan gagal'}.`,
+        };
       }
 
       if (err instanceof Error && err.message.includes('Timeout')) {
-        return code === 'en'
-          ? 'Request timed out. Please try again shortly.'
-          : 'Masa menunggu tamat. Sila cuba lagi sebentar lagi.';
+        return {
+          ok: false,
+          content: code === 'en'
+            ? 'Request timed out. Please try again shortly.'
+            : 'Masa menunggu tamat. Sila cuba lagi sebentar lagi.',
+        };
       }
-      return (err as Error).message || (code === 'en'
-        ? 'Unknown error while retrieving clinical recommendation.'
-        : 'Ralat tidak diketahui semasa mendapatkan cadangan klinikal.');
+      return {
+        ok: false,
+        content: (err as Error).message || (code === 'en'
+          ? 'Unknown error while retrieving clinical recommendation.'
+          : 'Ralat tidak diketahui semasa mendapatkan cadangan klinikal.'),
+      };
     }
+  }
+
+  async streamClinicalAssistant(
+    question: string,
+    context: DiagnosisContext,
+    lang: AppLang,
+    callbacks: {
+      onTriage?: (meta: Partial<ClinicalAssistantMetadata>) => void;
+      onDelta?: (deltaText: string) => void;
+    } = {}
+  ): Promise<AskRecommendationResponse> {
+    const code: AppLang = (lang ?? context?.lang ?? this.langSvc.getLang()) === 'en' ? 'en' : 'ms';
+    const url = `${this.BASE}${this.STREAM_PATH}`;
+    const payload: AskRecommendationRequest = {
+      question: question.trim(),
+      context: this.sanitizeContext(context, code),
+      lang: code,
+    };
+
+    try {
+      const resp = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!resp.ok || !resp.body) {
+        return await this.askClinicalAssistant(question, context, code);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder('utf-8');
+      let buffer = '';
+      let finalPayload: AskRecommendationResponse | null = null;
+      let accumulated = '';
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split('\n\n');
+        buffer = events.pop() ?? '';
+        for (const evBlock of events) {
+          const line = evBlock.split('\n').find((ln) => ln.startsWith('data:'));
+          if (!line) continue;
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          try {
+            const ev = JSON.parse(jsonStr);
+            if (ev.type === 'triage') {
+              callbacks.onTriage?.(ev);
+            } else if (ev.type === 'delta' && typeof ev.text === 'string') {
+              accumulated += ev.text;
+              callbacks.onDelta?.(ev.text);
+            } else if (ev.type === 'done' && ev.payload) {
+              finalPayload = {
+                ok: Boolean(ev.payload.ok),
+                content: ev.payload.content || ev.payload.answer || accumulated,
+                metadata: ev.payload.metadata,
+              };
+            }
+          } catch {}
+        }
+      }
+
+      if (finalPayload) return finalPayload;
+      if (accumulated.trim()) return { ok: true, content: accumulated };
+    } catch {}
+
+    return await this.askClinicalAssistant(question, context, code);
+  }
+
+  async askRecommendation(question: string, context: DiagnosisContext, lang?: AppLang): Promise<string> {
+    const res = await this.askClinicalAssistant(question, context, lang);
+    return res.content;
   }
 }

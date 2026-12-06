@@ -44,3 +44,8 @@ reports_rm_v2_fixed/
 test_report_*.html
 app-movil/test_report_*.html
 SPECTRA_LHI_v2_1_Colab_L4.ipynb - Colab.pdf
+
+# CPG PDF corpus binaries & regenerated local chunk index (track corpus_manifest.json only)
+data/cpg_spectra/pdfs/
+data/cpg_spectra/download_report.json
+data/cpg_spectra/local_cpg_chunks.json

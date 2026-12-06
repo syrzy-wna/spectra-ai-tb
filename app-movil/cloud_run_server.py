@@ -185,11 +185,13 @@ app.add_url_rule("/api/validate/preview-image", "api_val_preview", validate_mod.
 app.add_url_rule("/preview-image", "root_val_preview", validate_mod.preview_image, methods=["POST"])
 app.add_url_rule("/api/validate/ping", "api_val_ping", validate_mod.ping, methods=["GET"])
 
-# ── 3. Backend Pembantu Klinikal RAG (FAISS + Multilingual + DeepSeek/Local) ────────
+# ── 3. Backend Pembantu Klinikal AI 3-Enjin (`gemini-decision-1` + Vertex AI Search + `gemini-4-hydrogen`) ──
 app.add_url_rule("/api/chat/recommendation", "api_chat_rec", chat_mod.recommendation, methods=["POST"])
 app.add_url_rule("/recommendation", "root_chat_rec", chat_mod.recommendation, methods=["POST"])
 app.add_url_rule("/api/chat/chat", "api_chat_chat", chat_mod.recommendation, methods=["POST"])
 app.add_url_rule("/chat", "root_chat_chat", chat_mod.recommendation, methods=["POST"])
+app.add_url_rule("/api/chat/stream", "api_chat_stream", chat_mod.stream_recommendation, methods=["POST"])
+app.add_url_rule("/chat/stream", "root_chat_stream", chat_mod.stream_recommendation, methods=["POST"])
 app.add_url_rule("/api/chat/ping", "api_chat_ping", chat_mod.ping, methods=["GET"])
 
 
@@ -203,7 +205,8 @@ def unified_ping():
     cnn_v2_ready = v2_eng is not None
     cnn_ready = bool(getattr(cnn_mod, "MODEL_AVAILABLE", False))
     clip_ready = getattr(validate_mod, "model", None) is not None
-    chat_ready = getattr(chat_mod, "embedder", None) is not None
+    chat_v2_ready = bool(getattr(chat_mod, "CLINICAL_ASSISTANT_READY", False))
+    chat_ready = bool(chat_v2_ready or getattr(chat_mod, "embedder", None) is not None)
 
     resp = {
         "status": "ok" if (cnn_ready and clip_ready) else "degraded",
@@ -216,6 +219,7 @@ def unified_ping():
             "cnn_v2": cnn_v2_ready,
             "validate_clip": clip_ready,
             "chat_rag": chat_ready,
+            "clinical_ai_v2": chat_v2_ready,
         },
     }
     if cnn_v2_ready:

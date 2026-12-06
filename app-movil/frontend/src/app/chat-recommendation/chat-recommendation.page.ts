@@ -36,6 +36,11 @@ import {
   copyOutline,
   refreshOutline,
   heartOutline,
+  alertCircleOutline,
+  bookOutline,
+  checkmarkCircleOutline,
+  flashOutline,
+  warningOutline,
 } from 'ionicons/icons';
 import { ChatService } from '../services/chat.service';
 import { ChatContextService } from '../services/chat-context.service';
@@ -74,23 +79,82 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
 
   chatMessages: ChatMsg[] = [];
   currentMessage = '';
+  serverQuickPrompts: string[] = [];
 
-  private readonly quickPromptsMs: string[] = [
-    'Apakah laluan saringan LHI 2025–2030?',
-    'Ujian GeneXpert, TB-LAMP & LDCT',
-    'Program On-Time Access (OTA) & DOT/VOT',
-    'Akta 852, Spirometri & Vaksinasi LHI',
-  ];
+  private readonly domainLabelsMs: Record<string, string> = {
+    tb_active_workup: 'Saringan & Rawatan PTB',
+    pkd_contact_ltbi: 'PKD Kontak & LTBI',
+    lhi_nodule_cancer: 'LHI Nodul / LDCT',
+    pleural_pneumothorax: 'Pleura & Pneumotoraks',
+    cap_copd_ild_hf: 'CAP / COPD / ILD / HF',
+    out_of_scope: 'Luar Skop Klinikal',
+  };
 
-  private readonly quickPromptsEn: string[] = [
-    'Explain the LHI 2025–2030 care pathway',
-    'GeneXpert, TB-LAMP & LDCT indications',
-    'On-Time Access (OTA), PFET & DOT/VOT',
-    'Act 852 cessation, Spirometry & vaccines',
-  ];
+  private readonly domainLabelsEn: Record<string, string> = {
+    tb_active_workup: 'Active TB Workup',
+    pkd_contact_ltbi: 'PKD Contact & LTBI',
+    lhi_nodule_cancer: 'LHI Nodule / LDCT',
+    pleural_pneumothorax: 'Pleura & Pneumothorax',
+    cap_copd_ild_hf: 'CAP / COPD / ILD / HF',
+    out_of_scope: 'Out of Clinical Scope',
+  };
 
   get quickPrompts(): string[] {
-    return this.currentLang === 'en' ? this.quickPromptsEn : this.quickPromptsMs;
+    if (this.serverQuickPrompts.length > 0) {
+      return this.serverQuickPrompts;
+    }
+    const ctx = this.chatContext.getDiagnosisContext?.();
+    const sup = ctx?.spectraV2?.supported_classes_pct;
+    const eff = Number(ctx?.detailScores?.['effusion'] ?? 0);
+    const nod = Number(ctx?.detailScores?.['nodules'] ?? 0);
+    const chips: string[] = [];
+    if ((sup?.['CRIT_PNEUMOTHORAX'] ?? 0) >= 20) {
+      chips.push(
+        this.currentLang === 'en'
+          ? 'Urgent Pneumothorax management & decompression criteria (BTS 2023)'
+          : 'Tindakan kecemasan Pneumotoraks & kriteria dekompresi (BTS 2023)'
+      );
+    }
+    if ((sup?.['CA_SPN_NODULE'] ?? 0) >= 25 || (sup?.['CA_MASS'] ?? 0) >= 25 || nod >= 25) {
+      chips.push(
+        this.currentLang === 'en'
+          ? 'Fleischner 2017 & LCNM LDCT referral criteria for nodule/mass'
+          : 'Kriteria Fleischner 2017 & rujukan LDCT bagi nodul/ketulan'
+      );
+    }
+    if (eff >= 35 || (sup?.['PLEURA_EFFUSION_RIGHT'] ?? 0) >= 35 || (sup?.['PLEURA_EFFUSION_LEFT'] ?? 0) >= 35) {
+      chips.push(
+        this.currentLang === 'en'
+          ? 'TB pleurisy vs parapneumonic effusion diagnostic workup'
+          : 'Pembezaan Efusi Pleura TB berbanding Parapneumonic (BTS 2023)'
+      );
+    }
+    if (this.ctrElevated || (sup?.['CARDIO_CARDIOMEGALY'] ?? 0) >= 50) {
+      chips.push(
+        this.currentLang === 'en'
+          ? 'KKM Heart Failure 5th Ed evaluation for elevated CTR'
+          : 'Penilaian Kardiomegali / CTR meningkat mengikut CPG Heart Failure KKM'
+      );
+    }
+    const defaults = this.currentLang === 'en'
+      ? [
+          'MOH TB CPG 4th Ed: Sputum AFB x3 & GeneXpert MTB/RIF workup',
+          'PKD contact tracing, MyTB notification & IGRA/LTBI pathway',
+          'LHI 2025–2030: Spirometry, Act 852 cessation & OTA/PFET',
+          'Standard 2HRZE / 4HR weight-band doses & monitoring',
+        ]
+      : [
+          'CPG TB KKM Edisi ke-4: Ujian Kahak AFB x3 & GeneXpert MTB/RIF',
+          'Tindakan PKD: Pengesanan kontak rapat, MyTB & saringan LTBI',
+          'LHI 2025–2030 & GP 2026: Spirometri, Akta 852 & OTA/PFET',
+          'Regimen 2HRZE / 4HR, pemantauan LFT & DOT/VOT KKM',
+        ];
+    return [...chips, ...defaults].slice(0, 4);
+  }
+
+  formatDomainLabel(domain?: string): string {
+    if (!domain) return '';
+    return (this.currentLang === 'en' ? this.domainLabelsEn[domain] : this.domainLabelsMs[domain]) || domain;
   }
 
   @ViewChild(IonContent) content!: IonContent;
@@ -116,6 +180,11 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
       copyOutline,
       refreshOutline,
       heartOutline,
+      alertCircleOutline,
+      bookOutline,
+      checkmarkCircleOutline,
+      flashOutline,
+      warningOutline,
     });
   }
 
@@ -269,20 +338,44 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
     this.scrollToBottom();
 
     try {
-      // 3) Hantar soalan ke pelayan
+      // 3) Hantar soalan melalui laluan SSE streaming + sandaran /recommendation
       const ctx = this.chatContext.getDiagnosisContext();
-      const markdown = await this.chatService.askRecommendation(q, ctx, this.currentLang);
-
-      // Hentikan animasi sebelumnya jika masih berjalan
-      this.cancelTyping?.();
-
-      // 4) Tetapkan teks penuh dan animasikan paparan
-      bot.text = markdown || this.t('(Tiada jawapan diterima)', '(No response received)');
-      this.cancelTyping = this.typewriter.animateMsg(bot, {
-        typingSpeedMs: 12,
-        smartPauses: true,
-        onTick: () => this.scrollToBottom(),
+      let streamedAny = false;
+      const reply = await this.chatService.streamClinicalAssistant(q, ctx, this.currentLang, {
+        onTriage: (triageMeta) => {
+          bot.metadata = { ...(bot.metadata || {}), ...triageMeta };
+        },
+        onDelta: (deltaText) => {
+          if (!streamedAny) {
+            this.cancelTyping?.();
+            streamedAny = true;
+          }
+          bot.text += deltaText;
+          bot.renderedText = bot.text;
+          this.scrollToBottom();
+        },
       });
+
+      this.cancelTyping?.();
+      bot.metadata = reply.metadata;
+      if (reply.metadata?.quick_chips?.length) {
+        this.serverQuickPrompts = [...reply.metadata.quick_chips];
+      }
+
+      const finalText = reply.content || this.t('(Tiada jawapan diterima)', '(No response received)');
+      if (streamedAny) {
+        bot.isTyping = false;
+        bot.text = finalText;
+        bot.renderedText = finalText;
+        this.scrollToBottom();
+      } else {
+        bot.text = finalText;
+        this.cancelTyping = this.typewriter.animateMsg(bot, {
+          typingSpeedMs: 12,
+          smartPauses: true,
+          onTick: () => this.scrollToBottom(),
+        });
+      }
       this.chatState.setAll(this.chatMessages);
 
     } catch (e) {
