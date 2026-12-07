@@ -2,6 +2,7 @@ from flask import Flask, Response, jsonify, request, stream_with_context
 from flask_cors import CORS
 from dotenv import load_dotenv
 from datetime import datetime
+import json
 import requests
 import os
 import pickle
@@ -584,8 +585,38 @@ def stream_recommendation():
         return jsonify({"ok": False, "lang": lang, "content": empty_msg}), 400
 
     assistant = get_clinical_assistant()
+
+    def _safe_stream():
+        try:
+            for chunk in assistant.stream_clinical_query(question=question, ctx_obj=ctx_obj, lang=lang):
+                yield chunk
+        except Exception:
+            fallback_msg = (
+                "Live AI clinical synthesis is temporarily in read-only CPG reference mode. "
+                "Please verify clinical decisions directly with a registered Medical Officer (MO) and MOH CPG."
+                if lang == "en"
+                else "Sintesis AI klinikal langsung berada dalam mod rujukan CPG baca-sahaja buat sementara waktu. "
+                "Sila sahkan keputusan klinikal terus bersama Pegawai Perubatan (MO) dan CPG rasmi KKM."
+            )
+            payload = {
+                "ok": True,
+                "lang": lang,
+                "answer": fallback_msg,
+                "content": fallback_msg,
+                "metadata": {
+                    "degraded_mode": True,
+                    "degraded_reason": "stream_fallback",
+                    "grounding_passed": True,
+                    "grounding_score": 1.0,
+                    "cache_hit": False,
+                    "safety_intervention": False,
+                },
+            }
+            yield f"data: {json.dumps({'type': 'delta', 'text': fallback_msg})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'payload': payload})}\n\n"
+
     return Response(
-        stream_with_context(assistant.stream_clinical_query(question=question, ctx_obj=ctx_obj, lang=lang)),
+        stream_with_context(_safe_stream()),
         mimetype="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

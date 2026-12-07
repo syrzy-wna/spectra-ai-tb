@@ -26,6 +26,8 @@ export interface ClinicalAssistantMetadata {
   clinical_model?: string;
   retrieval_source?: string;
   cache_hit?: boolean;
+  degraded_mode?: boolean;
+  degraded_reason?: string | null;
   safety_intervention?: boolean;
   citations?: ClinicalCitation[];
   quick_chips?: string[];

@@ -181,6 +181,23 @@ _BM_TO_EN_TERMS: Dict[str, str] = {
 }
 
 _TRANSIENT_ERR_MARKERS = ("429", "503", "rate limit", "resource_exhausted", "resource exhausted", "quota", "timeout", "temporarily unavailable")
+_HARD_BILLING_ERR_MARKERS = ("402", "prepayment", "credits are depleted", "billing")
+_QUOTA_OR_BILLING_ERR_MARKERS = _HARD_BILLING_ERR_MARKERS + (
+    "resource_exhausted",
+    "resource exhausted",
+    "quota",
+    "429",
+)
+
+
+def _is_hard_billing_exhausted(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _HARD_BILLING_ERR_MARKERS)
+
+
+def _is_billing_or_quota_exhausted(exc: BaseException) -> bool:
+    msg = str(exc or "").lower()
+    return any(tok in msg for tok in _QUOTA_OR_BILLING_ERR_MARKERS)
 
 
 def enrich_query_bm_to_en(query: str) -> str:
@@ -420,7 +437,12 @@ def _rule_based_triage(question: str, flags: Mapping[str, Any]) -> TriageDecisio
         domain = "pkd_contact_ltbi"
     elif any(k in q_low for k in ("copd", "asthma", "asma", "ild", "hrct", "heart failure", "kegagalan jantung", "ctr", "cardiomegaly", "kardiomegali", "cap", "nag", "pneumonia", "spirometr")):
         domain = "cap_copd_ild_hf"
-    elif _MEDICAL_HINT_REGEX.search(q_low) or flags.get("has_active_case"):
+    elif (
+        _MEDICAL_HINT_REGEX.search(q_low)
+        or _DOSAGE_REGEX.search(q_low)
+        or _COMPLEX_CASE_REGEX.search(q_low)
+        or flags.get("has_active_case")
+    ):
         if flags.get("has_pneumothorax_flag") or flags.get("has_effusion_flag"):
             domain = "pleural_pneumothorax"
         elif flags.get("has_nodule_flag") or flags.get("has_mass_flag"):
@@ -1158,6 +1180,8 @@ class ClinicalAssistantV2:
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc).lower()
+                if _is_hard_billing_exhausted(exc):
+                    raise
                 is_transient = any(tok in msg for tok in _TRANSIENT_ERR_MARKERS)
                 if not is_transient or attempt >= int(max_retries) - 1:
                     raise
@@ -1692,6 +1716,238 @@ class ClinicalAssistantV2:
                 out.append(c)
         return out[:4]
 
+    @staticmethod
+    def _build_citations_list(chunks: Sequence[Mapping[str, Any]], limit: int = 5) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        seen: set[Tuple[str, int]] = set()
+        for c in chunks:
+            title = str(c.get("title") or "CPG").strip()
+            page = int(c.get("page", 1) or 1)
+            key = (title, page)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"doc_id": c.get("doc_id", ""), "title": title, "page": page})
+            if len(out) >= int(limit):
+                break
+        return out
+
+    @staticmethod
+    def _truncate_snippet(text: str, max_chars: int = 320) -> str:
+        clean = re.sub(r"\s+", " ", (text or "").strip())
+        if len(clean) <= max_chars:
+            return clean
+        cut = clean[: max_chars - 3].rsplit(" ", 1)[0].strip()
+        return f"{cut or clean[: max_chars - 3]}..."
+
+    def _build_oos_response(
+        self,
+        lang_code: str,
+        triage: TriageDecision,
+        quick_chips: List[str],
+        t0: float,
+    ) -> Dict[str, Any]:
+        decline = (
+            "I am the **SPECTRA AI-TB Clinical Assistant**, focused strictly on MOH Malaysia Tuberculosis (CPG 4th Ed.), "
+            "Lung Health Initiative (LHI 2025-2030 / GP 2026), and cardiopulmonary CXR workflows. "
+            "Please ask a cardiopulmonary, TB/PKD, lung nodule/LDCT, pleural, COPD/asthma, or CXR triage question."
+            if lang_code == "en"
+            else "Saya ialah **Pembantu Klinikal AI SPECTRA**, khusus untuk panduan Tuberkulosis KKM (CPG Edisi ke-4), "
+            "Inisiatif Kesihatan Paru-paru (LHI 2025-2030 / GP 2026), dan aliran saringan CXR kardiopulmonari. "
+            "Sila kemukakan soalan berkaitan Tibi, PKD/LTBI, nodul paru-paru/LDCT, pleura, COPD/asma, atau saringan CXR."
+        )
+        return {
+            "ok": True,
+            "lang": lang_code,
+            "answer": decline,
+            "content": decline,
+            "metadata": {
+                "clinical_domain": "out_of_scope",
+                "thinking_effort": "NONE",
+                "emergency_banner": triage.emergency_banner,
+                "grounding_score": 1.0,
+                "grounding_passed": True,
+                "decision_confidence": round(triage.domain_confidence, 4),
+                "decision_source": triage.decision_source,
+                "clinical_model": "short-circuit",
+                "cache_hit": False,
+                "degraded_mode": False,
+                "degraded_reason": None,
+                "safety_intervention": False,
+                "citations": [],
+                "quick_chips": quick_chips,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            },
+        }
+
+    def _build_cache_hit_response(
+        self,
+        cached: Mapping[str, Any],
+        q_clean: str,
+        flags: Mapping[str, Any],
+        lang_code: str,
+        t0: float,
+        triage: Optional[TriageDecision] = None,
+    ) -> Dict[str, Any]:
+        domain = str(cached.get("clinical_domain") or (triage.clinical_domain if triage else "tb_active_workup"))
+        emerg = bool(
+            _EMERGENCY_REGEX.search(q_clean)
+            or flags.get("has_pneumothorax_flag")
+            or (triage.emergency_banner if triage else False)
+        )
+        quick_chips = self.build_context_quick_chips(flags, domain, lang_code)
+        return {
+            "ok": True,
+            "lang": lang_code,
+            "answer": cached["answer"],
+            "content": cached["answer"],
+            "metadata": {
+                "clinical_domain": domain,
+                "thinking_effort": (triage.thinking_effort if triage else "LOW"),
+                "emergency_banner": emerg,
+                "grounding_score": float(cached.get("grounding_score", 0.90)),
+                "grounding_passed": True,
+                "decision_confidence": round(triage.domain_confidence, 4) if triage else 1.0,
+                "decision_source": (triage.decision_source if triage else "verified_qa_cache"),
+                "clinical_model": cached.get("model", self.clinical_model),
+                "retrieval_source": "verified_qa_cache",
+                "cache_hit": True,
+                "degraded_mode": False,
+                "degraded_reason": None,
+                "safety_intervention": False,
+                "citations": cached.get("citations", []),
+                "quick_chips": quick_chips,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            },
+        }
+
+    def _build_degraded_cpg_response(
+        self,
+        question: str,
+        flags: Mapping[str, Any],
+        chunks: Sequence[Mapping[str, Any]],
+        triage: TriageDecision,
+        lang_code: str,
+        retrieval_source: str,
+        quick_chips: List[str],
+        t0: float,
+        degraded_reason: str = "api_credit_exhausted",
+    ) -> Dict[str, Any]:
+        _ = question
+        threshold = GROUNDING_THRESHOLD_DOSAGE if triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD else GROUNDING_THRESHOLD_DEFAULT
+        citations = self._build_citations_list(chunks, limit=5)
+
+        excerpt_bullets: List[str] = []
+        for ch in list(chunks)[:3]:
+            title = str(ch.get("title") or "MOH CPG").strip()
+            page = int(ch.get("page", 1) or 1)
+            snippet = self._truncate_snippet(str(ch.get("text") or ""), max_chars=320)
+            if snippet:
+                page_lbl = f"p. {page}" if lang_code == "en" else f"m.s. {page}"
+                excerpt_bullets.append(f"- **{title} ({page_lbl}):** {snippet}")
+
+        active_labels = ", ".join(
+            f"{f['class']}={f['score_pct']}%" for f in (flags.get("active_findings") or [])
+        )
+
+        if lang_code == "en":
+            notice = (
+                "> **Read-Only CPG Reference Mode:** Live AI synthesis is temporarily in maintenance / read-only CPG reference mode. "
+                "Direct official MOH CPG excerpts and the verified Q&A bank remain active below."
+            )
+            if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
+                s1 = (
+                    f"- **URGENT EMERGENCY ESCALATION:** Acute Pneumothorax / emergency red-flag detected (`{flags.get('pneumothorax', 0):.1f}%`). "
+                    "Do NOT treat this radiograph as normal; arrange immediate Medical Officer (MO) assessment, vitals/SpO2, and BTS 2023 pleural intervention."
+                )
+            elif flags.get("has_abnormal_findings"):
+                sig = active_labels or f"AI TB {flags.get('prob_pct', 0):.1f}%"
+                s1 = (
+                    f"- **Abnormal CXR Alert ({sig}):** Radiographic abnormalities were detected and must NOT be interpreted as normal. "
+                    "Escalate promptly to a registered Medical Officer (MO) for clinical correlation and sputum/imaging workup."
+                )
+            else:
+                s1 = "- Review the verbatim official CPG reference excerpts below and correlate clinically with a registered Medical Officer (MO)."
+
+            s2 = "\n".join(excerpt_bullets) if excerpt_bullets else (
+                "- No verbatim CPG excerpt matched locally; refer directly to MaHTAS TB CPG 4th Edition / LHI 2025-2030 tables via your Medical Officer."
+            )
+            s3 = "- Follow mandatory PKD notification (`MyTB`), close-contact tracing/LTBI screening, and DOT/VOT protocols as indicated."
+            s4 = "\n".join(f"- {c['title']}, Page {c['page']}" for c in citations) or "- Clinical Practice Guidelines: Management of Tuberculosis (Fourth Edition), Page 1"
+            body = (
+                f"{notice}\n\n"
+                f"**1. Immediate Clinical Actions**\n{s1}\n\n"
+                f"**2. Official CPG Reference Excerpts**\n{s2}\n\n"
+                f"**3. Public Health / PKD Actions (if applicable)**\n{s3}\n\n"
+                f"**4. CPG Reference Sources (Title & Page)**\n{s4}"
+            )
+        else:
+            notice = (
+                "> **Mod Rujukan CPG Baca-Sahaja:** Sintesis AI langsung berada dalam mod penyelenggaraan / rujukan CPG baca-sahaja buat sementara waktu. "
+                "Petikan rasmi CPG KKM dan bank Q&A disahkan kekal aktif di bawah."
+            )
+            if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
+                s1 = (
+                    f"- **AMARAN KECEMASAN SEGERA:** Isyarat kecemasan Pneumotoraks / tanda amaran kritikal dikesan (`{flags.get('pneumothorax', 0):.1f}%`). "
+                    "JANGAN anggap CXR ini normal; lakukan penilaian segera oleh Pegawai Perubatan (MO), tanda vital/SpO2, dan tindakan pleura BTS 2023."
+                )
+            elif flags.get("has_abnormal_findings"):
+                sig = active_labels or f"Skor TB AI {flags.get('prob_pct', 0):.1f}%"
+                s1 = (
+                    f"- **Amaran Kelainan CXR ({sig}):** Kelainan radiologi dikesan dan TIDAK boleh dianggap normal. "
+                    "Rujuk segera kepada Pegawai Perubatan (MO) untuk padanan klinikal serta ujian pengesahan."
+                )
+            else:
+                s1 = "- Semak petikan rasmi CPG di bawah bersama penilaian klinikal Pegawai Perubatan (MO)."
+
+            s2 = "\n".join(excerpt_bullets) if excerpt_bullets else (
+                "- Tiada petikan CPG sepadan ditemui; sila rujuk terus jadual rasmi CPG MaHTAS TB Edisi ke-4 / LHI 2025-2030 bersama MO."
+            )
+            s3 = "- Patuhi notifikasi wajib PKD (`MyTB`), pengesanan kontak rapat/saringan LTBI, dan pemantauan DOT/VOT mengikut indikasi."
+            s4 = "\n".join(f"- {c['title']}, Muka Surat {c['page']}" for c in citations) or "- Clinical Practice Guidelines: Management of Tuberculosis (Fourth Edition), Muka Surat 1"
+            body = (
+                f"{notice}\n\n"
+                f"**1. Tindakan Klinikal Segera**\n{s1}\n\n"
+                f"**2. Petikan Rujukan CPG Rasmi**\n{s2}\n\n"
+                f"**3. Tindakan Kesihatan Awam / PKD (jika berkaitan)**\n{s3}\n\n"
+                f"**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n{s4}"
+            )
+
+        final_text = self._append_gov_note(body, lang_code)
+        return {
+            "ok": True,
+            "lang": lang_code,
+            "answer": final_text,
+            "content": final_text,
+            "metadata": {
+                "clinical_domain": triage.clinical_domain,
+                "thinking_effort": triage.thinking_effort,
+                "emergency_banner": triage.emergency_banner,
+                "asks_drug_dosage": triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD,
+                "grounding_score": 1.0,
+                "grounding_threshold": threshold,
+                "grounding_passed": True,
+                "withheld_claims_count": 0,
+                "grounding_source": retrieval_source,
+                "localization_applied": False,
+                "localization_integrity_ok": True,
+                "localization_issues": [],
+                "decision_confidence": round(triage.domain_confidence, 4),
+                "decision_source": triage.decision_source,
+                "clinical_model": "cpg-reference-fallback",
+                "retrieval_source": retrieval_source,
+                "cache_hit": False,
+                "degraded_mode": True,
+                "degraded_reason": degraded_reason,
+                "safety_intervention": False,
+                "claims_standalone_diagnosis_prob": 0.0,
+                "fabricates_ungrounded_prescription_prob": 0.0,
+                "citations": citations,
+                "quick_chips": quick_chips,
+                "latency_ms": int((time.perf_counter() - t0) * 1000),
+            },
+        }
+
     def _run_verified_pipeline(
         self,
         q_clean: str,
@@ -1705,15 +1961,29 @@ class ClinicalAssistantV2:
         # Stage B1: Retrieval (Vertex AI Search / Local CPG Fallback)
         chunks, retrieval_source = self.retrieve_cpg_context(q_clean, triage, flags)
 
-        # Stage B2: Atomic Single-Source English Synthesis
-        raw_en_answer, synth_model = self.synthesize_answer(
-            question=q_clean,
-            case_text=case_text,
-            flags=flags,
-            chunks=chunks,
-            triage=triage,
-            lang=lang_code,
-        )
+        # Stage B2: Atomic Single-Source English Synthesis (with graceful 402/quota CPG fallback)
+        try:
+            raw_en_answer, synth_model = self.synthesize_answer(
+                question=q_clean,
+                case_text=case_text,
+                flags=flags,
+                chunks=chunks,
+                triage=triage,
+                lang=lang_code,
+            )
+        except Exception as exc:
+            reason = "api_credit_exhausted" if _is_billing_or_quota_exhausted(exc) else "synthesis_unavailable"
+            return self._build_degraded_cpg_response(
+                question=q_clean,
+                flags=flags,
+                chunks=chunks,
+                triage=triage,
+                lang_code=lang_code,
+                retrieval_source=retrieval_source,
+                quick_chips=quick_chips,
+                t0=t0,
+                degraded_reason=reason,
+            )
 
         # Stage C1: Strict EN-to-EN CheckGrounding verification (withhold unsupported EN claims BEFORE localization)
         if synth_model == "local-structured-cpg" and lang_code == "ms":
@@ -1763,14 +2033,7 @@ class ClinicalAssistantV2:
             gov_lang = "en" if (lang_code == "ms" and not loc_applied and synth_model != "local-structured-cpg") else lang_code
             final_text = self._append_gov_note(final_text, gov_lang)
 
-        citations = [
-            {
-                "doc_id": c.get("doc_id", ""),
-                "title": c.get("title", ""),
-                "page": int(c.get("page", 1) or 1),
-            }
-            for c in chunks[:5]
-        ]
+        citations = self._build_citations_list(chunks, limit=5)
 
         return {
             "ok": True,
@@ -1795,6 +2058,8 @@ class ClinicalAssistantV2:
                 "clinical_model": synth_model,
                 "retrieval_source": retrieval_source,
                 "cache_hit": False,
+                "degraded_mode": False,
+                "degraded_reason": None,
                 "safety_intervention": safety_res["safety_intervention"],
                 "claims_standalone_diagnosis_prob": safety_res["claims_standalone_diagnosis"],
                 "fabricates_ungrounded_prescription_prob": safety_res["fabricates_ungrounded_prescription"],
@@ -1824,6 +2089,16 @@ class ClinicalAssistantV2:
         prob_pct = raw_prob * 100.0 if raw_prob <= 1.0 else raw_prob
         case_text, flags = serialize_cxr_case_context(ctx_obj, prob_pct=prob_pct, lang=lang_code)
 
+        # Pre-triage verified Q&A cache hit (<50ms, ZERO Gemini API calls)
+        if not force_live and not flags.get("has_active_case"):
+            cached_fast = self.qa_cache.lookup(
+                q_clean,
+                clinical_domain=(override_domain or ""),
+                lang=lang_code,
+            )
+            if cached_fast and cached_fast.get("answer"):
+                return self._build_cache_hit_response(cached_fast, q_clean, flags, lang_code, t0)
+
         # Stage A: Calibrated Triage via gemini-decision-1
         triage = self.triage_query(q_clean, case_text, flags)
         if override_domain and override_domain in VALID_DOMAINS:
@@ -1832,63 +2107,13 @@ class ClinicalAssistantV2:
 
         # Out-of-scope immediate polite decline (saves LLM & search tokens)
         if triage.clinical_domain == "out_of_scope":
-            decline = (
-                "I am the **SPECTRA AI-TB Clinical Assistant**, focused strictly on MOH Malaysia Tuberculosis (CPG 4th Ed.), "
-                "Lung Health Initiative (LHI 2025-2030 / GP 2026), and cardiopulmonary CXR workflows. "
-                "Please ask a cardiopulmonary, TB/PKD, lung nodule/LDCT, pleural, COPD/asthma, or CXR triage question."
-                if lang_code == "en"
-                else "Saya ialah **Pembantu Klinikal AI SPECTRA**, khusus untuk panduan Tuberkulosis KKM (CPG Edisi ke-4), "
-                "Inisiatif Kesihatan Paru-paru (LHI 2025-2030 / GP 2026), dan aliran saringan CXR kardiopulmonari. "
-                "Sila kemukakan soalan berkaitan Tibi, PKD/LTBI, nodul paru-paru/LDCT, pleura, COPD/asma, atau saringan CXR."
-            )
-            return {
-                "ok": True,
-                "lang": lang_code,
-                "answer": decline,
-                "content": decline,
-                "metadata": {
-                    "clinical_domain": "out_of_scope",
-                    "thinking_effort": "NONE",
-                    "emergency_banner": triage.emergency_banner,
-                    "grounding_score": 1.0,
-                    "grounding_passed": True,
-                    "decision_confidence": round(triage.domain_confidence, 4),
-                    "decision_source": triage.decision_source,
-                    "clinical_model": "short-circuit",
-                    "cache_hit": False,
-                    "safety_intervention": False,
-                    "citations": [],
-                    "quick_chips": quick_chips,
-                    "latency_ms": int((time.perf_counter() - t0) * 1000),
-                },
-            }
+            return self._build_oos_response(lang_code, triage, quick_chips, t0)
 
-        # Verified Pre-Warmed Q&A Fast Cache (<200ms) for standard protocol questions without active case overrides
+        # Verified Pre-Warmed Q&A Fast Cache fallback (for cases where domain narrowing helps)
         if not force_live and not flags.get("has_active_case") and triage.eligible_for_verified_cache >= CACHE_ELIGIBLE_PROB_THRESHOLD:
             cached = self.qa_cache.lookup(q_clean, clinical_domain=triage.clinical_domain, lang=lang_code)
             if cached and cached.get("answer"):
-                return {
-                    "ok": True,
-                    "lang": lang_code,
-                    "answer": cached["answer"],
-                    "content": cached["answer"],
-                    "metadata": {
-                        "clinical_domain": triage.clinical_domain,
-                        "thinking_effort": triage.thinking_effort,
-                        "emergency_banner": triage.emergency_banner,
-                        "grounding_score": float(cached.get("grounding_score", 0.90)),
-                        "grounding_passed": True,
-                        "decision_confidence": round(triage.domain_confidence, 4),
-                        "decision_source": triage.decision_source,
-                        "clinical_model": cached.get("model", self.clinical_model),
-                        "retrieval_source": "verified_qa_cache",
-                        "cache_hit": True,
-                        "safety_intervention": False,
-                        "citations": cached.get("citations", []),
-                        "quick_chips": quick_chips,
-                        "latency_ms": int((time.perf_counter() - t0) * 1000),
-                    },
-                }
+                return self._build_cache_hit_response(cached, q_clean, flags, lang_code, t0, triage=triage)
 
         return self._run_verified_pipeline(
             q_clean=q_clean,
@@ -1910,28 +2135,56 @@ class ClinicalAssistantV2:
         t0 = time.perf_counter()
         q_clean = (question or "").strip()
         lang_code = norm_lang(lang or str((ctx_obj or {}).get("lang") or "ms"))
+        if not q_clean:
+            res = self.answer_clinical_query(q_clean, ctx_obj=ctx_obj, lang=lang_code)
+            yield f"data: {json.dumps({'type': 'done', 'payload': res})}\n\n"
+            return
+
         raw_prob = float((ctx_obj or {}).get("probability", 0.0) or 0.0)
         prob_pct = raw_prob * 100.0 if raw_prob <= 1.0 else raw_prob
         case_text, flags = serialize_cxr_case_context(ctx_obj, prob_pct=prob_pct, lang=lang_code)
-        triage = self.triage_query(q_clean, case_text, flags)
 
-        yield f"data: {json.dumps({'type': 'triage', 'clinical_domain': triage.clinical_domain, 'thinking_effort': triage.thinking_effort, 'emergency_banner': triage.emergency_banner})}\n\n"
+        # Pre-triage verified Q&A cache hit (<50ms, ZERO Gemini API calls)
+        res: Optional[Dict[str, Any]] = None
+        if not flags.get("has_active_case"):
+            cached_fast = self.qa_cache.lookup(q_clean, clinical_domain="", lang=lang_code)
+            if cached_fast and cached_fast.get("answer"):
+                res = self._build_cache_hit_response(cached_fast, q_clean, flags, lang_code, t0)
+                m = res["metadata"]
+                yield f"data: {json.dumps({'type': 'triage', 'clinical_domain': m['clinical_domain'], 'thinking_effort': m['thinking_effort'], 'emergency_banner': m['emergency_banner']})}\n\n"
 
-        if q_clean and triage.clinical_domain != "out_of_scope" and (
-            flags.get("has_active_case") or triage.eligible_for_verified_cache < CACHE_ELIGIBLE_PROB_THRESHOLD
-        ):
+        if res is None:
+            triage = self.triage_query(q_clean, case_text, flags)
+            yield f"data: {json.dumps({'type': 'triage', 'clinical_domain': triage.clinical_domain, 'thinking_effort': triage.thinking_effort, 'emergency_banner': triage.emergency_banner})}\n\n"
             quick_chips = self.build_context_quick_chips(flags, triage.clinical_domain, lang_code)
-            res = self._run_verified_pipeline(
-                q_clean=q_clean,
-                lang_code=lang_code,
-                case_text=case_text,
-                flags=flags,
-                triage=triage,
-                quick_chips=quick_chips,
-                t0=t0,
-            )
-        else:
-            res = self.answer_clinical_query(q_clean, ctx_obj=ctx_obj, lang=lang_code)
+
+            if triage.clinical_domain == "out_of_scope":
+                res = self._build_oos_response(lang_code, triage, quick_chips, t0)
+            else:
+                try:
+                    res = self._run_verified_pipeline(
+                        q_clean=q_clean,
+                        lang_code=lang_code,
+                        case_text=case_text,
+                        flags=flags,
+                        triage=triage,
+                        quick_chips=quick_chips,
+                        t0=t0,
+                    )
+                except Exception as exc:
+                    chunks, ret_src = self.retrieve_cpg_context(q_clean, triage, flags)
+                    reason = "api_credit_exhausted" if _is_billing_or_quota_exhausted(exc) else "synthesis_unavailable"
+                    res = self._build_degraded_cpg_response(
+                        question=q_clean,
+                        flags=flags,
+                        chunks=chunks,
+                        triage=triage,
+                        lang_code=lang_code,
+                        retrieval_source=ret_src,
+                        quick_chips=quick_chips,
+                        t0=t0,
+                        degraded_reason=reason,
+                    )
 
         text_out = res.get("content", "")
         if text_out:

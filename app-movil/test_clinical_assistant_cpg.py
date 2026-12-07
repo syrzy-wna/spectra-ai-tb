@@ -969,6 +969,165 @@ class TestClinicalAssistantCPG(unittest.TestCase):
         self.assertAlmostEqual(exp_one, 4.2, places=2)
         self.assertEqual(mode_one, 4)
 
+    def test_10_verified_cache_zero_gemini_calls_and_http_402_graceful_fallback(self) -> None:
+        """Verified Q&A cache hits make zero Gemini API calls; HTTP 402 degrades cleanly in MS/EN."""
+        decisions_calls: List[Any] = []
+        reasoning_calls: List[Any] = []
+
+        def _fail_402_decisions(_kwargs):
+            decisions_calls.append(1)
+            raise RuntimeError("402 RESOURCE_EXHAUSTED: Your prepayment credits are depleted.")
+
+        def _fail_402_generate(**_kwargs):
+            reasoning_calls.append(1)
+            raise RuntimeError("402 RESOURCE_EXHAUSTED. {'error': {'code': 402, 'message': 'Your prepayment credits are depleted.'}}")
+
+        dec_402 = _FakeDecisionClient(_fail_402_decisions)
+        reason_402 = SimpleNamespace(models=SimpleNamespace(generate_content=_fail_402_generate))
+
+        # Local CPG chunk store with verifiable clinical excerpts
+        with tempfile.TemporaryDirectory() as td:
+            qa_path = Path(td) / "verified_qa.json"
+            qa_path.write_text(
+                json.dumps(
+                    {
+                        "items": [
+                            {
+                                "id": "qa_0006",
+                                "clinical_domain": "tb_active_workup",
+                                "lang": "ms",
+                                "question": "Apakah dos ubat anti-TB berasaskan berat badan bagi FDC Akurit-4 / 2HRZE mengikut Quick Reference MaHTAS?",
+                                "answer": "**1. Tindakan Klinikal Segera**\n- Berat 30-37 kg: 2 tablet FDC sehari.\n\n**4. Sumber Rujukan CPG (Tajuk & Muka Surat)**\n- Quick Reference MaHTAS TB CPG (m.s. 3)",
+                                "grounding_score": 0.8624,
+                                "citations": [{"title": "Quick Reference MaHTAS TB CPG", "page": 3}],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            chunks_path = Path(td) / "chunks.json"
+            chunks_path.write_text(
+                json.dumps(
+                    {
+                        "chunks": [
+                            {
+                                "chunk_id": "ckd_tb_1",
+                                "doc_id": "cpg_tb_4ed",
+                                "title": "Clinical Practice Guidelines: Management of Tuberculosis (Fourth Edition)",
+                                "page": 49,
+                                "clinical_domains": ["tb_active_workup"],
+                                "spectra_findings": ["TB_ACT_INFILTRATE"],
+                                "text": "In severe renal impairment (CrCl < 30 mL/min or haemodialysis), ethambutol and pyrazinamide dosing intervals should be extended to three times weekly with close renal monitoring.",
+                            },
+                            {
+                                "chunk_id": "pneumo_1",
+                                "doc_id": "bts_pleural_2023",
+                                "title": "BTS Pleural Disease Guideline 2023",
+                                "page": 14,
+                                "clinical_domains": ["pleural_pneumothorax"],
+                                "spectra_findings": ["CRIT_PNEUMOTHORAX"],
+                                "text": "Primary spontaneous pneumothorax with hypoxia or haemodynamic compromise requires immediate clinical evaluation, SpO2 monitoring, and urgent chest drain management.",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            assistant = ClinicalAssistantV2(
+                decisions_client=dec_402,
+                reasoning_client=reason_402,
+                discovery_client=DiscoveryEngineClient(enabled=False),
+                local_store=LocalCPGChunkStore(chunks_path=chunks_path),
+                qa_cache=VerifiedQACache(qa_path),
+                gemini_api_key="dummy-key",
+            )
+
+            # 1) Cache hit (sync + stream) -> ZERO calls to gemini-decision-1 and gemini-4-hydrogen
+            hit = assistant.answer_clinical_query(
+                "Apakah dos ubat anti-TB berasaskan berat badan bagi FDC Akurit-4 / 2HRZE mengikut Quick Reference MaHTAS?",
+                ctx_obj={},
+                lang="ms",
+            )
+            self.assertTrue(hit["ok"])
+            self.assertTrue(hit["metadata"]["cache_hit"])
+            self.assertFalse(hit["metadata"]["degraded_mode"])
+            self.assertEqual(hit["metadata"]["retrieval_source"], "verified_qa_cache")
+            self.assertEqual(len(decisions_calls), 0)
+            self.assertEqual(len(reasoning_calls), 0)
+
+            stream_events = [
+                json.loads(ev.replace("data: ", "").strip())
+                for ev in assistant.stream_clinical_query(
+                    "Apakah dos ubat anti-TB berasaskan berat badan bagi FDC Akurit-4 / 2HRZE mengikut Quick Reference MaHTAS?",
+                    ctx_obj={},
+                    lang="ms",
+                )
+                if ev.strip().startswith("data:")
+            ]
+            self.assertEqual([e["type"] for e in stream_events][0], "triage")
+            self.assertEqual(stream_events[-1]["type"], "done")
+            self.assertTrue(stream_events[-1]["payload"]["metadata"]["cache_hit"])
+            self.assertEqual(len(decisions_calls), 0)
+            self.assertEqual(len(reasoning_calls), 0)
+
+            # 2) Uncached live query hitting HTTP 402 -> clean MS & EN CPG excerpt fallback (no exception!)
+            res_ms = assistant.answer_clinical_query(
+                "Apakah pelarasan dos ethambutol dan pemantauan buah pinggang bagi pesakit CKD tahap 4?",
+                ctx_obj={},
+                lang="ms",
+            )
+            self.assertTrue(res_ms["ok"])
+            self.assertTrue(res_ms["metadata"]["degraded_mode"])
+            self.assertEqual(res_ms["metadata"]["degraded_reason"], "api_credit_exhausted")
+            self.assertEqual(res_ms["metadata"]["clinical_model"], "cpg-reference-fallback")
+            self.assertIn("Mod Rujukan CPG Baca-Sahaja", res_ms["content"])
+            self.assertIn("Clinical Practice Guidelines: Management of Tuberculosis", res_ms["content"])
+            self.assertIn("Nota Tadbir Urus CDSS KKM", res_ms["content"])
+            self.assertTrue(len(res_ms["metadata"]["citations"]) >= 1)
+
+            res_en = assistant.answer_clinical_query(
+                "What is the renal dosing adjustment for ethambutol in CKD stage 4?",
+                ctx_obj={},
+                lang="en",
+            )
+            self.assertTrue(res_en["ok"])
+            self.assertTrue(res_en["metadata"]["degraded_mode"])
+            self.assertEqual(res_en["metadata"]["degraded_reason"], "api_credit_exhausted")
+            self.assertIn("Read-Only CPG Reference Mode", res_en["content"])
+            self.assertIn("KKM CDSS Governance Note", res_en["content"])
+
+            # 3) Simulated 402 with abnormal CXR -> preserves red-flag guardrails & never claims normal
+            res_abn = assistant.answer_clinical_query(
+                "What immediate management is required for this patient CXR?",
+                ctx_obj={
+                    "probability": 0.78,
+                    "spectraV2": {"supported_classes_pct": {"CRIT_PNEUMOTHORAX": 45.0, "TB_ACT_INFILTRATE": 78.0}},
+                },
+                lang="en",
+            )
+            self.assertTrue(res_abn["ok"])
+            self.assertTrue(res_abn["metadata"]["degraded_mode"])
+            self.assertTrue(res_abn["metadata"]["emergency_banner"])
+            self.assertIn("URGENT EMERGENCY ESCALATION", res_abn["content"])
+            self.assertIn("Do NOT treat this radiograph as normal", res_abn["content"])
+
+            # 4) Stream on uncached 402 -> clean SSE triage + delta + done without crash
+            stream_402 = [
+                json.loads(ev.replace("data: ", "").strip())
+                for ev in assistant.stream_clinical_query(
+                    "Apakah pelarasan dos ethambutol dalam CKD?",
+                    ctx_obj={},
+                    lang="ms",
+                )
+                if ev.strip().startswith("data:")
+            ]
+            self.assertEqual(stream_402[0]["type"], "triage")
+            self.assertEqual(stream_402[-1]["type"], "done")
+            self.assertTrue(stream_402[-1]["payload"]["metadata"]["degraded_mode"])
+            self.assertEqual(stream_402[-1]["payload"]["metadata"]["degraded_reason"], "api_credit_exhausted")
+
 
 if __name__ == "__main__":
     unittest.main()
