@@ -41,6 +41,73 @@
   </ion-buttons>
 </ion-toolbar>
 
+<!-- ── Bar Bank Q&A CPG Disahkan (Sifar Kos Gemini) ── -->
+<div class="sp-qa-bar">
+  <button type="button" class="sp-qa-toggle-btn" (click)="toggleQaPanel()">
+    <span class="sp-qa-toggle-left">
+      <ion-icon name="library-outline"></ion-icon>
+      <span>{{ t('Q&A CPG Disahkan', 'Verified CPG Q&A') }} ({{ verifiedQaTotal || 99 }})</span>
+    </span>
+    <ion-icon [name]="qaPanelOpen ? 'chevron-up-outline' : 'chevron-down-outline'"></ion-icon>
+  </button>
+
+  <div class="sp-qa-drawer" *ngIf="qaPanelOpen">
+    <div class="sp-qa-controls">
+      <div class="sp-qa-search">
+        <ion-icon name="search-outline"></ion-icon>
+        <input
+          type="text"
+          [(ngModel)]="qaSearchText"
+          [placeholder]="t('Cari kata kunci (contoh: FDC, kontak, LDCT, kehamilan)...', 'Search keyword (e.g. FDC, contact, LDCT, pregnancy)...')"
+          [attr.aria-label]="t('Cari Q&A CPG Disahkan', 'Search Verified CPG Q&A')"
+        />
+        <button type="button" class="sp-qa-clear" *ngIf="qaSearchText" (click)="qaSearchText = ''">&times;</button>
+      </div>
+
+      <div class="sp-qa-filters">
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'all'" (click)="qaSelectedDomain = 'all'">
+          {{ t('Semua', 'All') }} ({{ verifiedQaTotal || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'tb_active_workup'" (click)="qaSelectedDomain = 'tb_active_workup'">
+          TB Workup ({{ verifiedQaDomainCounts['tb_active_workup'] || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'pkd_contact_ltbi'" (click)="qaSelectedDomain = 'pkd_contact_ltbi'">
+          PKD / LTBI ({{ verifiedQaDomainCounts['pkd_contact_ltbi'] || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'lhi_nodule_cancer'" (click)="qaSelectedDomain = 'lhi_nodule_cancer'">
+          LHI / Lung Cancer ({{ verifiedQaDomainCounts['lhi_nodule_cancer'] || 0 }})
+        </button>
+        <span class="sp-qa-lang-sep"></span>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'all'" (click)="qaSelectedLang = 'all'">All</button>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'ms'" (click)="qaSelectedLang = 'ms'">BM</button>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'en'" (click)="qaSelectedLang = 'en'">EN</button>
+      </div>
+    </div>
+
+    <div class="sp-qa-status" *ngIf="qaLoading">{{ t('Memuatkan bank Q&A disahkan...', 'Loading verified Q&A bank...') }}</div>
+    <div class="sp-qa-status error" *ngIf="!qaLoading && qaError">{{ qaError }}</div>
+    <div class="sp-qa-status" *ngIf="!qaLoading && !qaError && filteredVerifiedQa.length === 0">
+      {{ t('Tiada soalan sepadan ditemui.', 'No matching verified questions found.') }}
+    </div>
+
+    <div class="sp-qa-list" *ngIf="!qaLoading && !qaError && filteredVerifiedQa.length > 0">
+      <button
+        type="button"
+        class="sp-qa-item"
+        *ngFor="let qa of filteredVerifiedQa"
+        (click)="selectVerifiedQA(qa)"
+      >
+        <span class="sp-qa-item-q">{{ qa.question }}</span>
+        <span class="sp-qa-item-meta">
+          <span class="sp-qa-tag">{{ formatDomainLabel(qa.clinical_domain) }}</span>
+          <span class="sp-qa-tag">{{ qa.lang === 'en' ? 'EN' : 'BM' }}</span>
+          <span class="sp-qa-score">{{ (qa.grounding_score * 100) | number:'1.0-0' }}%</span>
+        </span>
+      </button>
+    </div>
+  </div>
+</div>
+
 <!-- ── Jalur Pratonton X-Ray & Telemetri v2 ── -->
 <div class="sp-chat-preview-strip" *ngIf="imagePreview">
   <img [src]="imagePreview" [alt]="t('Pratonton X-Ray Dada', 'Chest X-Ray Preview')" class="sp-chat-preview-thumb" />
@@ -114,6 +181,9 @@
           </span>
           <span class="sp-meta-pill cache" *ngIf="meta.cache_hit">
             {{ t('Q&A Disahkan', 'Verified Q&A') }}
+          </span>
+          <span class="sp-meta-pill warn" *ngIf="meta.degraded_mode">
+            {{ t('Mod Rujukan CPG', 'CPG Reference Mode') }}
           </span>
           <span class="sp-meta-pill warn" *ngIf="meta.safety_intervention">
             <ion-icon name="warning-outline"></ion-icon>

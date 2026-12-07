@@ -41,3 +41,24 @@ export interface ChatMsg {
   isTyping?: boolean;
   metadata?: ClinicalAssistantMetadata;
 }
+
+export interface VerifiedQAItem {
+  id: string;
+  clinical_domain: string;
+  lang: 'ms' | 'en' | string;
+  question: string;
+  answer: string;
+  grounding_score: number;
+  rubric_score?: number;
+  model?: string;
+  citations?: ClinicalCitation[];
+}
+
+export interface VerifiedQAResponse {
+  ok: boolean;
+  total_count: number;
+  count: number;
+  domains?: Record<string, number>;
+  langs?: Record<string, number>;
+  items: VerifiedQAItem[];
+}

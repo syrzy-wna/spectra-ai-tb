@@ -523,6 +523,55 @@ def ping():
     }), 200
 
 
+@app.route("/verified-qa", methods=["GET"])
+def verified_qa():
+    """Zero-cost read-only endpoint returning verified CPG Q&A entries filterable by lang, domain, and keyword."""
+    entries = list(get_clinical_assistant().qa_cache.entries or [])
+    lang_f = (request.args.get("lang") or "").strip().lower()
+    dom_f = (request.args.get("domain") or "").strip().lower()
+    q_f = (request.args.get("q") or "").strip().lower()
+
+    dom_counts = {}
+    lang_counts = {}
+    filtered = []
+    for it in entries:
+        dom = str(it.get("clinical_domain") or "tb_active_workup")
+        lg = str(it.get("lang") or "ms").lower()
+        dom_counts[dom] = dom_counts.get(dom, 0) + 1
+        lang_counts[lg] = lang_counts.get(lg, 0) + 1
+
+        if lang_f and lang_f != "all" and lg != lang_f:
+            continue
+        if dom_f and dom_f != "all" and dom.lower() != dom_f:
+            continue
+        if q_f:
+            cites_txt = " ".join(str(c.get("title") or "") for c in (it.get("citations") or []))
+            hay = f"{it.get('question', '')} {it.get('answer', '')} {cites_txt}".lower()
+            if q_f not in hay:
+                continue
+
+        filtered.append({
+            "id": it.get("id", ""),
+            "clinical_domain": dom,
+            "lang": lg,
+            "question": it.get("question", ""),
+            "answer": it.get("answer", ""),
+            "grounding_score": float(it.get("grounding_score", 0.90) or 0.90),
+            "rubric_score": float(it.get("rubric_score", 4.0) or 4.0),
+            "model": it.get("model", "gemini-4-hydrogen"),
+            "citations": list(it.get("citations") or []),
+        })
+
+    return jsonify({
+        "ok": True,
+        "total_count": len(entries),
+        "count": len(filtered),
+        "domains": dom_counts,
+        "langs": lang_counts,
+        "items": filtered,
+    }), 200
+
+
 @app.route("/recommendation", methods=["POST"])
 @app.route("/chat", methods=["POST"])
 def recommendation():

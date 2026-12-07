@@ -200,6 +200,83 @@ def _is_billing_or_quota_exhausted(exc: BaseException) -> bool:
     return any(tok in msg for tok in _QUOTA_OR_BILLING_ERR_MARKERS)
 
 
+_FRONT_MATTER_REGEX = re.compile(
+    r"\b(?:"
+    r"guideline\s+development(?:\s+and\s+objectives)?|"
+    r"development\s+group|"
+    r"review\s+committee|"
+    r"external\s+reviewers?|"
+    r"technical\s+team|"
+    r"editorial\s+(?:board|committee)|"
+    r"table\s+of\s+contents|"
+    r"contents\s+page|"
+    r"acknowledgements?|"
+    r"\bforeword\b|"
+    r"statement\s+of\s+intent|"
+    r"list\s+of\s+(?:figures|tables|abbreviations)|"
+    r"\babbreviations\b|"
+    r"published\s+by|"
+    r"copyright|"
+    r"all\s+rights\s+reserved|"
+    r"\bisbn\b|"
+    r"agree\s+ii|"
+    r"secretariat"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _is_front_matter_chunk(chunk: Mapping[str, Any]) -> bool:
+    """Detect administrative PDF front-matter (ToC, foreword, author rosters, copyright) to exclude from excerpts."""
+    raw = re.sub(r"\s+", " ", str(chunk.get("text") or "").strip())
+    if not raw:
+        return True
+    head = raw[:400]
+    if _FRONT_MATTER_REGEX.search(head):
+        return True
+    if "ministry of health malaysia" in head.lower() and any(
+        tok in head.lower() for tok in ("level ", "block ", "precinct ", "precint ", "putrajaya", "issn")
+    ):
+        return True
+    return False
+
+
+def _normalize_class_scores_to_pct(
+    raw_map: Optional[Mapping[str, Any]],
+    is_prob_unit: bool = False,
+) -> Dict[str, float]:
+    """Normalize calibrated class score dict to 0..100 percentage scale safely."""
+    if not isinstance(raw_map, Mapping) or not raw_map:
+        return {}
+    numeric_all: List[float] = []
+    parsed: Dict[str, float] = {}
+    for k, v in raw_map.items():
+        if v is None or isinstance(v, bool):
+            continue
+        try:
+            fv = float(v)
+        except (TypeError, ValueError):
+            continue
+        numeric_all.append(fv)
+        if k in CALIBRATED_FINDING_THRESHOLDS:
+            parsed[str(k)] = fv
+    if not parsed:
+        return {}
+    # Full runtime dict (`supported_classes_pct`, >=4 classes) is always 0..100; only scale compact (<=3) 0..1 dicts or explicit `safe_probs`.
+    scale = (
+        100.0
+        if is_prob_unit
+        or (
+            numeric_all
+            and max(numeric_all) <= 1.0
+            and any(v > 0.0 for v in numeric_all)
+            and len(numeric_all) <= 3
+        )
+        else 1.0
+    )
+    return {k: max(0.0, min(100.0, round(v * scale, 2))) for k, v in parsed.items()}
+
+
 def enrich_query_bm_to_en(query: str) -> str:
     """Append concise English CPG equivalents for Bahasa Melayu clinical terms to improve English PDF retrieval."""
     raw = (query or "").strip()
@@ -262,12 +339,11 @@ def serialize_cxr_case_context(
 
     spectra_v2 = ctx.get("spectraV2") or ctx.get("spectra_v2") or {}
     sup_raw = spectra_v2.get("supported_classes_pct") if isinstance(spectra_v2, Mapping) else None
-    calibrated_pcts: Dict[str, float] = {}
-    if isinstance(sup_raw, Mapping) and sup_raw:
-        for k, v in sup_raw.items():
-            if k in CALIBRATED_FINDING_THRESHOLDS and v is not None:
-                calibrated_pcts[k] = float(v)
-    else:
+    safe_raw = spectra_v2.get("safe_probs") if isinstance(spectra_v2, Mapping) else None
+    calibrated_pcts = _normalize_class_scores_to_pct(sup_raw, is_prob_unit=False)
+    if not calibrated_pcts and isinstance(safe_raw, Mapping) and safe_raw:
+        calibrated_pcts = _normalize_class_scores_to_pct(safe_raw, is_prob_unit=True)
+    if not calibrated_pcts:
         # Derive from available v1/v2.1 telemetry when supported_classes_pct map isn't supplied
         if prob_pct > 0:
             calibrated_pcts["TB_ACT_INFILTRATE"] = prob_pct
@@ -297,17 +373,37 @@ def serialize_cxr_case_context(
     )
 
     safety_banners = ctx.get("safetyBanners") or ctx.get("safety_banners") or []
-    banner_texts = [
-        str(b.get("title") or b.get("code") or b) if isinstance(b, Mapping) else str(b)
-        for b in safety_banners
-    ]
-    has_pneumo_flag = (
+    parsed_banners: List[Tuple[str, str, str]] = []
+    for b in safety_banners:
+        if isinstance(b, Mapping):
+            r_id = str(b.get("rule_id") or b.get("code") or "").strip().upper()
+            sev = str(b.get("severity") or "").strip().upper()
+            t_str = str(b.get("title_en") or b.get("title_ms") or b.get("title") or r_id or "").strip()
+            parsed_banners.append((r_id, sev, t_str))
+        else:
+            t_str = str(b).strip()
+            if t_str:
+                parsed_banners.append(("", "", t_str))
+    banner_texts = [t_str for _, _, t_str in parsed_banners if t_str]
+    has_pneumo_flag = bool(
         ptx_pct >= CALIBRATED_FINDING_THRESHOLDS["CRIT_PNEUMOTHORAX"]
-        or any("pneumo" in bt.lower() for bt in banner_texts)
+        or any(
+            (r_id in ("BS-1", "BS-2"))
+            or (
+                not r_id
+                and "pneumo" in t_str.lower()
+                and "asymmetry" not in t_str.lower()
+                and "asimetri" not in t_str.lower()
+            )
+            for r_id, _sev, t_str in parsed_banners
+        )
     )
-    has_mass_flag = (
+    has_mass_flag = bool(
         mass_pct >= CALIBRATED_FINDING_THRESHOLDS["CA_MASS"]
-        or any("mass" in bt.lower() or "ketulan" in bt.lower() for bt in banner_texts)
+        or any(
+            ("mass" in t_str.lower() or "ketulan" in t_str.lower())
+            for _r_id, _sev, t_str in parsed_banners
+        )
     )
     ctr_val = spectra_v2.get("ctr") if isinstance(spectra_v2, Mapping) else None
     ctr_valid = bool(spectra_v2.get("ctr_valid")) if isinstance(spectra_v2, Mapping) else False
@@ -339,9 +435,10 @@ def serialize_cxr_case_context(
     ppv_pct = cal_bayes.get("posterior_ppv_pct") if isinstance(cal_bayes, Mapping) else None
     lhi_triage = ctx.get("lhiTriage") or ctx.get("lhi_triage") or {}
 
+    has_emergency_banner_flag = bool(has_pneumo_flag or any(sev == "EMERGENCY" for _, sev, _ in parsed_banners))
     has_abnormal = bool(active_findings) or prob_pct > 30.0 or max(eff, con, cav, nod) >= 35.0
     has_active_case = has_abnormal or bool(symptoms or risk_factors or screening_cat or patient_age or diagnosis)
-    has_red_flag = has_pneumo_flag or has_mass_flag or prob_pct >= 70.0 or bool(banner_texts)
+    has_red_flag = has_emergency_banner_flag or has_mass_flag or prob_pct >= 70.0
 
     active_str = (
         ", ".join(f"{f['class']}={f['score_pct']}%" for f in active_findings)
@@ -358,8 +455,10 @@ def serialize_cxr_case_context(
         red_flag_labels.append(f"CRIT_PNEUMOTHORAX={ptx_pct:.1f}%")
     if has_mass_flag:
         red_flag_labels.append(f"CA_MASS={mass_pct:.1f}%")
-    if banner_texts:
-        red_flag_labels.extend(banner_texts)
+    for _r_id, sev, t_str in parsed_banners:
+        if sev == "EMERGENCY" or "mass" in t_str.lower() or "ketulan" in t_str.lower():
+            if t_str not in red_flag_labels:
+                red_flag_labels.append(t_str)
 
     lines = [
         f"AI_TB_Triage_Probability: {prob_pct:.1f}%",
@@ -397,6 +496,7 @@ def serialize_cxr_case_context(
         "has_mass_flag": has_mass_flag,
         "has_nodule_flag": max(nod, spn_pct) >= CALIBRATED_FINDING_THRESHOLDS["CA_SPN_NODULE"],
         "has_effusion_flag": eff_max_pct >= CALIBRATED_FINDING_THRESHOLDS["PLEURA_EFFUSION_LEFT"],
+        "has_emergency_banner_flag": has_emergency_banner_flag,
         "has_red_flag": has_red_flag,
         "ldct_recommended": bool(lhi_triage.get("ldct_recommended") or max(nod, spn_pct) >= 25.0 or mass_pct >= 25.0),
         "active_findings": active_findings,
@@ -1025,7 +1125,7 @@ class ClinicalAssistantV2:
             thinking_effort_confidence=eff_conf,
             asks_drug_dosage=dosage_p,
             eligible_for_verified_cache=cache_p,
-            emergency_banner=(emerg_p >= EMERGENCY_PROB_THRESHOLD or bool(flags.get("has_pneumothorax_flag"))),
+            emergency_banner=(emerg_p >= EMERGENCY_PROB_THRESHOLD or bool(flags.get("has_emergency_banner_flag")) or bool(flags.get("has_pneumothorax_flag"))),
             decision_source=src,
             raw_answers=answers,
         )
@@ -1232,8 +1332,10 @@ class ClinicalAssistantV2:
         lang_code = norm_lang(lang)
         cites = "; ".join(f"{c.get('title', 'CPG')} (m.s. {c.get('page', 1)})" for c in chunks[:3]) or "CPG Management of TB 4th Ed. (KKM)"
         if lang_code == "en":
-            if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
-                s1 = f"- **URGENT EMERGENCY ESCALATION:** Acute Pneumothorax / emergency red flag (`{flags.get('pneumothorax', 0):.1f}%`). Immediate bedside clinical assessment, vitals/SpO2, and urgent decompression/intercostal drain evaluation as indicated per BTS 2023 Pleural Disease Guideline."
+            if flags.get("has_pneumothorax_flag"):
+                s1 = f"- **URGENT EMERGENCY ESCALATION:** Acute Pneumothorax / pleural emergency signal (`{flags.get('pneumothorax', 0):.1f}%`). Immediate bedside clinical assessment, vitals/SpO2, and urgent decompression/intercostal drain evaluation as indicated per BTS 2023 Pleural Disease Guideline."
+            elif triage.emergency_banner:
+                s1 = "- **URGENT EMERGENCY ESCALATION:** Acute clinical emergency red-flag detected. Arrange immediate bedside Medical Officer (MO) assessment, vitals/SpO2, and resuscitation support."
             elif flags.get("has_effusion_flag"):
                 s1 = f"- **Prompt MO Assessment:** Pleural Effusion signal (`{flags.get('effusion', 0):.1f}%`, {flags.get('zone_str')}). Perform bedside pleural ultrasound and consider diagnostic thoracentesis (parapneumonic vs tuberculous pleurisy)."
             elif flags.get("prob_pct", 0) > 70 or flags.get("has_nodule_flag") or flags.get("has_mass_flag"):
@@ -1257,8 +1359,10 @@ class ClinicalAssistantV2:
                 f"**4. CPG Reference Sources (Title & Page)**\n{s4}"
             )
 
-        if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
-            s1 = f"- **AMARAN KECEMASAN SEGERA:** Isyarat Pneumotoraks / kecemasan kritikal (`{flags.get('pneumothorax', 0):.1f}%`). Nilai pesakit secara klinikal serta-merta (tanda vital, SpO2, deviasi trakea) dan pertimbang dekompresi kecemasan / tiub dada mengikut BTS 2023 Pleural Disease Guideline."
+        if flags.get("has_pneumothorax_flag"):
+            s1 = f"- **AMARAN KECEMASAN SEGERA:** Isyarat kecemasan Pneumotoraks dikesan (`{flags.get('pneumothorax', 0):.1f}%`). Nilai pesakit secara klinikal serta-merta (tanda vital, SpO2, deviasi trakea) dan pertimbang dekompresi kecemasan / tiub dada mengikut BTS 2023 Pleural Disease Guideline."
+        elif triage.emergency_banner:
+            s1 = "- **AMARAN KECEMASAN SEGERA:** Tanda amaran kecemasan klinikal akut dikesan. Dapatkan penilaian serta-merta oleh Pegawai Perubatan (MO), tanda vital, dan pemantauan SpO2."
         elif flags.get("has_effusion_flag"):
             s1 = f"- **Semakan Segera MO:** Tanda Efusi Pleura (`{flags.get('effusion', 0):.1f}%`, {flags.get('zone_str')}). Lakukan ultrasound pleura di sisi katil dan pertimbang *diagnostic thoracentesis* bagi membezakan *parapneumonic* berbanding *TB pleurisy*."
         elif flags.get("prob_pct", 0) > 70 or flags.get("has_nodule_flag") or flags.get("has_mass_flag"):
@@ -1833,12 +1937,26 @@ class ClinicalAssistantV2:
         t0: float,
         degraded_reason: str = "api_credit_exhausted",
     ) -> Dict[str, Any]:
-        _ = question
         threshold = GROUNDING_THRESHOLD_DOSAGE if triage.asks_drug_dosage >= DOSAGE_PROB_THRESHOLD else GROUNDING_THRESHOLD_DEFAULT
-        citations = self._build_citations_list(chunks, limit=5)
+
+        clinical_chunks = [c for c in chunks if not _is_front_matter_chunk(c)]
+        if len(clinical_chunks) < 3:
+            finding_names = [f["class"] for f in (flags.get("active_findings") or [])]
+            sup_local = self.local_store.search(
+                query=enrich_query_bm_to_en(question),
+                clinical_domain=triage.clinical_domain,
+                active_finding_names=finding_names,
+                top_k=10,
+            )
+            sup_clean = [c for c in sup_local if not _is_front_matter_chunk(c)]
+            clinical_chunks = self._dedup_chunks([*clinical_chunks, *sup_clean], top_k=5)
+        if not clinical_chunks:
+            clinical_chunks = list(chunks)
+
+        citations = self._build_citations_list(clinical_chunks, limit=5)
 
         excerpt_bullets: List[str] = []
-        for ch in list(chunks)[:3]:
+        for ch in clinical_chunks[:3]:
             title = str(ch.get("title") or "MOH CPG").strip()
             page = int(ch.get("page", 1) or 1)
             snippet = self._truncate_snippet(str(ch.get("text") or ""), max_chars=320)
@@ -1855,10 +1973,15 @@ class ClinicalAssistantV2:
                 "> **Read-Only CPG Reference Mode:** Live AI synthesis is temporarily in maintenance / read-only CPG reference mode. "
                 "Direct official MOH CPG excerpts and the verified Q&A bank remain active below."
             )
-            if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
+            if flags.get("has_pneumothorax_flag"):
                 s1 = (
-                    f"- **URGENT EMERGENCY ESCALATION:** Acute Pneumothorax / emergency red-flag detected (`{flags.get('pneumothorax', 0):.1f}%`). "
+                    f"- **URGENT EMERGENCY ESCALATION:** Acute Pneumothorax / pleural emergency signal detected (`{flags.get('pneumothorax', 0):.1f}%`). "
                     "Do NOT treat this radiograph as normal; arrange immediate Medical Officer (MO) assessment, vitals/SpO2, and BTS 2023 pleural intervention."
+                )
+            elif triage.emergency_banner:
+                s1 = (
+                    "- **URGENT EMERGENCY ESCALATION:** Acute clinical emergency red-flag detected. "
+                    "Arrange immediate bedside Medical Officer (MO) assessment, vital signs, SpO2 monitoring, and resuscitation support."
                 )
             elif flags.get("has_abnormal_findings"):
                 sig = active_labels or f"AI TB {flags.get('prob_pct', 0):.1f}%"
@@ -1886,10 +2009,15 @@ class ClinicalAssistantV2:
                 "> **Mod Rujukan CPG Baca-Sahaja:** Sintesis AI langsung berada dalam mod penyelenggaraan / rujukan CPG baca-sahaja buat sementara waktu. "
                 "Petikan rasmi CPG KKM dan bank Q&A disahkan kekal aktif di bawah."
             )
-            if flags.get("has_pneumothorax_flag") or triage.emergency_banner:
+            if flags.get("has_pneumothorax_flag"):
                 s1 = (
-                    f"- **AMARAN KECEMASAN SEGERA:** Isyarat kecemasan Pneumotoraks / tanda amaran kritikal dikesan (`{flags.get('pneumothorax', 0):.1f}%`). "
+                    f"- **AMARAN KECEMASAN SEGERA:** Isyarat kecemasan Pneumotoraks dikesan (`{flags.get('pneumothorax', 0):.1f}%`). "
                     "JANGAN anggap CXR ini normal; lakukan penilaian segera oleh Pegawai Perubatan (MO), tanda vital/SpO2, dan tindakan pleura BTS 2023."
+                )
+            elif triage.emergency_banner:
+                s1 = (
+                    "- **AMARAN KECEMASAN SEGERA:** Tanda amaran kecemasan klinikal akut dikesan. "
+                    "Dapatkan penilaian serta-merta oleh Pegawai Perubatan (MO), tanda vital, dan pemantauan SpO2."
                 )
             elif flags.get("has_abnormal_findings"):
                 sig = active_labels or f"Skor TB AI {flags.get('prob_pct', 0):.1f}%"

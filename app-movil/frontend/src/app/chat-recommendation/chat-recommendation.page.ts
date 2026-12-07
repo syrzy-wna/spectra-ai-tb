@@ -41,13 +41,17 @@ import {
   checkmarkCircleOutline,
   flashOutline,
   warningOutline,
+  libraryOutline,
+  searchOutline,
+  chevronDownOutline,
+  chevronUpOutline,
 } from 'ionicons/icons';
 import { ChatService } from '../services/chat.service';
 import { ChatContextService } from '../services/chat-context.service';
 import { AppLang, LanguageService } from '../services/language.service';
 import { MarkdownFormatPipe } from 'src/app/pipes/markdown-format.pipe';
 import { TypewriterService } from '../services/typewriter.service';
-import { ChatMsg } from 'src/models/chat.model';
+import { ChatMsg, VerifiedQAItem } from 'src/models/chat.model';
 import { ChatStateService } from '../services/chat-state.service';
 
 @Component({
@@ -80,6 +84,16 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
   chatMessages: ChatMsg[] = [];
   currentMessage = '';
   serverQuickPrompts: string[] = [];
+
+  qaPanelOpen = false;
+  qaLoading = false;
+  qaError = '';
+  verifiedQaItems: VerifiedQAItem[] = [];
+  verifiedQaTotal = 0;
+  verifiedQaDomainCounts: Record<string, number> = {};
+  qaSearchText = '';
+  qaSelectedDomain = 'all';
+  qaSelectedLang: 'all' | 'ms' | 'en' = 'all';
 
   private readonly domainLabelsMs: Record<string, string> = {
     tb_active_workup: 'Saringan & Rawatan PTB',
@@ -185,6 +199,10 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
       checkmarkCircleOutline,
       flashOutline,
       warningOutline,
+      libraryOutline,
+      searchOutline,
+      chevronDownOutline,
+      chevronUpOutline,
     });
   }
 
@@ -237,6 +255,95 @@ export class ChatRecommendationPage implements OnInit, OnDestroy {
       });
     }
     this.chatState.setAll(this.chatMessages);
+    void this.loadVerifiedQa(false);
+  }
+
+  toggleQaPanel(): void {
+    this.qaPanelOpen = !this.qaPanelOpen;
+    if (this.qaPanelOpen && this.verifiedQaItems.length === 0 && !this.qaLoading) {
+      void this.loadVerifiedQa(false);
+    }
+  }
+
+  async loadVerifiedQa(forceRefresh = false): Promise<void> {
+    if (this.qaLoading) return;
+    this.qaLoading = true;
+    this.qaError = '';
+    try {
+      const res = await this.chatService.fetchVerifiedQA(forceRefresh);
+      if (res?.ok && Array.isArray(res.items)) {
+        this.verifiedQaItems = res.items;
+        this.verifiedQaTotal = res.total_count ?? res.items.length;
+        this.verifiedQaDomainCounts = res.domains ?? {};
+      }
+    } catch {
+      this.qaError = this.t(
+        'Tidak dapat memuatkan bank Q&A disahkan.',
+        'Unable to load verified Q&A bank.'
+      );
+    } finally {
+      this.qaLoading = false;
+    }
+  }
+
+  get filteredVerifiedQa(): VerifiedQAItem[] {
+    const kw = (this.qaSearchText || '').trim().toLowerCase();
+    return this.verifiedQaItems.filter((it) => {
+      if (this.qaSelectedDomain !== 'all' && it.clinical_domain !== this.qaSelectedDomain) {
+        return false;
+      }
+      if (this.qaSelectedLang !== 'all' && String(it.lang || '').toLowerCase() !== this.qaSelectedLang) {
+        return false;
+      }
+      if (kw) {
+        const citeStr = (it.citations || []).map((c) => c.title || '').join(' ').toLowerCase();
+        if (
+          !it.question.toLowerCase().includes(kw)
+          && !it.answer.toLowerCase().includes(kw)
+          && !citeStr.includes(kw)
+        ) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  selectVerifiedQA(item: VerifiedQAItem): void {
+    if (!item?.question || !item?.answer) return;
+    this.cancelTyping?.();
+    this.qaPanelOpen = false;
+
+    this.chatMessages.push({
+      isUser: true,
+      text: item.question,
+      renderedText: item.question,
+    });
+    this.chatMessages.push({
+      isUser: false,
+      text: item.answer,
+      renderedText: item.answer,
+      isTyping: false,
+      metadata: {
+        clinical_domain: item.clinical_domain,
+        thinking_effort: 'LOW',
+        emergency_banner: false,
+        grounding_score: item.grounding_score,
+        grounding_passed: true,
+        decision_confidence: 1.0,
+        decision_source: 'verified_qa_cache',
+        clinical_model: item.model || 'gemini-4-hydrogen',
+        retrieval_source: 'verified_qa_cache',
+        cache_hit: true,
+        degraded_mode: false,
+        degraded_reason: null,
+        safety_intervention: false,
+        citations: item.citations || [],
+        latency_ms: 0,
+      },
+    });
+    this.chatState.setAll(this.chatMessages);
+    setTimeout(() => this.scrollToBottom(), 40);
   }
 
   ngOnDestroy(): void {

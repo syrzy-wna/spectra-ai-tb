@@ -1,7 +1,7 @@
 import { HttpClient, HttpErrorResponse, HttpHeaders } from '@angular/common/http';
 import { Injectable } from '@angular/core';
 import { firstValueFrom, timeout } from 'rxjs';
-import { ClinicalAssistantMetadata } from 'src/models/chat.model';
+import { ClinicalAssistantMetadata, VerifiedQAResponse } from 'src/models/chat.model';
 import { DiagnosisContext } from './chat-context.service';
 import { AppLang, LanguageService } from './language.service';
 import { environment } from 'src/environments/environment';
@@ -38,9 +38,23 @@ export class ChatService {
   private readonly BASE = environment.chatApiUrl;
   private readonly PATH = '/recommendation';
   private readonly STREAM_PATH = '/stream';
+  private readonly VERIFIED_QA_PATH = '/verified-qa';
   private readonly TIMEOUT_MS = 60_000;
+  private verifiedQaCache: VerifiedQAResponse | null = null;
 
   constructor(private http: HttpClient, private langSvc: LanguageService) {}
+
+  async fetchVerifiedQA(forceRefresh = false): Promise<VerifiedQAResponse> {
+    if (!forceRefresh && this.verifiedQaCache && this.verifiedQaCache.items?.length) {
+      return this.verifiedQaCache;
+    }
+    const url = `${this.BASE}${this.VERIFIED_QA_PATH}`;
+    const res = await firstValueFrom(this.http.get<VerifiedQAResponse>(url).pipe(timeout(15_000)));
+    if (res?.ok && Array.isArray(res.items)) {
+      this.verifiedQaCache = res;
+    }
+    return res;
+  }
 
   private extractMarkdown(res: any): string | null {
     if (res == null) return null;

@@ -1128,6 +1128,163 @@ class TestClinicalAssistantCPG(unittest.TestCase):
             self.assertTrue(stream_402[-1]["payload"]["metadata"]["degraded_mode"])
             self.assertEqual(stream_402[-1]["payload"]["metadata"]["degraded_reason"], "api_credit_exhausted")
 
+    def test_11_pneumothorax_threshold_scale_and_front_matter_filter(self) -> None:
+        """CRIT_PNEUMOTHORAX=2.6% must never trigger emergency, >=20% (or 0.42) must trigger, front-matter skipped, and /verified-qa works."""
+        from clinical_assistant_v2 import _is_front_matter_chunk
+
+        # 1) 2.6% in full 11-class dict OR paired with BS-2b Asymmetry banner mentioning 'pneumothorax' in text_en -> NO pneumothorax emergency
+        ctx_low_ptx = {
+            "probability": 0.062,
+            "safetyBanners": [
+                {
+                    "rule_id": "BS-2b",
+                    "severity": "CLINICAL_REVIEW",
+                    "title_en": "Marked Hemithorax Structural Asymmetry",
+                    "text_en": "Urgent MO review required to assess for pneumothorax, effusion, or collapse.",
+                }
+            ],
+            "spectraV2": {
+                "supported_classes_pct": {
+                    "TB_ACT_INFILTRATE": 6.2,
+                    "TB_ACT_CONSOLIDATION": 4.1,
+                    "TB_INACT_FIBROSIS": 5.0,
+                    "CA_SPN_NODULE": 3.1,
+                    "CA_MASS": 1.4,
+                    "CARDIO_CARDIOMEGALY": 12.0,
+                    "CRIT_PNEUMOTHORAX": 2.6,
+                    "AIR_HYPERINFLATION": 4.8,
+                    "ILD_RETICULAR": 3.0,
+                    "PLEURA_EFFUSION_RIGHT": 2.1,
+                    "PLEURA_EFFUSION_LEFT": 1.8,
+                }
+            },
+        }
+        _, flags_low = serialize_cxr_case_context(ctx_low_ptx, prob_pct=6.2, lang="ms")
+        self.assertFalse(flags_low["has_pneumothorax_flag"])
+        self.assertFalse(flags_low["has_emergency_banner_flag"])
+        self.assertEqual(flags_low["pneumothorax"], 2.6)
+
+        # Full 11-class dict where all values < 1.0 stays on 0..100 scale (0.4% -> 0.4, NOT 40.0)
+        ctx_all_sub1 = {
+            "probability": 0.006,
+            "spectraV2": {
+                "supported_classes_pct": {
+                    "TB_ACT_INFILTRATE": 0.6,
+                    "TB_ACT_CONSOLIDATION": 0.3,
+                    "TB_INACT_FIBROSIS": 0.2,
+                    "CA_SPN_NODULE": 0.5,
+                    "CA_MASS": 0.1,
+                    "CARDIO_CARDIOMEGALY": 0.8,
+                    "CRIT_PNEUMOTHORAX": 0.4,
+                    "AIR_HYPERINFLATION": 0.5,
+                    "ILD_RETICULAR": 0.2,
+                    "PLEURA_EFFUSION_RIGHT": 0.1,
+                    "PLEURA_EFFUSION_LEFT": 0.1,
+                }
+            },
+        }
+        _, flags_sub1 = serialize_cxr_case_context(ctx_all_sub1, prob_pct=0.6, lang="en")
+        self.assertFalse(flags_sub1["has_pneumothorax_flag"])
+        self.assertEqual(flags_sub1["pneumothorax"], 0.4)
+
+        # Compact 0..1 caller units: 0.026 -> 2.6% (False), 0.42 -> 42.0% (True), and 42.0 -> 42.0% (True)
+        _, flags_0026 = serialize_cxr_case_context({"spectraV2": {"supported_classes_pct": {"CRIT_PNEUMOTHORAX": 0.026}}}, prob_pct=5.0, lang="en")
+        self.assertFalse(flags_0026["has_pneumothorax_flag"])
+        self.assertAlmostEqual(flags_0026["pneumothorax"], 2.6, places=1)
+
+        _, flags_042 = serialize_cxr_case_context({"spectraV2": {"supported_classes_pct": {"CRIT_PNEUMOTHORAX": 0.42}}}, prob_pct=5.0, lang="en")
+        self.assertTrue(flags_042["has_pneumothorax_flag"])
+        self.assertTrue(flags_042["has_emergency_banner_flag"])
+
+        _, flags_42 = serialize_cxr_case_context({"spectraV2": {"supported_classes_pct": {"CRIT_PNEUMOTHORAX": 42.0}}}, prob_pct=5.0, lang="en")
+        self.assertTrue(flags_42["has_pneumothorax_flag"])
+        self.assertTrue(flags_42["has_emergency_banner_flag"])
+
+        # 2) Degraded HTTP 402 response on 2.6% PTX + front-matter chunks skips noise and has NO urgent Pneumothorax escalation
+        def _fail_402(**_kw):
+            raise RuntimeError("402 RESOURCE_EXHAUSTED: Your prepayment credits are depleted.")
+
+        with tempfile.TemporaryDirectory() as td:
+            chunks_path = Path(td) / "chunks_fm.json"
+            chunks_path.write_text(
+                json.dumps(
+                    {
+                        "chunks": [
+                            {
+                                "chunk_id": "fm1",
+                                "doc_id": "cpg_tb",
+                                "title": "CPG Management of Tuberculosis (4th Edition)",
+                                "page": 9,
+                                "clinical_domains": ["tb_active_workup"],
+                                "text": "iv GUIDELINE DEVELOPMENT AND OBJECTIVES GUIDELINE DEVELOPMENT The members of the development group evaluated AGREE II.",
+                            },
+                            {
+                                "chunk_id": "fm2",
+                                "doc_id": "cpg_tb",
+                                "title": "CPG Management of Tuberculosis (4th Edition)",
+                                "page": 4,
+                                "clinical_domains": ["tb_active_workup"],
+                                "text": "TABLE OF CONTENTS No. Title Page Levels of Evidence Development Group External Reviewers Foreword Acknowledgements",
+                            },
+                            {
+                                "chunk_id": "clin1",
+                                "doc_id": "cpg_tb",
+                                "title": "CPG Management of Tuberculosis (4th Edition)",
+                                "page": 22,
+                                "clinical_domains": ["tb_active_workup"],
+                                "text": "Adults with presumptive pulmonary tuberculosis should have at least two sputum specimens sent for AFB smear microscopy and rapid molecular GeneXpert MTB/RIF testing.",
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertTrue(_is_front_matter_chunk({"text": "GUIDELINE DEVELOPMENT AND OBJECTIVES"}))
+            self.assertTrue(_is_front_matter_chunk({"text": "TABLE OF CONTENTS Page 1"}))
+            self.assertFalse(_is_front_matter_chunk({"text": "Adults with presumptive PTB require Sputum AFB x2 and GeneXpert MTB/RIF."}))
+
+            asst = ClinicalAssistantV2(
+                decisions_client=None,
+                reasoning_client=SimpleNamespace(models=SimpleNamespace(generate_content=_fail_402)),
+                discovery_client=DiscoveryEngineClient(enabled=False),
+                local_store=LocalCPGChunkStore(chunks_path=chunks_path),
+                qa_cache=VerifiedQACache(Path("/nonexistent_qa.json")),
+                gemini_api_key="dummy-key",
+            )
+            res_26 = asst.answer_clinical_query(
+                "Apakah maksud keputusan X-Ray ini untuk saringan tibi paru-paru?",
+                ctx_obj=ctx_low_ptx,
+                lang="ms",
+            )
+            self.assertTrue(res_26["ok"])
+            self.assertFalse(res_26["metadata"]["emergency_banner"])
+            self.assertNotIn("AMARAN KECEMASAN SEGERA", res_26["content"])
+            self.assertNotIn("Pneumotoraks", res_26["content"])
+            self.assertNotIn("GUIDELINE DEVELOPMENT", res_26["content"])
+            self.assertNotIn("TABLE OF CONTENTS", res_26["content"])
+            self.assertIn("GeneXpert MTB/RIF", res_26["content"])
+
+        # 3) Flask /api/chat/verified-qa returns 99 entries & filters cleanly with zero Gemini calls
+        import sys
+        backend_chat_dir = str(Path(__file__).resolve().parent / "backend-chat")
+        if backend_chat_dir not in sys.path:
+            sys.path.insert(0, backend_chat_dir)
+        import server as chat_server  # noqa: E402
+
+        client = chat_server.app.test_client()
+        rv_all = client.get("/verified-qa")
+        self.assertEqual(rv_all.status_code, 200)
+        j_all = rv_all.get_json()
+        self.assertTrue(j_all["ok"])
+        self.assertEqual(j_all["total_count"], 99)
+        self.assertEqual(j_all["count"], 99)
+
+        rv_filt = client.get("/verified-qa?lang=ms&domain=tb_active_workup")
+        self.assertEqual(rv_filt.status_code, 200)
+        j_filt = rv_filt.get_json()
+        self.assertTrue(j_filt["count"] > 0)
+        self.assertTrue(all(x["lang"] == "ms" and x["clinical_domain"] == "tb_active_workup" for x in j_filt["items"]))
+
 
 if __name__ == "__main__":
     unittest.main()

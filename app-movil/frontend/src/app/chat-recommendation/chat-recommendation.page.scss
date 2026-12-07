@@ -580,3 +580,196 @@
     color: $kkm-blue-dark;
   }
 }
+
+// ── Browsable Verified CPG Q&A Drawer ─────────────────────────
+.sp-qa-bar {
+  background: $color-surface;
+  border-bottom: 1px solid $color-border;
+  padding: 6px $space-md;
+}
+
+.sp-qa-toggle-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 6px 10px;
+  border-radius: $radius-sm;
+  border: 1px solid rgba($kkm-blue, 0.25);
+  background: $kkm-blue-light;
+  color: $kkm-blue-dark;
+  font-family: $font-family;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: all $transition-fast;
+
+  .sp-qa-toggle-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    ion-icon { font-size: 16px; color: $kkm-blue; }
+  }
+
+  ion-icon { font-size: 16px; }
+
+  &:hover {
+    background: color.adjust($kkm-blue-light, $lightness: -3%);
+  }
+}
+
+.sp-qa-drawer {
+  margin-top: 8px;
+  border: 1px solid $color-border;
+  border-radius: $radius-sm;
+  background: $color-bg;
+  overflow: hidden;
+}
+
+.sp-qa-controls {
+  padding: 8px;
+  background: $color-surface;
+  border-bottom: 1px solid $color-border;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.sp-qa-search {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid $color-border;
+  border-radius: $radius-sm;
+  background: $color-bg;
+
+  ion-icon { font-size: 15px; color: $color-text-muted; flex-shrink: 0; }
+
+  input {
+    border: none;
+    background: transparent;
+    width: 100%;
+    font-family: $font-family;
+    font-size: 0.76rem;
+    color: $color-text-dark;
+    outline: none;
+  }
+
+  .sp-qa-clear {
+    border: none;
+    background: transparent;
+    font-size: 1rem;
+    line-height: 1;
+    color: $color-text-muted;
+    cursor: pointer;
+  }
+}
+
+.sp-qa-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.sp-qa-chip {
+  padding: 3px 8px;
+  border-radius: $radius-pill;
+  border: 1px solid $color-border;
+  background: $color-bg;
+  color: $color-text-muted;
+  font-family: $font-family;
+  font-size: 0.69rem;
+  font-weight: 700;
+  cursor: pointer;
+
+  &.active {
+    background: $kkm-blue;
+    color: #fff;
+    border-color: $kkm-blue;
+  }
+
+  &.lang.active {
+    background: $kkm-teal;
+    border-color: $kkm-teal;
+  }
+}
+
+.sp-qa-lang-sep {
+  width: 1px;
+  height: 14px;
+  background: $color-border;
+  margin: 0 2px;
+}
+
+.sp-qa-status {
+  padding: 12px;
+  font-size: 0.76rem;
+  color: $color-text-muted;
+  text-align: center;
+
+  &.error { color: $color-danger; }
+}
+
+.sp-qa-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.sp-qa-item {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border: none;
+  border-bottom: 1px solid $color-border;
+  background: $color-surface;
+  cursor: pointer;
+  transition: background $transition-fast;
+
+  &:last-child { border-bottom: none; }
+
+  &:hover {
+    background: $kkm-blue-light;
+  }
+
+  .sp-qa-item-q {
+    font-family: $font-family;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: $color-text-dark;
+    line-height: 1.35;
+  }
+
+  .sp-qa-item-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    align-items: center;
+  }
+
+  .sp-qa-tag {
+    font-size: 0.65rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: $radius-pill;
+    background: $color-bg;
+    border: 1px solid $color-border;
+    color: $color-text-muted;
+  }
+
+  .sp-qa-score {
+    font-size: 0.65rem;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: $radius-pill;
+    background: $color-success-bg;
+    color: $color-success;
+  }
+}

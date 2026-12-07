@@ -192,6 +192,8 @@ app.add_url_rule("/api/chat/chat", "api_chat_chat", chat_mod.recommendation, met
 app.add_url_rule("/chat", "root_chat_chat", chat_mod.recommendation, methods=["POST"])
 app.add_url_rule("/api/chat/stream", "api_chat_stream", chat_mod.stream_recommendation, methods=["POST"])
 app.add_url_rule("/chat/stream", "root_chat_stream", chat_mod.stream_recommendation, methods=["POST"])
+app.add_url_rule("/api/chat/verified-qa", "api_chat_verified_qa", chat_mod.verified_qa, methods=["GET"])
+app.add_url_rule("/verified-qa", "root_chat_verified_qa", chat_mod.verified_qa, methods=["GET"])
 app.add_url_rule("/api/chat/ping", "api_chat_ping", chat_mod.ping, methods=["GET"])
 
 
