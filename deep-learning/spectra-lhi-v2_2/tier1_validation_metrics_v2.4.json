@@ -1,0 +1,1313 @@
+{
+  "schema_version": "spectra-v2.4-tier1-validation",
+  "version_label": "v2.4",
+  "evaluated_at_utc": "2026-12-07T08:03:16.707525+00:00",
+  "artifact_dir": "deep-learning\\spectra-lhi-v2_2\\artifacts_v2_4",
+  "thresholds_yaml": "config\\thresholds_v2.4.yaml",
+  "zero_test_set_refitting": true,
+  "colab_training_summary": {
+    "best_epoch": 15,
+    "best_val_macro_auroc": 0.9185,
+    "best_val_tb_auroc": 0.9989,
+    "best_val_pneumo_auroc": 0.9432,
+    "best_val_spn_auroc": 0.8109
+  },
+  "calibration_summary_11_vs_6": {
+    "calibrated": [
+      "TB_ACT_INFILTRATE",
+      "TB_ACT_CONSOLIDATION",
+      "TB_INACT_FIBROSIS",
+      "CA_SPN_NODULE",
+      "CA_MASS",
+      "AIR_HYPERINFLATION",
+      "ILD_RETICULAR",
+      "CRIT_PNEUMOTHORAX",
+      "PLEURA_EFFUSION_RIGHT",
+      "PLEURA_EFFUSION_LEFT",
+      "CARDIO_CARDIOMEGALY"
+    ],
+    "suppressed": [
+      "TB_ACT_CAVITATION",
+      "TB_ACT_MILIARY",
+      "TB_ACT_HILAR_ADENOPATHY",
+      "TB_INACT_CALCIFICATION",
+      "CA_MEDIASTINAL_WIDENING",
+      "AIR_BRONCHIECTASIS"
+    ],
+    "spn_ece10": "0.00513"
+  },
+  "dedup_verification_report": {
+    "version": "v2.4",
+    "tier1_vault_images": 800,
+    "holdout_vault_images": 0,
+    "candidates_scanned": 47446,
+    "clean_retained": 44590,
+    "blocked_by_filename_rule": 0,
+    "blocked_by_sha256": 0,
+    "blocked_by_phash64": 31,
+    "blocked_by_phash64_dhash256": 0,
+    "blocked_by_dhash256": 0,
+    "blocked_unreadable": 0,
+    "internal_duplicates_removed": 2825,
+    "leaked_into_manifest": 0,
+    "passed": true,
+    "thresholds": {
+      "phash_hard": 2,
+      "phash_corroborated": 4,
+      "dhash": 12
+    },
+    "sample_blocked": [
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0004_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0620_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0412_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0486_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0039_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0045_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 0,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0042_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0336_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0619_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0342_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0056_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0026_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0306_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0120_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0316_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0623_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0010_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0643_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0083_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0092_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 2,
+        "threshold": 2,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0056_0.png"
+      }
+    ],
+    "manifest_sanity_v2_4": {
+      "version": "v2.4",
+      "tbx11k_total": 8094,
+      "tbx11k_annotated": 7937,
+      "tbx11k_pos": 629,
+      "tbx11k_pos_rate": 0.079249,
+      "tbx_healthy_h": 3688,
+      "tbx_sick_non_tb": 3620,
+      "tbx_latent_unann": 157,
+      "tbx_hs_positive_violations": 0,
+      "non_tb_source_infiltrate_violations": 0,
+      "rahman_tb_count": 0,
+      "active_class_train_positives": {
+        "TB_ACT_INFILTRATE": 441,
+        "TB_ACT_CONSOLIDATION": 1201,
+        "TB_INACT_FIBROSIS": 1629,
+        "CA_SPN_NODULE": 1422,
+        "CA_MASS": 710,
+        "AIR_HYPERINFLATION": 332,
+        "ILD_RETICULAR": 268,
+        "CRIT_PNEUMOTHORAX": 1920,
+        "PLEURA_EFFUSION_RIGHT": 368,
+        "PLEURA_EFFUSION_LEFT": 509,
+        "CARDIO_CARDIOMEGALY": 2201
+      },
+      "active_class_val_positives": {
+        "TB_ACT_INFILTRATE": 94,
+        "TB_ACT_CONSOLIDATION": 238,
+        "TB_INACT_FIBROSIS": 356,
+        "CA_SPN_NODULE": 283,
+        "CA_MASS": 150,
+        "AIR_HYPERINFLATION": 83,
+        "ILD_RETICULAR": 57,
+        "CRIT_PNEUMOTHORAX": 415,
+        "PLEURA_EFFUSION_RIGHT": 76,
+        "PLEURA_EFFUSION_LEFT": 119,
+        "CARDIO_CARDIOMEGALY": 465
+      },
+      "leaked_into_manifest": 0,
+      "passed": true
+    }
+  },
+  "cohorts": {
+    "Montgomery": {
+      "cohort": "Montgomery",
+      "n_total": 138,
+      "n_tb_pos": 58,
+      "n_tb_neg": 80,
+      "tb_prevalence_pct": 42.03,
+      "ptb_metrics": {
+        "auroc": 0.8112,
+        "auprc": 0.8291,
+        "ece10": 0.1714,
+        "brier_score": 0.17299,
+        "threshold": 0.896,
+        "threshold_pct": 89.6,
+        "tp": 29,
+        "fp": 2,
+        "tn": 78,
+        "fn": 29,
+        "sensitivity": 0.5,
+        "specificity": 0.975,
+        "ppv": 0.9355,
+        "npv": 0.729,
+        "f1": 0.6517,
+        "accuracy": 0.7754,
+        "sens_at_90spec": 0.6724,
+        "sens_at_95spec": 0.6207,
+        "spec_at_90sens": 0.3875
+      },
+      "diagnostic_operating_points_readonly": {
+        "thr_50pct": {
+          "threshold": 0.5,
+          "threshold_pct": 50.0,
+          "tp": 37,
+          "fp": 8,
+          "tn": 72,
+          "fn": 21,
+          "sensitivity": 0.6379,
+          "specificity": 0.9,
+          "ppv": 0.8222,
+          "npv": 0.7742,
+          "f1": 0.7184,
+          "accuracy": 0.7899
+        },
+        "thr_30pct": {
+          "threshold": 0.3,
+          "threshold_pct": 30.0,
+          "tp": 39,
+          "fp": 12,
+          "tn": 68,
+          "fn": 19,
+          "sensitivity": 0.6724,
+          "specificity": 0.85,
+          "ppv": 0.7647,
+          "npv": 0.7816,
+          "f1": 0.7156,
+          "accuracy": 0.7754
+        },
+        "thr_20pct": {
+          "threshold": 0.2,
+          "threshold_pct": 20.0,
+          "tp": 39,
+          "fp": 13,
+          "tn": 67,
+          "fn": 19,
+          "sensitivity": 0.6724,
+          "specificity": 0.8375,
+          "ppv": 0.75,
+          "npv": 0.7791,
+          "f1": 0.7091,
+          "accuracy": 0.7681
+        }
+      },
+      "saturation_check": {
+        "n": 138,
+        "unique_1dp_scores": 81,
+        "most_common_1dp_score_pct": 0.2,
+        "max_identical_1dp_count": 25,
+        "max_identical_1dp_pct": 18.12,
+        "passes_le_5pct_saturation_guard": false,
+        "ceiling_88_99_count": 0,
+        "ceiling_88_99_pct": 0.0
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 4.3,
+        "locked_clinical_threshold_pct": 10.9,
+        "all_non_ptx_cohort": {
+          "n": 138,
+          "banner_fp_count_at_locked_pct": 39,
+          "banner_fp_rate_pct": 28.26,
+          "clinical_fp_count_at_locked_pct": 10,
+          "clinical_fp_rate_pct": 7.25,
+          "median_pct": 2.6,
+          "p90_pct": 9.14,
+          "p95_pct": 21.37,
+          "max_pct": 51.34
+        },
+        "normal_only": {
+          "n": 80,
+          "banner_fp_count_at_locked_pct": 12,
+          "banner_fp_rate_pct": 15.0,
+          "clinical_fp_count_at_locked_pct": 2,
+          "clinical_fp_rate_pct": 2.5,
+          "median_pct": 1.73,
+          "p90_pct": 5.16,
+          "p95_pct": 7.17,
+          "max_pct": 51.34
+        },
+        "tb_positive_only": {
+          "n": 58,
+          "banner_fp_count_at_locked_pct": 27,
+          "banner_fp_rate_pct": 46.55,
+          "clinical_fp_count_at_locked_pct": 8,
+          "clinical_fp_rate_pct": 13.79,
+          "median_pct": 3.97,
+          "p90_pct": 21.52,
+          "p95_pct": 38.56,
+          "max_pct": 41.39
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0,
+      "elapsed_sec": 85.89,
+      "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-montgomery"
+    },
+    "Shenzhen": {
+      "cohort": "Shenzhen",
+      "n_total": 662,
+      "n_tb_pos": 336,
+      "n_tb_neg": 326,
+      "tb_prevalence_pct": 50.76,
+      "ptb_metrics": {
+        "auroc": 0.7742,
+        "auprc": 0.7528,
+        "ece10": 0.21774,
+        "brier_score": 0.23281,
+        "threshold": 0.896,
+        "threshold_pct": 89.6,
+        "tp": 216,
+        "fp": 42,
+        "tn": 284,
+        "fn": 120,
+        "sensitivity": 0.6429,
+        "specificity": 0.8712,
+        "ppv": 0.8372,
+        "npv": 0.703,
+        "f1": 0.7273,
+        "accuracy": 0.7553,
+        "sens_at_90spec": 0.5565,
+        "sens_at_95spec": 0.1815,
+        "spec_at_90sens": 0.319
+      },
+      "diagnostic_operating_points_readonly": {
+        "thr_50pct": {
+          "threshold": 0.5,
+          "threshold_pct": 50.0,
+          "tp": 251,
+          "fp": 97,
+          "tn": 229,
+          "fn": 85,
+          "sensitivity": 0.747,
+          "specificity": 0.7025,
+          "ppv": 0.7213,
+          "npv": 0.7293,
+          "f1": 0.7339,
+          "accuracy": 0.7251
+        },
+        "thr_30pct": {
+          "threshold": 0.3,
+          "threshold_pct": 30.0,
+          "tp": 257,
+          "fp": 130,
+          "tn": 196,
+          "fn": 79,
+          "sensitivity": 0.7649,
+          "specificity": 0.6012,
+          "ppv": 0.6641,
+          "npv": 0.7127,
+          "f1": 0.7109,
+          "accuracy": 0.6843
+        },
+        "thr_20pct": {
+          "threshold": 0.2,
+          "threshold_pct": 20.0,
+          "tp": 262,
+          "fp": 142,
+          "tn": 184,
+          "fn": 74,
+          "sensitivity": 0.7798,
+          "specificity": 0.5644,
+          "ppv": 0.6485,
+          "npv": 0.7132,
+          "f1": 0.7081,
+          "accuracy": 0.6737
+        }
+      },
+      "saturation_check": {
+        "n": 662,
+        "unique_1dp_scores": 281,
+        "most_common_1dp_score_pct": 0.2,
+        "max_identical_1dp_count": 53,
+        "max_identical_1dp_pct": 8.01,
+        "passes_le_5pct_saturation_guard": false,
+        "ceiling_88_99_count": 3,
+        "ceiling_88_99_pct": 0.45
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 4.3,
+        "locked_clinical_threshold_pct": 10.9,
+        "all_non_ptx_cohort": {
+          "n": 662,
+          "banner_fp_count_at_locked_pct": 35,
+          "banner_fp_rate_pct": 5.29,
+          "clinical_fp_count_at_locked_pct": 14,
+          "clinical_fp_rate_pct": 2.11,
+          "median_pct": 0.11,
+          "p90_pct": 2.59,
+          "p95_pct": 4.65,
+          "max_pct": 41.65
+        },
+        "normal_only": {
+          "n": 326,
+          "banner_fp_count_at_locked_pct": 3,
+          "banner_fp_rate_pct": 0.92,
+          "clinical_fp_count_at_locked_pct": 0,
+          "clinical_fp_rate_pct": 0.0,
+          "median_pct": 0.05,
+          "p90_pct": 0.35,
+          "p95_pct": 1.0,
+          "max_pct": 6.16
+        },
+        "tb_positive_only": {
+          "n": 336,
+          "banner_fp_count_at_locked_pct": 32,
+          "banner_fp_rate_pct": 9.52,
+          "clinical_fp_count_at_locked_pct": 14,
+          "clinical_fp_rate_pct": 4.17,
+          "median_pct": 0.26,
+          "p90_pct": 4.18,
+          "p95_pct": 8.85,
+          "max_pct": 41.65
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0,
+      "elapsed_sec": 1280.09,
+      "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-shenzhen"
+    },
+    "Combined_Tier1_800": {
+      "cohort": "Combined_Tier1_800",
+      "n_total": 800,
+      "n_tb_pos": 394,
+      "n_tb_neg": 406,
+      "tb_prevalence_pct": 49.25,
+      "ptb_metrics": {
+        "auroc": 0.7837,
+        "auprc": 0.7584,
+        "ece10": 0.20533,
+        "brier_score": 0.22249,
+        "threshold": 0.896,
+        "threshold_pct": 89.6,
+        "tp": 245,
+        "fp": 44,
+        "tn": 362,
+        "fn": 149,
+        "sensitivity": 0.6218,
+        "specificity": 0.8916,
+        "ppv": 0.8478,
+        "npv": 0.7084,
+        "f1": 0.7174,
+        "accuracy": 0.7588,
+        "sens_at_90spec": 0.6015,
+        "sens_at_95spec": 0.2944,
+        "spec_at_90sens": 0.335
+      },
+      "diagnostic_operating_points_readonly": {
+        "thr_50pct": {
+          "threshold": 0.5,
+          "threshold_pct": 50.0,
+          "tp": 288,
+          "fp": 105,
+          "tn": 301,
+          "fn": 106,
+          "sensitivity": 0.731,
+          "specificity": 0.7414,
+          "ppv": 0.7328,
+          "npv": 0.7396,
+          "f1": 0.7319,
+          "accuracy": 0.7362
+        },
+        "thr_30pct": {
+          "threshold": 0.3,
+          "threshold_pct": 30.0,
+          "tp": 296,
+          "fp": 142,
+          "tn": 264,
+          "fn": 98,
+          "sensitivity": 0.7513,
+          "specificity": 0.6502,
+          "ppv": 0.6758,
+          "npv": 0.7293,
+          "f1": 0.7115,
+          "accuracy": 0.7
+        },
+        "thr_20pct": {
+          "threshold": 0.2,
+          "threshold_pct": 20.0,
+          "tp": 301,
+          "fp": 155,
+          "tn": 251,
+          "fn": 93,
+          "sensitivity": 0.764,
+          "specificity": 0.6182,
+          "ppv": 0.6601,
+          "npv": 0.7297,
+          "f1": 0.7082,
+          "accuracy": 0.69
+        }
+      },
+      "saturation_check": {
+        "n": 800,
+        "unique_1dp_scores": 305,
+        "most_common_1dp_score_pct": 0.2,
+        "max_identical_1dp_count": 78,
+        "max_identical_1dp_pct": 9.75,
+        "passes_le_5pct_saturation_guard": false,
+        "ceiling_88_99_count": 3,
+        "ceiling_88_99_pct": 0.38
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 4.3,
+        "locked_clinical_threshold_pct": 10.9,
+        "all_non_ptx_cohort": {
+          "n": 800,
+          "banner_fp_count_at_locked_pct": 74,
+          "banner_fp_rate_pct": 9.25,
+          "clinical_fp_count_at_locked_pct": 24,
+          "clinical_fp_rate_pct": 3.0,
+          "median_pct": 0.19,
+          "p90_pct": 4.14,
+          "p95_pct": 7.14,
+          "max_pct": 51.34
+        },
+        "normal_only": {
+          "n": 406,
+          "banner_fp_count_at_locked_pct": 15,
+          "banner_fp_rate_pct": 3.69,
+          "clinical_fp_count_at_locked_pct": 2,
+          "clinical_fp_rate_pct": 0.49,
+          "median_pct": 0.07,
+          "p90_pct": 2.57,
+          "p95_pct": 3.63,
+          "max_pct": 51.34
+        },
+        "tb_positive_only": {
+          "n": 394,
+          "banner_fp_count_at_locked_pct": 59,
+          "banner_fp_rate_pct": 14.97,
+          "clinical_fp_count_at_locked_pct": 22,
+          "clinical_fp_rate_pct": 5.58,
+          "median_pct": 0.36,
+          "p90_pct": 6.54,
+          "p95_pct": 11.4,
+          "max_pct": 41.65
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0,
+      "elapsed_sec": 1365.98
+    }
+  },
+  "external_holdouts": {
+    "radiopaedia": {
+      "status": "NOT_CACHED_LOCALLY (Awaiting offline upload of 30 Radiopaedia cases; excluded from Round 2 training/val)"
+    },
+    "radiology_masterclass": {
+      "status": "NOT_CACHED_LOCALLY (Awaiting raw 29 RM CXR images; only rendered PDFs present locally; excluded from Round 2)"
+    }
+  },
+  "v2_2_reference": {
+    "colab_training_summary": {
+      "best_val_macro_auroc": 0.9088,
+      "best_val_tb_auroc": 0.936,
+      "best_val_pneumo_auroc": 0.9513,
+      "best_val_spn_auroc": 0.7871
+    },
+    "dedup_verification_report": {
+      "candidates_scanned": 54435,
+      "clean_retained": 42067,
+      "blocked_by_phash64": 5619,
+      "leaked_into_manifest": 0
+    },
+    "cohorts": {
+      "Montgomery": {
+        "cohort": "Montgomery",
+        "n_total": 138,
+        "n_tb_pos": 58,
+        "n_tb_neg": 80,
+        "tb_prevalence_pct": 42.03,
+        "ptb_metrics": {
+          "auroc": 0.9296,
+          "auprc": 0.9108,
+          "ece10": 0.27264,
+          "brier_score": 0.2376,
+          "threshold": 0.211,
+          "threshold_pct": 21.1,
+          "tp": 27,
+          "fp": 0,
+          "tn": 80,
+          "fn": 31,
+          "sensitivity": 0.4655,
+          "specificity": 1.0,
+          "ppv": 1.0,
+          "npv": 0.7207,
+          "f1": 0.6353,
+          "accuracy": 0.7754,
+          "sens_at_90spec": 0.7931,
+          "sens_at_95spec": 0.7414,
+          "spec_at_90sens": 0.65
+        },
+        "saturation_check": {
+          "n": 138,
+          "unique_1dp_scores": 23,
+          "most_common_1dp_score_pct": 6.0,
+          "max_identical_1dp_count": 28,
+          "max_identical_1dp_pct": 20.29,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 6.4,
+          "locked_clinical_threshold_pct": 12.4,
+          "all_non_ptx_cohort": {
+            "n": 138,
+            "banner_fp_count_at_locked_pct": 14,
+            "banner_fp_rate_pct": 10.14,
+            "clinical_fp_count_at_locked_pct": 6,
+            "clinical_fp_rate_pct": 4.35,
+            "median_pct": 0.15,
+            "p90_pct": 6.35,
+            "p95_pct": 9.23,
+            "max_pct": 18.69
+          },
+          "normal_only": {
+            "n": 80,
+            "banner_fp_count_at_locked_pct": 0,
+            "banner_fp_rate_pct": 0.0,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.1,
+            "p90_pct": 0.33,
+            "p95_pct": 0.54,
+            "max_pct": 3.56
+          },
+          "tb_positive_only": {
+            "n": 58,
+            "banner_fp_count_at_locked_pct": 14,
+            "banner_fp_rate_pct": 24.14,
+            "clinical_fp_count_at_locked_pct": 6,
+            "clinical_fp_rate_pct": 10.34,
+            "median_pct": 1.69,
+            "p90_pct": 11.84,
+            "p95_pct": 16.7,
+            "max_pct": 18.69
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 107.65,
+        "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-montgomery"
+      },
+      "Shenzhen": {
+        "cohort": "Shenzhen",
+        "n_total": 662,
+        "n_tb_pos": 336,
+        "n_tb_neg": 326,
+        "tb_prevalence_pct": 50.76,
+        "ptb_metrics": {
+          "auroc": 0.7537,
+          "auprc": 0.7065,
+          "ece10": 0.35984,
+          "brier_score": 0.34012,
+          "threshold": 0.211,
+          "threshold_pct": 21.1,
+          "tp": 130,
+          "fp": 26,
+          "tn": 300,
+          "fn": 206,
+          "sensitivity": 0.3869,
+          "specificity": 0.9202,
+          "ppv": 0.8333,
+          "npv": 0.5929,
+          "f1": 0.5285,
+          "accuracy": 0.6495,
+          "sens_at_90spec": 0.4226,
+          "sens_at_95spec": 0.1042,
+          "spec_at_90sens": 0.0
+        },
+        "saturation_check": {
+          "n": 662,
+          "unique_1dp_scores": 27,
+          "most_common_1dp_score_pct": 0.0,
+          "max_identical_1dp_count": 268,
+          "max_identical_1dp_pct": 40.48,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 6.4,
+          "locked_clinical_threshold_pct": 12.4,
+          "all_non_ptx_cohort": {
+            "n": 662,
+            "banner_fp_count_at_locked_pct": 49,
+            "banner_fp_rate_pct": 7.4,
+            "clinical_fp_count_at_locked_pct": 27,
+            "clinical_fp_rate_pct": 4.08,
+            "median_pct": 0.22,
+            "p90_pct": 4.26,
+            "p95_pct": 10.0,
+            "max_pct": 77.41
+          },
+          "normal_only": {
+            "n": 326,
+            "banner_fp_count_at_locked_pct": 0,
+            "banner_fp_rate_pct": 0.0,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.17,
+            "p90_pct": 0.54,
+            "p95_pct": 0.78,
+            "max_pct": 2.39
+          },
+          "tb_positive_only": {
+            "n": 336,
+            "banner_fp_count_at_locked_pct": 49,
+            "banner_fp_rate_pct": 14.58,
+            "clinical_fp_count_at_locked_pct": 27,
+            "clinical_fp_rate_pct": 8.04,
+            "median_pct": 0.49,
+            "p90_pct": 9.99,
+            "p95_pct": 19.14,
+            "max_pct": 77.41
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 627.66,
+        "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-shenzhen"
+      },
+      "Combined_Tier1_800": {
+        "cohort": "Combined_Tier1_800",
+        "n_total": 800,
+        "n_tb_pos": 394,
+        "n_tb_neg": 406,
+        "tb_prevalence_pct": 49.25,
+        "ptb_metrics": {
+          "auroc": 0.7711,
+          "auprc": 0.7223,
+          "ece10": 0.34413,
+          "brier_score": 0.32244,
+          "threshold": 0.211,
+          "threshold_pct": 21.1,
+          "tp": 157,
+          "fp": 26,
+          "tn": 380,
+          "fn": 237,
+          "sensitivity": 0.3985,
+          "specificity": 0.936,
+          "ppv": 0.8579,
+          "npv": 0.6159,
+          "f1": 0.5442,
+          "accuracy": 0.6713,
+          "sens_at_90spec": 0.4365,
+          "sens_at_95spec": 0.2183,
+          "spec_at_90sens": 0.0
+        },
+        "saturation_check": {
+          "n": 800,
+          "unique_1dp_scores": 29,
+          "most_common_1dp_score_pct": 0.0,
+          "max_identical_1dp_count": 293,
+          "max_identical_1dp_pct": 36.62,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 6.4,
+          "locked_clinical_threshold_pct": 12.4,
+          "all_non_ptx_cohort": {
+            "n": 800,
+            "banner_fp_count_at_locked_pct": 63,
+            "banner_fp_rate_pct": 7.88,
+            "clinical_fp_count_at_locked_pct": 33,
+            "clinical_fp_rate_pct": 4.12,
+            "median_pct": 0.22,
+            "p90_pct": 4.69,
+            "p95_pct": 10.02,
+            "max_pct": 77.41
+          },
+          "normal_only": {
+            "n": 406,
+            "banner_fp_count_at_locked_pct": 0,
+            "banner_fp_rate_pct": 0.0,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.15,
+            "p90_pct": 0.52,
+            "p95_pct": 0.78,
+            "max_pct": 3.56
+          },
+          "tb_positive_only": {
+            "n": 394,
+            "banner_fp_count_at_locked_pct": 63,
+            "banner_fp_rate_pct": 15.99,
+            "clinical_fp_count_at_locked_pct": 33,
+            "clinical_fp_rate_pct": 8.38,
+            "median_pct": 0.62,
+            "p90_pct": 10.22,
+            "p95_pct": 17.96,
+            "max_pct": 77.41
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 735.31
+      }
+    }
+  },
+  "v2_3_reference": {
+    "colab_training_summary": {
+      "best_epoch": 20,
+      "best_val_macro_auroc": 0.9264,
+      "best_val_tb_auroc": 0.9982,
+      "best_val_pneumo_auroc": 0.9598,
+      "best_val_spn_auroc": 0.8196
+    },
+    "dedup_verification_report": {
+      "candidates_scanned": 35846,
+      "clean_retained": 34908,
+      "blocked_by_phash64": 29,
+      "leaked_into_manifest": 0
+    },
+    "cohorts": {
+      "Montgomery": {
+        "cohort": "Montgomery",
+        "n_total": 138,
+        "n_tb_pos": 58,
+        "n_tb_neg": 80,
+        "tb_prevalence_pct": 42.03,
+        "ptb_metrics": {
+          "auroc": 0.7709,
+          "auprc": 0.6984,
+          "ece10": 0.30083,
+          "brier_score": 0.31052,
+          "threshold": 0.634,
+          "threshold_pct": 63.4,
+          "tp": 9,
+          "fp": 2,
+          "tn": 78,
+          "fn": 49,
+          "sensitivity": 0.1552,
+          "specificity": 0.975,
+          "ppv": 0.8182,
+          "npv": 0.6142,
+          "f1": 0.2609,
+          "accuracy": 0.6304,
+          "sens_at_90spec": 0.3793,
+          "sens_at_95spec": 0.2241,
+          "spec_at_90sens": 0.4625
+        },
+        "diagnostic_operating_points_readonly": {
+          "thr_50pct": {
+            "threshold": 0.5,
+            "threshold_pct": 50.0,
+            "tp": 11,
+            "fp": 4,
+            "tn": 76,
+            "fn": 47,
+            "sensitivity": 0.1897,
+            "specificity": 0.95,
+            "ppv": 0.7333,
+            "npv": 0.6179,
+            "f1": 0.3014,
+            "accuracy": 0.6304
+          },
+          "thr_30pct": {
+            "threshold": 0.3,
+            "threshold_pct": 30.0,
+            "tp": 15,
+            "fp": 7,
+            "tn": 73,
+            "fn": 43,
+            "sensitivity": 0.2586,
+            "specificity": 0.9125,
+            "ppv": 0.6818,
+            "npv": 0.6293,
+            "f1": 0.375,
+            "accuracy": 0.6377
+          },
+          "thr_20pct": {
+            "threshold": 0.2,
+            "threshold_pct": 20.0,
+            "tp": 21,
+            "fp": 7,
+            "tn": 73,
+            "fn": 37,
+            "sensitivity": 0.3621,
+            "specificity": 0.9125,
+            "ppv": 0.75,
+            "npv": 0.6636,
+            "f1": 0.4884,
+            "accuracy": 0.6812
+          }
+        },
+        "saturation_check": {
+          "n": 138,
+          "unique_1dp_scores": 63,
+          "most_common_1dp_score_pct": 0.1,
+          "max_identical_1dp_count": 30,
+          "max_identical_1dp_pct": 21.74,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 5.3,
+          "locked_clinical_threshold_pct": 12.7,
+          "all_non_ptx_cohort": {
+            "n": 138,
+            "banner_fp_count_at_locked_pct": 16,
+            "banner_fp_rate_pct": 11.59,
+            "clinical_fp_count_at_locked_pct": 3,
+            "clinical_fp_rate_pct": 2.17,
+            "median_pct": 0.5,
+            "p90_pct": 5.59,
+            "p95_pct": 8.63,
+            "max_pct": 23.82
+          },
+          "normal_only": {
+            "n": 80,
+            "banner_fp_count_at_locked_pct": 1,
+            "banner_fp_rate_pct": 1.25,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.3,
+            "p90_pct": 0.68,
+            "p95_pct": 1.41,
+            "max_pct": 6.74
+          },
+          "tb_positive_only": {
+            "n": 58,
+            "banner_fp_count_at_locked_pct": 15,
+            "banner_fp_rate_pct": 25.86,
+            "clinical_fp_count_at_locked_pct": 3,
+            "clinical_fp_rate_pct": 5.17,
+            "median_pct": 2.91,
+            "p90_pct": 9.08,
+            "p95_pct": 12.9,
+            "max_pct": 23.82
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 101.6,
+        "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-montgomery"
+      },
+      "Shenzhen": {
+        "cohort": "Shenzhen",
+        "n_total": 662,
+        "n_tb_pos": 336,
+        "n_tb_neg": 326,
+        "tb_prevalence_pct": 50.76,
+        "ptb_metrics": {
+          "auroc": 0.853,
+          "auprc": 0.8716,
+          "ece10": 0.40341,
+          "brier_score": 0.36899,
+          "threshold": 0.634,
+          "threshold_pct": 63.4,
+          "tp": 42,
+          "fp": 0,
+          "tn": 326,
+          "fn": 294,
+          "sensitivity": 0.125,
+          "specificity": 1.0,
+          "ppv": 1.0,
+          "npv": 0.5258,
+          "f1": 0.2222,
+          "accuracy": 0.5559,
+          "sens_at_90spec": 0.6131,
+          "sens_at_95spec": 0.5179,
+          "spec_at_90sens": 0.5798
+        },
+        "diagnostic_operating_points_readonly": {
+          "thr_50pct": {
+            "threshold": 0.5,
+            "threshold_pct": 50.0,
+            "tp": 56,
+            "fp": 0,
+            "tn": 326,
+            "fn": 280,
+            "sensitivity": 0.1667,
+            "specificity": 1.0,
+            "ppv": 1.0,
+            "npv": 0.538,
+            "f1": 0.2857,
+            "accuracy": 0.577
+          },
+          "thr_30pct": {
+            "threshold": 0.3,
+            "threshold_pct": 30.0,
+            "tp": 86,
+            "fp": 1,
+            "tn": 325,
+            "fn": 250,
+            "sensitivity": 0.256,
+            "specificity": 0.9969,
+            "ppv": 0.9885,
+            "npv": 0.5652,
+            "f1": 0.4066,
+            "accuracy": 0.6208
+          },
+          "thr_20pct": {
+            "threshold": 0.2,
+            "threshold_pct": 20.0,
+            "tp": 101,
+            "fp": 3,
+            "tn": 323,
+            "fn": 235,
+            "sensitivity": 0.3006,
+            "specificity": 0.9908,
+            "ppv": 0.9712,
+            "npv": 0.5789,
+            "f1": 0.4591,
+            "accuracy": 0.6405
+          }
+        },
+        "saturation_check": {
+          "n": 662,
+          "unique_1dp_scores": 190,
+          "most_common_1dp_score_pct": 0.0,
+          "max_identical_1dp_count": 166,
+          "max_identical_1dp_pct": 25.08,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 5.3,
+          "locked_clinical_threshold_pct": 12.7,
+          "all_non_ptx_cohort": {
+            "n": 662,
+            "banner_fp_count_at_locked_pct": 33,
+            "banner_fp_rate_pct": 4.98,
+            "clinical_fp_count_at_locked_pct": 15,
+            "clinical_fp_rate_pct": 2.27,
+            "median_pct": 0.17,
+            "p90_pct": 2.22,
+            "p95_pct": 4.91,
+            "max_pct": 66.57
+          },
+          "normal_only": {
+            "n": 326,
+            "banner_fp_count_at_locked_pct": 0,
+            "banner_fp_rate_pct": 0.0,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.11,
+            "p90_pct": 0.25,
+            "p95_pct": 0.44,
+            "max_pct": 4.74
+          },
+          "tb_positive_only": {
+            "n": 336,
+            "banner_fp_count_at_locked_pct": 33,
+            "banner_fp_rate_pct": 9.82,
+            "clinical_fp_count_at_locked_pct": 15,
+            "clinical_fp_rate_pct": 4.46,
+            "median_pct": 0.53,
+            "p90_pct": 4.88,
+            "p95_pct": 9.46,
+            "max_pct": 66.57
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 549.36,
+        "source_url_or_dir": "https://www.kaggle.com/api/v1/datasets/download/raddar/tuberculosis-chest-xrays-shenzhen"
+      },
+      "Combined_Tier1_800": {
+        "cohort": "Combined_Tier1_800",
+        "n_total": 800,
+        "n_tb_pos": 394,
+        "n_tb_neg": 406,
+        "tb_prevalence_pct": 49.25,
+        "ptb_metrics": {
+          "auroc": 0.834,
+          "auprc": 0.834,
+          "ece10": 0.38385,
+          "brier_score": 0.3589,
+          "threshold": 0.634,
+          "threshold_pct": 63.4,
+          "tp": 51,
+          "fp": 2,
+          "tn": 404,
+          "fn": 343,
+          "sensitivity": 0.1294,
+          "specificity": 0.9951,
+          "ppv": 0.9623,
+          "npv": 0.5408,
+          "f1": 0.2282,
+          "accuracy": 0.5687,
+          "sens_at_90spec": 0.5838,
+          "sens_at_95spec": 0.4467,
+          "spec_at_90sens": 0.569
+        },
+        "diagnostic_operating_points_readonly": {
+          "thr_50pct": {
+            "threshold": 0.5,
+            "threshold_pct": 50.0,
+            "tp": 67,
+            "fp": 4,
+            "tn": 402,
+            "fn": 327,
+            "sensitivity": 0.1701,
+            "specificity": 0.9901,
+            "ppv": 0.9437,
+            "npv": 0.5514,
+            "f1": 0.2882,
+            "accuracy": 0.5863
+          },
+          "thr_30pct": {
+            "threshold": 0.3,
+            "threshold_pct": 30.0,
+            "tp": 101,
+            "fp": 8,
+            "tn": 398,
+            "fn": 293,
+            "sensitivity": 0.2563,
+            "specificity": 0.9803,
+            "ppv": 0.9266,
+            "npv": 0.576,
+            "f1": 0.4016,
+            "accuracy": 0.6238
+          },
+          "thr_20pct": {
+            "threshold": 0.2,
+            "threshold_pct": 20.0,
+            "tp": 122,
+            "fp": 10,
+            "tn": 396,
+            "fn": 272,
+            "sensitivity": 0.3096,
+            "specificity": 0.9754,
+            "ppv": 0.9242,
+            "npv": 0.5928,
+            "f1": 0.4639,
+            "accuracy": 0.6475
+          }
+        },
+        "saturation_check": {
+          "n": 800,
+          "unique_1dp_scores": 223,
+          "most_common_1dp_score_pct": 0.0,
+          "max_identical_1dp_count": 185,
+          "max_identical_1dp_pct": 23.12,
+          "passes_le_5pct_saturation_guard": false,
+          "ceiling_88_99_count": 0,
+          "ceiling_88_99_pct": 0.0
+        },
+        "pneumothorax_false_positive_banner": {
+          "locked_banner_threshold_pct": 5.3,
+          "locked_clinical_threshold_pct": 12.7,
+          "all_non_ptx_cohort": {
+            "n": 800,
+            "banner_fp_count_at_locked_pct": 49,
+            "banner_fp_rate_pct": 6.12,
+            "clinical_fp_count_at_locked_pct": 18,
+            "clinical_fp_rate_pct": 2.25,
+            "median_pct": 0.21,
+            "p90_pct": 3.08,
+            "p95_pct": 7.1,
+            "max_pct": 66.57
+          },
+          "normal_only": {
+            "n": 406,
+            "banner_fp_count_at_locked_pct": 1,
+            "banner_fp_rate_pct": 0.25,
+            "clinical_fp_count_at_locked_pct": 0,
+            "clinical_fp_rate_pct": 0.0,
+            "median_pct": 0.12,
+            "p90_pct": 0.45,
+            "p95_pct": 0.6,
+            "max_pct": 6.74
+          },
+          "tb_positive_only": {
+            "n": 394,
+            "banner_fp_count_at_locked_pct": 48,
+            "banner_fp_rate_pct": 12.18,
+            "clinical_fp_count_at_locked_pct": 18,
+            "clinical_fp_rate_pct": 4.57,
+            "median_pct": 0.65,
+            "p90_pct": 7.25,
+            "p95_pct": 10.49,
+            "max_pct": 66.57
+          }
+        },
+        "suppressed_uncalibrated_max_prob": 0.0,
+        "elapsed_sec": 650.96
+      }
+    }
+  },
+  "go_no_go_gate": {
+    "verdict": "NO_GO (Core Tier-1 Threshold Gate Not Met)",
+    "all_checks_passed": false,
+    "mandatory_core_passed": false,
+    "checks": {
+      "zero_tier1_leakage": true,
+      "combined_tier1_ptb_auroc_ge_0_88": false,
+      "combined_tier1_ptb_sens_ge_0_85": false,
+      "combined_tier1_ptb_spec_ge_0_75": true,
+      "combined_tier1_ptb_ppv_ge_0_75": true,
+      "combined_tier1_ptb_ece10_lt_0_08": false,
+      "anti_saturation_max_identical_le_5pct": false,
+      "zero_88_99_ceiling_clamps": false,
+      "normal_ptx_banner_fp_rate_le_15pct": true,
+      "val_ptx_auroc_ge_0_90": true,
+      "val_spn_auroc_ge_0_75": true,
+      "all_6_uncalibrated_heads_suppressed": true,
+      "beats_v2_1_1_blind_audit_ppv_0_20": true
+    },
+    "v2_1_1_reference": {
+      "val_macro_auroc": 0.9499,
+      "val_ece10_platt": 0.00915,
+      "shenzhen_leakage_contaminated_val_n": 129,
+      "montgomery_leakage_contaminated_val_n": 27,
+      "external_ood_ieee8023_auroc": 0.7441,
+      "blind_audit_clinical_notes": "PTB PPV=0.20 (false-positive inflation), missed Miliary TB, Pneumothorax 0/3, SPN 0/2, score saturation at 88.0/99.0"
+    },
+    "colab_best_val_macro_auroc": 0.9185
+  }
+}

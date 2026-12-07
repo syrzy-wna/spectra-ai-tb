@@ -1,0 +1,197 @@
+{
+  "config": {
+    "version": "v2.4",
+    "backbone_name": "convnext_tiny",
+    "image_size": 512,
+    "use_fpn_multiscale": true,
+    "dropout": 0.2,
+    "tb_label_smoothing": 0.05,
+    "max_pos_weight": 8.0,
+    "epochs": 30,
+    "warmup_epochs": 3,
+    "batch_size": 8,
+    "grad_accum_steps": 4,
+    "lr_head": 0.0001,
+    "lr_backbone": 1e-05,
+    "seed": 42,
+    "git_hash": "unknown",
+    "manifest_jsonl": "/content/spectra_v2_4_ssd/dataset_manifest_ssd_v2.2.jsonl"
+  },
+  "best_val_macro_auroc": 0.9185,
+  "last_epoch": 19,
+  "early_stopped": false,
+  "spn_fallback_advisory": "OK",
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.49518,
+      "val_macro_auroc": 0.8083,
+      "val_tb_auroc": 0.8499,
+      "val_pneumo_auroc": 0.8433,
+      "val_spn_auroc": 0.7319,
+      "elapsed_s": 1013.62
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.41045,
+      "val_macro_auroc": 0.8421,
+      "val_tb_auroc": 0.9299,
+      "val_pneumo_auroc": 0.876,
+      "val_spn_auroc": 0.7586,
+      "elapsed_s": 1006.8
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.37785,
+      "val_macro_auroc": 0.8675,
+      "val_tb_auroc": 0.9435,
+      "val_pneumo_auroc": 0.9158,
+      "val_spn_auroc": 0.7604,
+      "elapsed_s": 1004.98
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.35141,
+      "val_macro_auroc": 0.8861,
+      "val_tb_auroc": 0.9712,
+      "val_pneumo_auroc": 0.9357,
+      "val_spn_auroc": 0.7759,
+      "elapsed_s": 1511.83
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.32805,
+      "val_macro_auroc": 0.8842,
+      "val_tb_auroc": 0.9787,
+      "val_pneumo_auroc": 0.9357,
+      "val_spn_auroc": 0.7536,
+      "elapsed_s": 1495.94
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.3096,
+      "val_macro_auroc": 0.8981,
+      "val_tb_auroc": 0.9813,
+      "val_pneumo_auroc": 0.9365,
+      "val_spn_auroc": 0.7911,
+      "elapsed_s": 1496.07
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.29323,
+      "val_macro_auroc": 0.9061,
+      "val_tb_auroc": 0.9925,
+      "val_pneumo_auroc": 0.9418,
+      "val_spn_auroc": 0.7909,
+      "elapsed_s": 1491.91
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.27477,
+      "val_macro_auroc": 0.9088,
+      "val_tb_auroc": 0.9943,
+      "val_pneumo_auroc": 0.9436,
+      "val_spn_auroc": 0.8016,
+      "elapsed_s": 1496.43
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.26912,
+      "val_macro_auroc": 0.9086,
+      "val_tb_auroc": 0.996,
+      "val_pneumo_auroc": 0.9425,
+      "val_spn_auroc": 0.7932,
+      "elapsed_s": 1491.63
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.2573,
+      "val_macro_auroc": 0.91,
+      "val_tb_auroc": 0.9978,
+      "val_pneumo_auroc": 0.9402,
+      "val_spn_auroc": 0.8077,
+      "elapsed_s": 1491.2
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.24519,
+      "val_macro_auroc": 0.9124,
+      "val_tb_auroc": 0.998,
+      "val_pneumo_auroc": 0.9389,
+      "val_spn_auroc": 0.8084,
+      "elapsed_s": 1490.02
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.23925,
+      "val_macro_auroc": 0.9178,
+      "val_tb_auroc": 0.9984,
+      "val_pneumo_auroc": 0.9445,
+      "val_spn_auroc": 0.8113,
+      "elapsed_s": 1489.75
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.22681,
+      "val_macro_auroc": 0.9151,
+      "val_tb_auroc": 0.9991,
+      "val_pneumo_auroc": 0.9444,
+      "val_spn_auroc": 0.817,
+      "elapsed_s": 1492.63
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.21986,
+      "val_macro_auroc": 0.9175,
+      "val_tb_auroc": 0.9978,
+      "val_pneumo_auroc": 0.9463,
+      "val_spn_auroc": 0.8159,
+      "elapsed_s": 1489.39
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.21551,
+      "val_macro_auroc": 0.9185,
+      "val_tb_auroc": 0.9989,
+      "val_pneumo_auroc": 0.9432,
+      "val_spn_auroc": 0.8109,
+      "elapsed_s": 1488.74
+    },
+    {
+      "epoch": 16,
+      "train_loss": 0.20318,
+      "val_macro_auroc": 0.9176,
+      "val_tb_auroc": 0.9984,
+      "val_pneumo_auroc": 0.9469,
+      "val_spn_auroc": 0.8098,
+      "elapsed_s": 1486.28
+    },
+    {
+      "epoch": 17,
+      "train_loss": 0.19633,
+      "val_macro_auroc": 0.9096,
+      "val_tb_auroc": 0.9982,
+      "val_pneumo_auroc": 0.9444,
+      "val_spn_auroc": 0.8021,
+      "elapsed_s": 1486.57
+    },
+    {
+      "epoch": 18,
+      "train_loss": 0.18993,
+      "val_macro_auroc": 0.9144,
+      "val_tb_auroc": 0.9984,
+      "val_pneumo_auroc": 0.9454,
+      "val_spn_auroc": 0.8107,
+      "elapsed_s": 1487.29
+    },
+    {
+      "epoch": 19,
+      "train_loss": 0.18685,
+      "val_macro_auroc": 0.9139,
+      "val_tb_auroc": 0.9986,
+      "val_pneumo_auroc": 0.9455,
+      "val_spn_auroc": 0.8104,
+      "elapsed_s": 1489.68
+    }
+  ]
+}

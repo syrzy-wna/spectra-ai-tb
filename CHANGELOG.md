@@ -2,6 +2,21 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.4.0-rc1] — 2026-12-07 (Round 3: Colab Pro `v2.4` Artifacts, CPU Platt Calibration & Locked Tier-1 Gate)
+
+> **Colab Pro Training (`MyDrive/SPECTRA_v2_4/`):** Epoch 15 best (`Val Macro AUROC 0.9185`, `val_tb 0.9989`, `val_pneumo 0.9432`, `val_spn 0.8109`, plateaued after Epoch 15 across 19 epochs; `overall ECE10 0.00289`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  
+> **Governance Verdict:** **`NO_GO`** (`Core Tier-1 Threshold Gate Not Met` — passed 7/13 automated checks) — live `v2.1.1-prod` on Cloud Run (`main`), `feat/clinical-ai-cpg`, `v2.2-training`, and `v2.3-training` remain untouched.
+
+### Added / Changed (Round 3 `v2.4`)
+- **CPU Platt Calibration, Threshold Locking & TorchScript Export (`artifacts_v2_4/`, `config/thresholds_v2.4.yaml`):** Verified all 6 `PARAMETRIC_ONLY_TRIAGE_HEADS` use `selected_method = platt` with `ECE10 < 0.015` (`TB_ACT_INFILTRATE=0.00482`, `TB_ACT_CONSOLIDATION=0.00864`, `TB_INACT_FIBROSIS=0.01414`, `CA_SPN_NODULE=0.00513`, `CA_MASS=0.00737`, `CRIT_PNEUMOTHORAX=0.01191`), `overall ECE10 = 0.00289`, locked `TB_ACT_INFILTRATE = 89.6%`, `banner_threshold_pneumo = 4.3%`, and `100%` TorchScript equivalence (`max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`). Audited `47,446` candidates (`44,590` clean retained, `8,094` TBX11K incl. `3,620` sick non-TB `s*` hard negatives, `0` Rahman, `0` Tier-1 leaked).
+- **Locked Tier-1 External Validation (`evaluate_tier1_v2_2.py`, `tier1_validation_report_v2.4.md`, `tier1_validation_metrics_v2.4.json`):** Zero-refit evaluation on `800` Tier-1 CXRs (`7/13` gate checks passed):
+  - **Montgomery (`n=138`):** PTB AUROC `0.8112` (vs `v2.3` `0.7709`), AUPRC `0.8291`, Sens `0.5000`, Spec `0.9750`, PPV `0.9355`, ECE10 `0.17140`; read-only `50%/30%/20%` Sens `0.6379`/`0.6724`/`0.6724` (Spec `0.9000`/`0.8500`/`0.8375`).
+  - **Shenzhen (`n=662`):** PTB AUROC `0.7742`, AUPRC `0.7528`, Sens `0.6429`, Spec `0.8712`, PPV `0.8372`, ECE10 `0.21774`; read-only `50%/30%/20%` Sens `0.7470`/`0.7649`/`0.7798` (Spec `0.7025`/`0.6012`/`0.5644`).
+  - **Combined (`n=800`):** PTB AUROC `0.7837`, AUPRC `0.7584`, Sens `0.6218` (`4.8x` `v2.3`'s `0.1294`), Spec `0.8916`, PPV `0.8478`, NPV `0.7084`, ECE10 `0.20533` (`46%` lower than `v2.3` `0.38385`), `305` unique 1-d.p. values (`9.75%` at `0.2%`, `3/800` at `88/99%`), PTX Normal-only banner FP (`>=4.3%`) `3.69%` (`15/406`).
+- **Diagnostic Summary (`val_tb_auroc = 0.9989` & Montgomery Raw Logits):** Non-TB sources (`VinDr=2,182`, `SIIM=1,795`, `NIH14=1,388`) are properly masked (`-9`); `val_tb_auroc = 0.9989` arises solely within single-domain `TBX11K` validation (`94` `tb*` `+3.634` median logit vs `557` `h*` `-3.678` & `539` `s*` `-3.683`), pushing the locked val threshold to `89.6%`. Read-only Montgomery raw-logit check confirms `TB_ACT_INFILTRATE` median logit flipped positive (`TB+` `-3.070/+2.299/+3.592` vs `TB-` `-3.639/-2.030/+0.353`, AUROC `0.8112`), while multi-source `TB_ACT_CONSOLIDATION` (`AUROC 0.8666`) and `TB_INACT_FIBROSIS` (`AUROC 0.9084`; `TB+` `+1.476` vs `TB-` `-2.232`) show strong cross-hospital TB generalization.
+
+---
+
 ## [v2.4.0-prep] — 2026-12-06 (Branch `v2.4-training`: Forensic Anti-Shortcut Remediation & Colab Pro Pipeline)
 
 > **Baseline Preservation:** Live `v2.1.1-prod` (`main`, rev `spectrapkdkn-00024-g6q`), `v2.2-training` (`734fac5`), and `v2.3-training` (`c4f7207`) remain completely untouched.  

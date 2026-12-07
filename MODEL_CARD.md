@@ -66,4 +66,11 @@
 | **`v2.3` Tier-1 Combined (`n=800`, Zero Refit)** | **PTB AUROC `0.8340`**, AUPRC `0.8340` | Locked `63.4%`: Sens `0.1294`, Spec `0.9951`, PPV `0.9623`, NPV `0.5408`, ECE10 `0.38385` (`20%`: Sens `0.3096` / Spec `0.9754`) |
 | **`v2.3` Tier-1 Anti-Saturation (`<= 5%` 1-d.p.)** | **`23.12%` at `0.0%` (`FAIL`), `0` at `88/99`** | `223` unique 1-d.p. bins (vs `29` in `v2.2`), smooth Platt ranking without `88/99` clamps |
 | **`v2.3` Normal PTX Banner FP (`>= 5.3%`)** | **`0.25%` (`1 / 406`)**, clinical `>=12.7%`: `0.00%` | TB+ subset PTX banner FP: `12.18%` (`48 / 394`); clinical `>=12.7%`: `4.57%` (`18 / 394`) |
+| **`v2.4` Val Macro AUROC (Epoch 15)** | **`0.9185`** (`PTB 0.9989`, `PTX 0.9432`, `SPN 0.8109`) | Platt-only on all 6 triage heads; overall `ECE10 0.00289`; 6 uncalibrated heads suppressed (`0.0`); `88/99` TS `max_abs_logit_diff=0.0` |
+| **`v2.4` Exclusion Vault Audit (`47,446` scanned)** | **`0` leaked (`31` pHash + `2,825` dupes blocked)** | `44,590` clean retained (`8,094` TBX11K incl. `3,620` `tbx_s` sick non-TB; `0` Rahman; `tbx_hs_positive_violations=0`) |
+| **`v2.4` Tier-1 Montgomery (`n=138`, Zero Refit)** | **PTB AUROC `0.8112`**, AUPRC `0.8291` | Locked `89.6%`: Sens `0.5000`, Spec `0.9750`, PPV `0.9355`, ECE10 `0.17140` (`20%`: Sens `0.6724` / Spec `0.8375`) |
+| **`v2.4` Tier-1 Shenzhen (`n=662`, Zero Refit)** | **PTB AUROC `0.7742`**, AUPRC `0.7528` | Locked `89.6%`: Sens `0.6429`, Spec `0.8712`, PPV `0.8372`, ECE10 `0.21774` (`20%`: Sens `0.7798` / Spec `0.5644`) |
+| **`v2.4` Tier-1 Combined (`n=800`, Zero Refit)** | **PTB AUROC `0.7837`**, AUPRC `0.7584` (`NO_GO`, `7/13`) | Locked `89.6%`: Sens `0.6218`, Spec `0.8916`, PPV `0.8478`, NPV `0.7084`, ECE10 `0.20533` (`20%`: Sens `0.7640` / Spec `0.6182`) |
+| **`v2.4` Tier-1 Anti-Saturation (`<= 5%` 1-d.p.)** | **`9.75%` at `0.2%` (`FAIL`), `3` at `88/99`** | `305` unique 1-d.p. bins (vs `223` in `v2.3`); `3/800` at `88.0%`/`99.0%` |
+| **`v2.4` Normal PTX Banner FP (`>= 4.3%`)** | **`3.69%` (`15 / 406`)**, clinical `>=10.9%`: `0.49%` | TB+ subset PTX banner FP: `14.97%` (`59 / 394`); clinical `>=10.9%`: `5.58%` (`22 / 394`) |
 | External Holdouts (`Radiopaedia 30` / `RM 29`) | **`NOT_CACHED_LOCALLY`** | Offline holdout images not yet present locally |

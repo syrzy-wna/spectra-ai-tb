@@ -640,7 +640,44 @@ def _build_markdown_report(payload: Dict[str, Any]) -> str:
         else f"**Ceiling Clamps Eliminated (`88/99={comb['saturation_check']['ceiling_88_99_count']}`), Low-End Collapse (`FAIL`)** (`max_1dp={comb['saturation_check']['max_identical_1dp_pct']:.2f}%` at `{comb['saturation_check']['most_common_1dp_score_pct']}%`, `unique_1dp={comb['saturation_check']['unique_1dp_scores']}`)"
     )
 
-    if ver != "v2.2" and v22_ref:
+    v23_ref = payload.get("v2_3_reference") or {}
+
+    if ver not in ("v2.2", "v2.3") and v22_ref and v23_ref:
+        def _ref_cols(ref_obj: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+            co = ref_obj.get("cohorts") or {}
+            cb = co.get("Combined_Tier1_800") or {}
+            return (
+                cb,
+                co.get("Shenzhen") or {},
+                co.get("Montgomery") or {},
+                cb.get("ptb_metrics") or {},
+                cb.get("saturation_check") or {},
+                cb.get("pneumothorax_false_positive_banner") or {},
+                ref_obj.get("colab_training_summary") or {},
+                ref_obj.get("dedup_verification_report") or {},
+            )
+
+        _, v22_sz, v22_mc, v22_ptb, v22_sat, v22_ptx, v22_exp, v22_dedup = _ref_cols(v22_ref)
+        _, v23_sz, v23_mc, v23_ptb, v23_sat, v23_ptx, v23_exp, v23_dedup = _ref_cols(v23_ref)
+        lines.extend(
+            [
+                f"## 4. Benchmark Comparison: `{ver}` vs `v2.3` vs `v2.2` vs `v2.1.1`",
+                "",
+                f"| Dimension | `SPECTRA-LHI v2.1.1` (Baseline) | `SPECTRA-LHI v2.2` (No-Go) | `SPECTRA-LHI v2.3` (No-Go) | **`SPECTRA-LHI {ver}` (Current)** |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+                f"| Tier-1 Leakage (`SZ 662 + MC 138`) | Contaminated (`129` SZ + `27` MC) | `0` leaked (`{v22_dedup.get('blocked_by_phash64')}` pruned at `pHash<=6`) | `0` leaked (`{v23_dedup.get('blocked_by_phash64', 0)}` pruned at `pHash<=2`; clean=`{v23_dedup.get('clean_retained')}`) | **`0` leaked** (`{dedup.get('blocked_by_phash64', 0)}` pruned; clean=`{dedup.get('clean_retained')}`) |",
+                f"| Colab Val Macro / PTB AUROC | ID Macro `0.9165` | `0.9088` / `0.9360` | `{v23_exp.get('best_val_macro_auroc')}` / `{v23_exp.get('best_val_tb_auroc')}` | **`{exp.get('best_val_macro_auroc')}` / `{exp.get('best_val_tb_auroc')}`** |",
+                f"| Combined Tier-1 PTB AUROC / ECE10 | Blind Audit PPV `0.20` | `{v22_ptb.get('auroc', 0.0):.4f}` / `{v22_ptb.get('ece10', 0.0):.5f}` | `{v23_ptb.get('auroc', 0.0):.4f}` / `{v23_ptb.get('ece10', 0.0):.5f}` | **`{comb['ptb_metrics']['auroc']:.4f}`** / **`{comb['ptb_metrics']['ece10']:.5f}`** |",
+                f"| Combined PTB Sens / Spec / PPV (Locked) | Blind Audit PPV `0.20` | `{v22_ptb.get('sensitivity', 0.0):.4f}` / `{v22_ptb.get('specificity', 0.0):.4f}` / `{v22_ptb.get('ppv', 0.0):.4f}` (`21.1%`) | `{v23_ptb.get('sensitivity', 0.0):.4f}` / `{v23_ptb.get('specificity', 0.0):.4f}` / `{v23_ptb.get('ppv', 0.0):.4f}` (`{v23_ptb.get('threshold_pct', 0.0):.1f}%`) | **`{comb['ptb_metrics']['sensitivity']:.4f}` / `{comb['ptb_metrics']['specificity']:.4f}` / `{comb['ptb_metrics']['ppv']:.4f}`** (`{comb['ptb_metrics']['threshold_pct']:.1f}%`) |",
+                f"| Montgomery / Shenzhen PTB AUROC | Contaminated | `{(v22_mc.get('ptb_metrics') or {}).get('auroc', 0.0):.4f}` / `{(v22_sz.get('ptb_metrics') or {}).get('auroc', 0.0):.4f}` | `{(v23_mc.get('ptb_metrics') or {}).get('auroc', 0.0):.4f}` / `{(v23_sz.get('ptb_metrics') or {}).get('auroc', 0.0):.4f}` | **`{mc['ptb_metrics']['auroc']:.4f}` / `{sz['ptb_metrics']['auroc']:.4f}`** |",
+                f"| Pneumothorax (`CRIT_PNEUMOTHORAX`) | `0/3` missed; interim `20%` banner | Val `{v22_exp.get('best_val_pneumo_auroc')}`, Normal FP `{(v22_ptx.get('normal_only') or {}).get('banner_fp_rate_pct', 0.0):.2f}%` | Val `{v23_exp.get('best_val_pneumo_auroc')}`, Normal FP `{(v23_ptx.get('normal_only') or {}).get('banner_fp_rate_pct', 0.0):.2f}%` | Val **`{exp.get('best_val_pneumo_auroc')}`**, Normal FP **`{ptx['normal_only']['banner_fp_rate_pct']:.2f}%`** (`{ptx['locked_banner_threshold_pct']:.1f}%`) |",
+                f"| SPN / Nodule (`CA_SPN_NODULE`) | `0/2` missed | Val `{v22_exp.get('best_val_spn_auroc')}` | Val `{v23_exp.get('best_val_spn_auroc')}` | Val **`{exp.get('best_val_spn_auroc')}`** (ECE `{cal_rows['spn_ece10']}`) |",
+                f"| Score Saturation / Max 1-dp Repeat | Frequent `88/99` clamps | `FAIL` (`{v22_sat.get('max_identical_1dp_pct', 0.0):.2f}%` at `0.0%`) | `FAIL` (`{v23_sat.get('max_identical_1dp_pct', 0.0):.2f}%` at `{v23_sat.get('most_common_1dp_score_pct', 0.0)}%`) | {sat_cell} |",
+                "| Uncalibrated Heads | Emitted noisy scores | 6 heads suppressed (`0.0`/`None`) | 6 heads suppressed (`0.0`/`None`) | **6 heads strictly suppressed (`0.0`/`None`)** |",
+                "",
+            ]
+        )
+    elif ver != "v2.2" and v22_ref:
         v22_comb = (v22_ref.get("cohorts") or {}).get("Combined_Tier1_800") or {}
         v22_sz = (v22_ref.get("cohorts") or {}).get("Shenzhen") or {}
         v22_mc = (v22_ref.get("cohorts") or {}).get("Montgomery") or {}
@@ -736,6 +773,7 @@ def run_tier1_validation(
     rm_dir: Optional[Path] = None,
     version_label: str = "v2.2",
     v22_baseline_json: Optional[Path] = None,
+    v23_baseline_json: Optional[Path] = None,
 ) -> Dict[str, Any]:
     evaluator = LockedV22Evaluator(artifact_dir=artifact_dir, thresholds_yaml=thresholds_yaml)
     dedup_report = (
@@ -800,6 +838,9 @@ def run_tier1_validation(
     v22_ref_data = {}
     if v22_baseline_json and v22_baseline_json.is_file() and version_label != "v2.2":
         v22_ref_data = json.loads(v22_baseline_json.read_text(encoding="utf-8"))
+    v23_ref_data = {}
+    if v23_baseline_json and v23_baseline_json.is_file() and version_label not in ("v2.2", "v2.3"):
+        v23_ref_data = json.loads(v23_baseline_json.read_text(encoding="utf-8"))
 
     payload: Dict[str, Any] = {
         "schema_version": f"spectra-{version_label}-tier1-validation",
@@ -840,6 +881,15 @@ def run_tier1_validation(
             },
             "cohorts": v22_ref_data.get("cohorts"),
         }
+    if v23_ref_data:
+        payload["v2_3_reference"] = {
+            "colab_training_summary": v23_ref_data.get("colab_training_summary"),
+            "dedup_verification_report": {
+                k: (v23_ref_data.get("dedup_verification_report") or {}).get(k)
+                for k in ("candidates_scanned", "clean_retained", "blocked_by_phash64", "leaked_into_manifest")
+            },
+            "cohorts": v23_ref_data.get("cohorts"),
+        }
     payload["go_no_go_gate"] = _evaluate_go_no_go_gate(
         combined=comb_metrics,
         exp_log=evaluator.exp_log,
@@ -864,6 +914,7 @@ def _cli() -> None:
     p.add_argument("--rm-dir", type=Path, default=None)
     p.add_argument("--version-label", type=str, default="v2.2")
     p.add_argument("--v22-baseline-json", type=Path, default=V2_2_DIR / "tier1_validation_metrics_v2.2.json")
+    p.add_argument("--v23-baseline-json", type=Path, default=V2_2_DIR / "tier1_validation_metrics_v2.3.json")
     args = p.parse_args()
 
     res = run_tier1_validation(
@@ -877,6 +928,7 @@ def _cli() -> None:
         rm_dir=args.rm_dir,
         version_label=args.version_label,
         v22_baseline_json=args.v22_baseline_json,
+        v23_baseline_json=args.v23_baseline_json,
     )
     print(json.dumps({"cohorts": res["cohorts"], "go_no_go_gate": res["go_no_go_gate"]}, indent=2))
 
