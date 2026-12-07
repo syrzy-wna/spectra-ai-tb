@@ -34,6 +34,9 @@ class RadiologyAugmentorV22:
         gamma_prob: float = 0.60,
         noise_std_range: Tuple[float, float] = (0.005, 0.025),
         noise_prob: float = 0.40,
+        compression_prob: float = 0.0,
+        cutout_prob: float = 0.0,
+        cutout_max_patches: int = 4,
         seed: int = 42,
     ) -> None:
         if float(max_crop_frac) > self.MAX_ALLOWED_CROP_FRAC:
@@ -51,6 +54,9 @@ class RadiologyAugmentorV22:
         self.gamma_prob = float(gamma_prob)
         self.noise_std_range = (float(noise_std_range[0]), float(noise_std_range[1]))
         self.noise_prob = float(noise_prob)
+        self.compression_prob = float(compression_prob)
+        self.cutout_prob = float(cutout_prob)
+        self.cutout_max_patches = max(1, int(cutout_max_patches))
         self.rng = np.random.default_rng(seed)
 
         self.idx_eff_r = PATHOLOGY_LABELS.index("PLEURA_EFFUSION_RIGHT")
@@ -58,6 +64,26 @@ class RadiologyAugmentorV22:
         self.seg_swap_pairs = (
             (SEG_ANATOMICAL_MASKS.index("right_lung"), SEG_ANATOMICAL_MASKS.index("left_lung")),
             (SEG_ANATOMICAL_MASKS.index("right_costophrenic"), SEG_ANATOMICAL_MASKS.index("left_costophrenic")),
+        )
+
+    @classmethod
+    def for_v2_5(cls, seed: int = 42) -> "RadiologyAugmentorV22":
+        """v2.5 domain-invariant profile: cardiac-situs safe (no hflip), JPEG/downscale sim, margin Cutout."""
+        return cls(
+            hflip_prob=0.0,
+            max_rotate_deg=7.0,
+            max_crop_frac=0.10,
+            clahe_prob=0.50,
+            brightness_delta=0.16,
+            contrast_range=(0.78, 1.25),
+            gamma_range=(0.75, 1.35),
+            gamma_prob=0.70,
+            noise_std_range=(0.005, 0.025),
+            noise_prob=0.40,
+            compression_prob=0.50,
+            cutout_prob=0.60,
+            cutout_max_patches=4,
+            seed=seed,
         )
 
     def __call__(
@@ -154,5 +180,54 @@ class RadiologyAugmentorV22:
             noise_std = float(self.rng.uniform(self.noise_std_range[0], self.noise_std_range[1]))
             hwc = np.clip(hwc + self.rng.normal(0.0, noise_std, size=hwc.shape).astype(np.float32), 0.0, 1.0)
 
-        aug_chw = np.transpose(hwc, (2, 0, 1)).astype(np.float32)
+        # 5. Resolution / JPEG compression neutralization (destroys scanner compression fingerprints)
+        if float(self.rng.random()) < self.compression_prob:
+            scale_f = float(self.rng.uniform(0.55, 0.90))
+            dw = max(16, int(round(w * scale_f)))
+            dh = max(16, int(round(h * scale_f)))
+            down = cv2.resize(hwc, (dw, dh), interpolation=cv2.INTER_AREA)
+            jpg_q = int(self.rng.integers(45, 91))
+            u8_enc = np.clip(down * 255.0, 0, 255).astype(np.uint8)
+            ok, buf = cv2.imencode(".jpg", u8_enc[:, :, 0], [int(cv2.IMWRITE_JPEG_QUALITY), jpg_q])
+            if ok:
+                dec = cv2.imdecode(buf, cv2.IMREAD_GRAYSCALE)
+                if dec is not None:
+                    dec_up = cv2.resize(dec.astype(np.float32) / 255.0, (w, h), interpolation=cv2.INTER_LINEAR)
+                    # Blend edge-preserving compression residual equally across channels to keep channel parity
+                    diff = dec_up - cv2.resize(down[:, :, 0], (w, h), interpolation=cv2.INTER_LINEAR)
+                    hwc = np.clip(cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR) + diff[:, :, None], 0.0, 1.0)
+                else:
+                    hwc = cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR)
+            else:
+                hwc = cv2.resize(down, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        # 6. CoarseDropout / Cutout biased 70% toward outer 18% margins/corners to mask hospital L/R/text tags
+        if float(self.rng.random()) < self.cutout_prob:
+            n_patches = int(self.rng.integers(1, self.cutout_max_patches + 1))
+            for _ in range(n_patches):
+                ph = max(2, int(round(float(self.rng.uniform(0.04, 0.12)) * h)))
+                pw = max(2, int(round(float(self.rng.uniform(0.04, 0.12)) * w)))
+                if float(self.rng.random()) < 0.70:
+                    edge = int(self.rng.integers(0, 4))
+                    band_h = max(1, int(round(0.18 * h)) - ph)
+                    band_w = max(1, int(round(0.18 * w)) - pw)
+                    if edge == 0:  # top margin
+                        py = int(self.rng.integers(0, band_h + 1))
+                        px = int(self.rng.integers(0, max(1, w - pw + 1)))
+                    elif edge == 1:  # bottom margin
+                        py = int(self.rng.integers(max(0, h - ph - band_h), max(1, h - ph + 1)))
+                        px = int(self.rng.integers(0, max(1, w - pw + 1)))
+                    elif edge == 2:  # left margin
+                        py = int(self.rng.integers(0, max(1, h - ph + 1)))
+                        px = int(self.rng.integers(0, band_w + 1))
+                    else:  # right margin
+                        py = int(self.rng.integers(0, max(1, h - ph + 1)))
+                        px = int(self.rng.integers(max(0, w - pw - band_w), max(1, w - pw + 1)))
+                else:
+                    py = int(self.rng.integers(0, max(1, h - ph + 1)))
+                    px = int(self.rng.integers(0, max(1, w - pw + 1)))
+                fill_v = float(self.rng.uniform(0.0, 0.12))
+                hwc[py : py + ph, px : px + pw, :] = fill_v
+
+        aug_chw = np.transpose(np.clip(hwc, 0.0, 1.0), (2, 0, 1)).astype(np.float32)
         return aug_chw, out_y, out_seg, out_box, flipped

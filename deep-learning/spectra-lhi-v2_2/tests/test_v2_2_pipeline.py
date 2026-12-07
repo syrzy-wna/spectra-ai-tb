@@ -37,10 +37,12 @@ from spectra_lhi_v2_2 import ANATOMY_COMPARTMENTS
 from spectra_lhi_v2_2.anti_leakage_dedup_v2_2 import (
     Tier1AndHoldoutExclusionVault,
     audit_nih_chest_tube_shortcut,
+    compute_dhash64,
     compute_dhash256,
     compute_phash64,
     compute_sha256,
 )
+from spectra_lhi_v2_2.audit_manifest_shortcuts_v2_5 import audit_manifest_shortcuts
 from spectra_lhi_v2_2.augment_v2_2 import RadiologyAugmentorV22
 from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (
     PARAMETRIC_ONLY_TRIAGE_HEADS,
@@ -52,21 +54,31 @@ from spectra_lhi_v2_2.colab_shard_packer_v2_2 import pack_manifest_into_sharded_
 from spectra_lhi_v2_2.dataset_builder_v2_2 import (
     V24_REQUIRED_ACTIVE_CLASSES,
     build_dataset_v2_2,
+    collect_india_dadb_records_v2_5,
     collect_nih14_relabeled_v2_2,
     collect_rahman_tb_records_v2_3,
     collect_siim_acr_pneumothorax_v2_2,
     collect_tbx11k_records_v2_2,
     collect_vindr_cxr_records_v2_2,
+    split_patients_70_15_15,
     validate_manifest_sanity_v2_3,
     validate_manifest_sanity_v2_4,
+    validate_manifest_sanity_v2_5,
 )
+from spectra_lhi_v2_2.evaluate_tier1_v2_2 import compute_stratified_bootstrap_ci
 from spectra_lhi_v2_2.losses_v2_2 import PerClassWeightedBCEAndFocalLoss, compute_v2_2_pos_weights
 from spectra_lhi_v2_2.model_v2_2 import (
     SpectraLHIV22Net,
     compute_deterministic_effusion_max,
     export_v2_2_torchscript,
 )
-from spectra_lhi_v2_2.train_v2_2 import train_v2_2
+from spectra_lhi_v2_2.train_v2_2 import (
+    ModelEMA,
+    compute_composite_checkpoint_score,
+    compute_per_source_tb_auroc,
+    compute_tb_source_loss_weights,
+    train_v2_2,
+)
 
 
 def _make_synth_cxr(seed: int, size: int = 128, bright_side: Optional[str] = None) -> np.ndarray:
@@ -353,6 +365,7 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         """Task 3 mandatory check: 100 varied images must NOT saturate onto >5 identical 1-d.p. scores."""
         from collections import Counter
 
+        torch.manual_seed(1234)
         rng = np.random.default_rng(1234)
         model = SpectraLHIV22Net(backbone_name="convnext_tiny", pretrained=False).eval()
         # Verify un-clamped runtime probabilities + 1-d.p. score spread over 100 diverse inputs
@@ -1199,6 +1212,278 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         self.assertIn("dropout=0.2", nb_text)
         self.assertIn("tb_label_smoothing=0.05", nb_text)
         self.assertIn("PARAMETRIC_ONLY_TRIAGE_HEADS", nb_text)
+
+    def test_19_v2_5_vindr_consensus_tb_mapping_india_dadb_and_sanity_gate(self) -> None:
+        """Verify VinDr consensus (>=2/3->1, 0/3->0 hard-neg vs normal, 1/3->-9), NIH/SIIM -9, India DA/DB, & v2.5 gate."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vd_dir = root / "vindr"
+            (vd_dir / "train").mkdir(parents=True)
+            for idx in range(5):
+                cv2.imwrite(str(vd_dir / "train" / f"vd_{idx}.png"), _make_synth_cxr(seed=1900 + idx, size=64))
+
+            # Minimal box train.csv + 3-radiologist global image_labels_train.csv
+            box_csv = vd_dir / "train.csv"
+            with open(box_csv, "w", newline="", encoding="utf-8") as bf:
+                bw = csv.writer(bf)
+                bw.writerow(["image_id", "class_name", "x_min", "y_min", "x_max", "y_max"])
+                for idx in range(5):
+                    bw.writerow([f"vd_{idx}", "No finding" if idx == 4 else "Consolidation", "5", "5", "30", "30"])
+
+            glob_csv = vd_dir / "image_labels_train.csv"
+            with open(glob_csv, "w", newline="", encoding="utf-8") as gf:
+                gw = csv.writer(gf)
+                gw.writerow(["image_id", "rad_id", "Pneumonia", "Tuberculosis", "No finding"])
+                # vd_0: 3/3 TB+
+                for r in ("R1", "R2", "R3"):
+                    gw.writerow(["vd_0", r, 0, 1, 0])
+                # vd_1: 2/3 TB+ (consensus positive)
+                gw.writerow(["vd_1", "R1", 0, 1, 0])
+                gw.writerow(["vd_1", "R2", 0, 1, 0])
+                gw.writerow(["vd_1", "R3", 0, 0, 1])
+                # vd_2: 1/3 ambiguous disagreement -> MUST mask as -9
+                gw.writerow(["vd_2", "R1", 0, 1, 0])
+                gw.writerow(["vd_2", "R2", 0, 0, 1])
+                gw.writerow(["vd_2", "R3", 0, 0, 1])
+                # vd_3: 0/3 TB, Pneumonia=1 -> 0 with is_ptb_hard_negative=True
+                for r in ("R1", "R2", "R3"):
+                    gw.writerow(["vd_3", r, 1, 0, 0])
+                # vd_4: 0/3 TB, No finding=1 -> 0 with is_ptb_hard_negative=False
+                for r in ("R1", "R2", "R3"):
+                    gw.writerow(["vd_4", r, 0, 0, 1])
+
+            v_recs = collect_vindr_cxr_records_v2_2(box_csv, vd_dir / "train", global_labels_csv=glob_csv)
+            by_vid = {r["patient_id"]: r for r in v_recs}
+            self.assertEqual(by_vid["vindr_vd_0"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+            self.assertEqual(by_vid["vindr_vd_1"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+            self.assertEqual(by_vid["vindr_vd_2"]["targets"]["TB_ACT_INFILTRATE"], LABEL_UNANNOTATED)
+            self.assertEqual(by_vid["vindr_vd_3"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertTrue(by_vid["vindr_vd_3"]["is_ptb_hard_negative"])
+            self.assertEqual(by_vid["vindr_vd_4"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertFalse(by_vid["vindr_vd_4"]["is_ptb_hard_negative"])
+
+            # India NITRD DA collector + v2.5 pHash<=6 / dHash64<=6 vault check
+            in_dir = root / "india"
+            in_dir.mkdir()
+            cv2.imwrite(str(in_dir / "da_test_px1.jpg"), _make_synth_cxr(seed=1910, size=64))
+            cv2.imwrite(str(in_dir / "da_test_nx1.jpg"), _make_synth_cxr(seed=1911, size=64))
+            in_recs = collect_india_dadb_records_v2_5(in_dir)
+            in_map = {r["raw_filename"]: r for r in in_recs}
+            self.assertEqual(in_map["da_test_px1.jpg"]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+            self.assertEqual(in_map["da_test_nx1.jpg"]["targets"]["TB_ACT_INFILTRATE"], LABEL_NEGATIVE)
+            self.assertEqual(in_map["da_test_px1.jpg"]["targets"]["CRIT_PNEUMOTHORAX"], LABEL_UNANNOTATED)
+
+            vault25 = Tier1AndHoldoutExclusionVault.for_v2_5()
+            self.assertEqual(vault25.phash_hamming_thr, 6)
+            self.assertEqual(vault25.dhash64_hamming_thr, 6)
+            self.assertEqual(compute_dhash64(_make_synth_cxr(seed=1910, size=64)) >= 0, True)
+
+            # validate_manifest_sanity_v2_5 passes multi-hospital TB and rejects positive-only domain shortcut
+            non_tb_active = [c for c in V24_REQUIRED_ACTIVE_CLASSES if c != "TB_ACT_INFILTRATE"]
+            def _mk(src: str, pid: str, sp: str, tb: int, extra: Sequence[str] = ()):
+                t = {lbl: LABEL_UNANNOTATED for lbl in PATHOLOGY_LABELS}
+                t["TB_ACT_INFILTRATE"] = tb
+                for c in extra:
+                    t[c] = LABEL_POSITIVE
+                return {"source": src, "patient_id": pid, "raw_path": f"{pid}.png", "split": sp, "targets": t}
+
+            recs_v25 = []
+            for i in range(6):
+                recs_v25.append(_mk("TBX11K", f"tbx_tb{i}", "val" if i == 0 else "train", 1, non_tb_active if i == 0 else ()))
+                recs_v25.append(_mk("TBX11K", f"tbx_s{i}", "val" if i == 0 else "train", 0))
+                recs_v25.append(_mk("VinDr_CXR", f"vd_tb{i}", "val" if i == 0 else "train", 1, non_tb_active))
+                recs_v25.append(_mk("VinDr_CXR", f"vd_neg{i}", "val" if i == 0 else "train", 0))
+            recs_v25.append(_mk("NIH_ChestXray14_Relabeled", "nih_0", "train", -9, ("AIR_HYPERINFLATION",)))
+            recs_v25.append(_mk("SIIM_ACR_Pneumothorax", "siim_0", "val", -9, ("CRIT_PNEUMOTHORAX",)))
+
+            s25 = validate_manifest_sanity_v2_5(
+                recs_v25,
+                dedup_report={"passed": True, "leaked_into_manifest": 0},
+                min_tbx_sick_non_tb=6,
+                min_train_pos_per_active_class=1,
+                min_val_pos_per_active_class=1,
+            )
+            self.assertTrue(s25["passed"])
+            self.assertEqual(set(s25["supervised_tb_hospitals"]), {"TBX11K", "VinDr_CXR"})
+
+            # Positive-only Belarus-like source MUST fail
+            with self.assertRaises(ValueError):
+                validate_manifest_sanity_v2_5(
+                    recs_v25 + [_mk("Belarus_TB", "bel_1", "train", 1)],
+                    min_tbx_sick_non_tb=6,
+                    min_train_pos_per_active_class=1,
+                    min_val_pos_per_active_class=1,
+                )
+
+            # Stratified split guarantees val TB+ for BOTH TBX11K and VinDr_CXR
+            pre_split = [dict(r, split="train") for r in recs_v25]
+            split_out = split_patients_70_15_15(pre_split, seed=42)
+            tbx_val_pos = sum(1 for r in split_out if r["source"] == "TBX11K" and r["split"] == "val" and r["targets"]["TB_ACT_INFILTRATE"] == 1)
+            vd_val_pos = sum(1 for r in split_out if r["source"] == "VinDr_CXR" and r["split"] == "val" and r["targets"]["TB_ACT_INFILTRATE"] == 1)
+            self.assertGreaterEqual(tbx_val_pos, 1)
+            self.assertGreaterEqual(vd_val_pos, 1)
+
+    def test_20_v2_5_anti_shortcut_border_trim_and_radiometric_augmentor(self) -> None:
+        """Verify deterministic safe border trim and v2.5 radiometric + JPEG/margin cutout augmentor."""
+        from spectra_lhi_v2.dicom_windowing_and_cr_restore import (
+            build_3ch_radiological_tensor,
+            trim_dark_borders_safe,
+        )
+
+        # Synthetic 100x100 CXR with 10px black borders on all 4 sides
+        img = np.zeros((100, 100), dtype=np.uint8)
+        img[10:90, 10:90] = 140
+        trimmed = trim_dark_borders_safe(img, dark_thresh=0.03, max_trim_frac=0.12, safety_margin_px=2)
+        trimmed2 = trim_dark_borders_safe(img, dark_thresh=0.03, max_trim_frac=0.12, safety_margin_px=2)
+        self.assertTrue(np.array_equal(trimmed, trimmed2))
+        self.assertLessEqual(trimmed.shape[0], 86)
+        self.assertGreaterEqual(trimmed.shape[0], 76)
+        self.assertLessEqual(trimmed.shape[1], 86)
+        self.assertGreaterEqual(trimmed.shape[1], 76)
+
+        ten = build_3ch_radiological_tensor(img.astype(np.float32), target_size=64, trim_dark_borders=True)
+        self.assertEqual(ten.shape, (3, 64, 64))
+        self.assertGreaterEqual(float(ten.min()), 0.0)
+        self.assertLessEqual(float(ten.max()), 1.0)
+
+        aug = RadiologyAugmentorV22.for_v2_5(seed=77)
+        self.assertEqual(aug.hflip_prob, 0.0)
+        self.assertGreater(aug.compression_prob, 0.0)
+        self.assertGreater(aug.cutout_prob, 0.0)
+        y_vec = np.zeros(len(PATHOLOGY_LABELS), dtype=np.int64)
+        chw = np.clip(np.random.default_rng(12).uniform(0.1, 0.9, size=(3, 64, 64)).astype(np.float32), 0.0, 1.0)
+        out_chw, _, _, _, flipped = aug(chw, y_vec)
+        self.assertFalse(flipped)
+        self.assertEqual(out_chw.shape, (3, 64, 64))
+        self.assertEqual(out_chw.dtype, np.float32)
+        self.assertGreaterEqual(float(out_chw.min()), 0.0)
+        self.assertLessEqual(float(out_chw.max()), 1.0)
+
+    def test_21_v2_5_composite_selection_ema_ms_dropout_llrd_and_logit_penalty(self) -> None:
+        """Verify worst-hospital composite selection, ModelEMA, 5x MS-Dropout + LLRD, IN22K fallback, and logit penalty."""
+        overfit_one_hosp = compute_composite_checkpoint_score(0.95, {"TBX11K": 0.99, "VinDr_CXR": 0.62}, mode="composite_v2_5")
+        balanced_hospitals = compute_composite_checkpoint_score(0.91, {"TBX11K": 0.91, "VinDr_CXR": 0.89}, mode="composite_v2_5")
+        self.assertGreater(balanced_hospitals, overfit_one_hosp)
+
+        m = SpectraLHIV22Net(backbone_name="convnext_tiny_in22k", pretrained=False, dropout=0.2, num_ms_dropout=5)
+        self.assertIn(m.backbone_backend, ("timm", "torchvision_fallback"))
+        groups = m.build_optimizer_param_groups(lr_head=1e-4, lr_backbone=1e-5, llrd=0.75)
+        lrs = sorted({round(float(g["lr"]), 8) for g in groups})
+        self.assertGreaterEqual(len(lrs), 4)  # head lr + multi-stage LLRD backbone lrs
+
+        m.train()
+        x = torch.randn(2, 3, 96, 96)
+        out = m(x)
+        self.assertEqual(out["pathology_logits"].shape, (2, len(PATHOLOGY_LABELS)))
+
+        ema = ModelEMA(m, decay=0.999)
+        ema.update(m)
+        self.assertEqual(ema.updates, 1)
+
+        crit = PerClassWeightedBCEAndFocalLoss(
+            tb_label_smoothing=0.04,
+            triage_label_smoothing=0.03,
+            logit_penalty_weight=1e-3,
+            logit_penalty_margin=2.5,
+        )
+        big_logits = torch.full((2, len(PATHOLOGY_LABELS)), 5.0)
+        t_batch = torch.full((2, len(PATHOLOGY_LABELS)), LABEL_UNANNOTATED, dtype=torch.int64)
+        t_batch[0, PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")] = 1
+        t_batch[1, PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")] = 0
+        sw = compute_tb_source_loss_weights([
+            {"source": "TBX11K", "targets": {"TB_ACT_INFILTRATE": 1}},
+            {"source": "TBX11K", "targets": {"TB_ACT_INFILTRATE": 1}},
+            {"source": "TBX11K", "targets": {"TB_ACT_INFILTRATE": 1}},
+            {"source": "TBX11K", "targets": {"TB_ACT_INFILTRATE": 1}},
+            {"source": "VinDr_CXR", "targets": {"TB_ACT_INFILTRATE": 1}},
+        ])
+        self.assertGreater(sw["VinDr_CXR"], sw["TBX11K"])
+        l_out = crit(
+            big_logits,
+            t_batch,
+            tb_source_weight=torch.tensor([sw["TBX11K"], sw["VinDr_CXR"]], dtype=torch.float32),
+        )
+        self.assertGreater(float(l_out["logit_penalty_loss"]), 0.0)
+
+    def test_22_v2_5_pneumo_normal_fp_guardrail_and_cross_hospital_calibration(self) -> None:
+        """Verify v2.5 banner_threshold_pneumo enforces normal_only_fp <= 0.5% and writes cross-hospital diagnostics."""
+        rng = np.random.default_rng(2028)
+        n = 400
+        n_cls = len(PATHOLOGY_LABELS)
+        val_logits = rng.normal(-2.5, 0.7, size=(n, n_cls))
+        val_targets = np.zeros((n, n_cls), dtype=np.int64)
+        tb_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
+        ptx_idx = PATHOLOGY_LABELS.index("CRIT_PNEUMOTHORAX")
+
+        # Assign TBX11K vs VinDr_CXR sources and PTX positives + normal PTX noise tail at ~3%
+        val_sources = np.array(["TBX11K" if i < 200 else "VinDr_CXR" for i in range(n)])
+        val_targets[:40, tb_idx] = 1
+        val_targets[200:240, tb_idx] = 1
+        val_logits[val_targets[:, tb_idx] == 1, tb_idx] = rng.normal(1.6, 0.6, size=80)
+
+        # Make normals (indices 60..180 and 260..380) have 2 PTX outliers around 0.06, rest < 0.03, and PTX+ around 0.25..0.90
+        ptx_pos_mask = np.zeros(n, dtype=bool)
+        ptx_pos_mask[40:60] = True
+        ptx_pos_mask[240:260] = True
+        val_targets[ptx_pos_mask, ptx_idx] = 1
+        val_logits[ptx_pos_mask, ptx_idx] = rng.normal(1.2, 0.7, size=40)
+        val_logits[~ptx_pos_mask, ptx_idx] = -3.8
+        # Inject 6 normal cases (~2.5%) at logit -2.7 (sigmoid ~0.063) that would trip a naive 4.3% threshold
+        val_logits[60:66, ptx_idx] = -2.7
+
+        with tempfile.TemporaryDirectory() as tmp:
+            art = Path(tmp) / "art"
+            cal = fit_per_class_platt_vs_isotonic(
+                val_logits,
+                val_targets,
+                output_dir=art,
+                val_sources=val_sources,
+                version="v2.5",
+            )
+            self.assertTrue((art / "calibration_report_v2.5.csv").is_file())
+            self.assertTrue((art / "cross_hospital_tb_diagnostics_v2.5.json").is_file())
+            th_yaml = art / "thresholds_v2.5.yaml"
+            th = select_locked_thresholds_v2_2(
+                cal["calibrated_probs"],
+                val_targets,
+                th_yaml,
+                version="v2.5",
+                val_logits=val_logits,
+                val_sources=val_sources,
+            )
+            sb = th["safety_banners"]
+            self.assertTrue(sb["normal_fp_guard_enforced"])
+            self.assertGreaterEqual(float(sb["banner_threshold_pneumo"]), 0.08)
+            self.assertLessEqual(float(sb["val_normal_only_fp_rate"]), 0.005)
+            self.assertIn("TBX11K", th["cross_hospital_tb_transfer"])
+            self.assertIn("VinDr_CXR", th["cross_hospital_tb_transfer"])
+
+    def test_23_v2_5_bootstrap_95ci_and_colab_notebook_audit(self) -> None:
+        """Verify stratified 1000-iter bootstrap 95% CIs and SPECTRA_v2_5_Train_Colab_Pro.ipynb invariants."""
+        y = np.array([1] * 60 + [0] * 60, dtype=np.int64)
+        p = np.concatenate([np.linspace(0.45, 0.98, 60), np.linspace(0.02, 0.55, 60)])
+        ci = compute_stratified_bootstrap_ci(y, p, thr=0.50, n_boot=200, seed=42)
+        self.assertEqual(ci["n_boot"], 200)
+        for k in ("auroc", "sensitivity", "specificity", "ppv", "npv", "ece10"):
+            lo, hi = ci[k]
+            self.assertGreaterEqual(lo, 0.0)
+            self.assertLessEqual(hi, 1.0)
+            self.assertLessEqual(lo, hi)
+
+        nb_path = V2_2_DIR / "SPECTRA_v2_5_Train_Colab_Pro.ipynb"
+        self.assertTrue(nb_path.is_file())
+        nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
+        self.assertNotIn("tawsifurrahman/tuberculosis-tb-chest-xray-dataset", nb_text)
+        self.assertNotIn("frapa/tbcnn", nb_text)
+        self.assertIn("MyDrive/SPECTRA_v2_5", nb_text)
+        self.assertIn("v2.5-training", nb_text)
+        self.assertIn("tuktuai/vindr-physionet-annotations", nb_text)
+        self.assertIn("vbookshelf/da-and-db-tb-chest-x-ray-datasets", nb_text)
+        self.assertIn("convnext_tiny_in22k", nb_text)
+        self.assertIn("use_ema=True", nb_text)
+        self.assertIn("composite_v2_5", nb_text)
+        self.assertIn("validate_manifest_sanity_v2_5", nb_text)
 
 
 if __name__ == "__main__":

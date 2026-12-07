@@ -66,6 +66,10 @@ V24_NON_TB_SOURCES = frozenset(
     {"vindr_cxr", "nih_chestxray14_relabeled", "siim_acr_pneumothorax"}
 )
 
+V25_STRICT_NON_TB_SOURCES = frozenset(
+    {"nih_chestxray14_relabeled", "siim_acr_pneumothorax"}
+)
+
 
 def _empty_targets(default_val: int = LABEL_UNANNOTATED) -> Dict[str, int]:
     return {lbl: int(default_val) for lbl in ALL_LABELS}
@@ -441,27 +445,165 @@ def collect_siim_acr_pneumothorax_v2_2(
     return records
 
 
-def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dict[str, Any]]:
-    """Collect VinDr-CXR radiologist consensus + bounding-box records while masking `TB_ACT_INFILTRATE = -9`."""
-    if not vindr_csv.exists() or not image_dir.exists():
-        return []
-    df = pd.read_csv(vindr_csv)
-    cols_low = {str(c).strip().lower() for c in df.columns}
-    if "class_name" not in cols_low or "image_id" not in cols_low:
+def _parse_vindr_global_labels_csv(
+    global_labels_csv: Path,
+    tb_min_consensus_votes: int = 2,
+    allow_preaggregated_global_tb: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Parse VinDr-CXR PhysioNet global disease labels (`image_labels_train.csv` / `image_labels_test.csv`)."""
+    df = pd.read_csv(global_labels_csv)
+    col_lookup = {str(c).strip().lower(): str(c) for c in df.columns}
+    if "image_id" not in col_lookup or "tuberculosis" not in col_lookup:
         raise ValueError(
-            f"VinDr CSV {vindr_csv.name} missing required 'class_name'/'image_id' columns "
-            f"(got {sorted(cols_low)}); refuse to load train_meta.csv."
+            f"VinDr global labels CSV {global_labels_csv.name} missing 'image_id'/'Tuberculosis' "
+            f"(got {list(df.columns)})"
         )
-    meta_width_map: Dict[str, float] = {}
-    meta_csv_p = vindr_csv.parent / "train_meta.csv"
-    if meta_csv_p.exists():
-        mdf = pd.read_csv(meta_csv_p)
-        for _, mrow in mdf.iterrows():
-            miid = str(mrow.get("image_id") or "")
-            dim1 = mrow.get("dim1")
-            if miid and dim1 is not None and not pd.isna(dim1):
-                meta_width_map[miid] = float(dim1)
+    iid_col = col_lookup["image_id"]
+    tb_col = col_lookup["tuberculosis"]
+    rad_col = col_lookup.get("rad_id")
 
+    global_map_cols: Dict[str, str] = {}
+    for raw_low, orig_col in col_lookup.items():
+        if raw_low in {"lung tumor", "mass"}:
+            global_map_cols[orig_col] = "CA_MASS"
+        elif raw_low in {"nodule/mass", "spn"}:
+            global_map_cols[orig_col] = "CA_SPN_NODULE"
+        elif raw_low == "pneumothorax":
+            global_map_cols[orig_col] = "CRIT_PNEUMOTHORAX"
+        elif raw_low == "consolidation":
+            global_map_cols[orig_col] = "TB_ACT_CONSOLIDATION"
+        elif raw_low == "pulmonary fibrosis":
+            global_map_cols[orig_col] = "TB_INACT_FIBROSIS"
+        elif raw_low == "cardiomegaly":
+            global_map_cols[orig_col] = "CARDIO_CARDIOMEGALY"
+        elif raw_low == "ild":
+            global_map_cols[orig_col] = "ILD_RETICULAR"
+        elif raw_low == "calcification":
+            global_map_cols[orig_col] = "TB_INACT_CALCIFICATION"
+        elif raw_low in {"copd", "emphysema"}:
+            global_map_cols[orig_col] = "AIR_HYPERINFLATION"
+
+    ignore_cols = {iid_col, tb_col}
+    if rad_col:
+        ignore_cols.add(rad_col)
+    if "no finding" in col_lookup:
+        ignore_cols.add(col_lookup["no finding"])
+    non_tb_disease_cols = [str(c) for c in df.columns if str(c) not in ignore_cols]
+
+    def _cell_pos(v: Any) -> bool:
+        if v is None or pd.isna(v):
+            return False
+        try:
+            return float(v) > 0.0
+        except (TypeError, ValueError):
+            return str(v).strip().lower() in ("1", "true", "yes")
+
+    grouped_rows: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for _, row in df.iterrows():
+        iid = str(row.get(iid_col) or "").strip()
+        if iid:
+            grouped_rows[iid].append(dict(row))
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for iid, rows in grouped_rows.items():
+        n_readers = len({str(r.get(rad_col)).strip() for r in rows if rad_col and not pd.isna(r.get(rad_col))}) if rad_col else len(rows)
+        if n_readers <= 0:
+            n_readers = len(rows)
+        tb_votes = sum(1 for r in rows if _cell_pos(r.get(tb_col)))
+        is_multi_reader = bool(rad_col is not None and len(rows) >= 2 and n_readers >= 2)
+
+        disease_votes: Counter[str] = Counter()
+        any_non_tb_disease = False
+        for r in rows:
+            for dcol in non_tb_disease_cols:
+                if _cell_pos(r.get(dcol)):
+                    any_non_tb_disease = True
+                    if dcol in global_map_cols:
+                        disease_votes[global_map_cols[dcol]] += 1
+
+        if is_multi_reader:
+            if tb_votes >= int(tb_min_consensus_votes):
+                tb_label = LABEL_POSITIVE
+            elif tb_votes == 0:
+                tb_label = LABEL_NEGATIVE
+            else:
+                tb_label = LABEL_UNANNOTATED
+            prov = f"vindr_multi_rad_{tb_votes}of{n_readers}"
+        else:
+            if allow_preaggregated_global_tb:
+                tb_label = LABEL_POSITIVE if tb_votes >= 1 else LABEL_NEGATIVE
+                prov = "vindr_consensus_panel"
+            else:
+                tb_label = LABEL_UNANNOTATED
+                prov = "vindr_preagg_masked"
+
+        mapped_pos = [
+            v_lbl
+            for v_lbl, cnt in disease_votes.items()
+            if (cnt >= int(tb_min_consensus_votes) if is_multi_reader else cnt >= 1)
+        ]
+        out[iid] = {
+            "tb_label": tb_label,
+            "tb_votes": int(tb_votes),
+            "n_readers": int(n_readers),
+            "is_multi_reader": is_multi_reader,
+            "any_non_tb_disease": bool(any_non_tb_disease),
+            "mapped_pos": mapped_pos,
+            "provenance": prov,
+        }
+    return out
+
+
+def collect_vindr_cxr_records_v2_2(
+    vindr_csv: Optional[Path],
+    image_dir: Path,
+    global_labels_csv: Optional[Path] = None,
+    tb_min_consensus_votes: int = 2,
+    allow_preaggregated_global_tb: bool = False,
+) -> List[Dict[str, Any]]:
+    """Collect VinDr-CXR box & optional PhysioNet global 3-radiologist consensus TB records.
+
+    When `global_labels_csv` is None (legacy v2.4 behavior), `TB_ACT_INFILTRATE` stays `-9`.
+    When `global_labels_csv` is supplied, multi-reader `Tuberculosis` votes map deterministically:
+    `>= tb_min_consensus_votes` (default `2/3`) -> `1`, unanimous `0/3` -> `0`, ambiguous `1/3` -> `-9`.
+    """
+    if not image_dir.exists():
+        return []
+    global_meta: Dict[str, Dict[str, Any]] = {}
+    if global_labels_csv is not None and Path(global_labels_csv).is_file():
+        global_meta = _parse_vindr_global_labels_csv(
+            Path(global_labels_csv),
+            tb_min_consensus_votes=tb_min_consensus_votes,
+            allow_preaggregated_global_tb=allow_preaggregated_global_tb,
+        )
+
+    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    meta_width_map: Dict[str, float] = {}
+    if vindr_csv is not None and Path(vindr_csv).exists():
+        df = pd.read_csv(vindr_csv)
+        cols_low = {str(c).strip().lower() for c in df.columns}
+        if "class_name" not in cols_low or "image_id" not in cols_low:
+            raise ValueError(
+                f"VinDr CSV {Path(vindr_csv).name} missing required 'class_name'/'image_id' columns "
+                f"(got {sorted(cols_low)}); refuse to load train_meta.csv."
+            )
+        meta_csv_p = Path(vindr_csv).parent / "train_meta.csv"
+        if meta_csv_p.exists():
+            mdf = pd.read_csv(meta_csv_p)
+            for _, mrow in mdf.iterrows():
+                miid = str(mrow.get("image_id") or "")
+                dim1 = mrow.get("dim1")
+                if miid and dim1 is not None and not pd.isna(dim1):
+                    meta_width_map[miid] = float(dim1)
+
+        for _, row in df.iterrows():
+            iid = str(row.get("image_id") or "")
+            if iid:
+                grouped[iid].append(dict(row))
+    elif not global_meta:
+        return []
+
+    all_iids = sorted(set(grouped.keys()) | set(global_meta.keys()))
     vindr_map = {
         "nodule/mass": "CA_SPN_NODULE",
         "spn": "CA_SPN_NODULE",
@@ -488,16 +630,12 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
         "PLEURA_EFFUSION_RIGHT",
         "PLEURA_EFFUSION_LEFT",
     ]
-    grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for _, row in df.iterrows():
-        iid = str(row.get("image_id") or "")
-        if iid:
-            grouped[iid].append(dict(row))
 
     records: List[Dict[str, Any]] = []
-    for iid, rows in sorted(grouped.items()):
+    for iid in all_iids:
+        rows = grouped.get(iid) or []
         p = None
-        for base_dir in (image_dir, image_dir / "train"):
+        for base_dir in (image_dir, image_dir / "train", image_dir / "test"):
             if not base_dir.exists():
                 continue
             for ext in (".png", ".jpg", ".jpeg", ".dcm"):
@@ -509,14 +647,17 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
                 break
         if p is None:
             continue
+
         targets = _empty_targets(LABEL_UNANNOTATED)
         for c in covered:
             targets[c] = LABEL_NEGATIVE
         boxes: List[Dict[str, Any]] = []
+        has_box_disease = False
         for r in rows:
             cname = str(r.get("class_name") or "").strip().lower()
             w_img = float(r.get("img_width") or r.get("width") or meta_width_map.get(iid) or 1024.0)
             if cname == "pleural effusion":
+                has_box_disease = True
                 xmin = float(r.get("x_min") or 0.0)
                 xmax = float(r.get("x_max") or xmin)
                 cx = 0.5 * (xmin + xmax) / max(w_img, 1.0)
@@ -524,14 +665,31 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
                 targets[side] = LABEL_POSITIVE
                 boxes.append({"label": side, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
             elif cname in vindr_map and vindr_map[cname] != "__NO_FINDING__":
+                has_box_disease = True
                 v_lbl = vindr_map[cname]
                 targets[v_lbl] = LABEL_POSITIVE
                 if r.get("x_min") is not None and not pd.isna(r.get("x_min")):
                     boxes.append({"label": v_lbl, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
+            elif cname and cname != "no finding":
+                has_box_disease = True
 
-        # Kaggle VinDr train.csv lacks an active-TB ground-truth class; keep TB_ACT_INFILTRATE strictly unannotated (-9)
-        targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
-        pid = str(rows[0].get("patient_id") or f"vindr_{iid}")
+        g_info = global_meta.get(iid)
+        if g_info is not None:
+            targets["TB_ACT_INFILTRATE"] = int(g_info["tb_label"])
+            for g_lbl in g_info["mapped_pos"]:
+                targets[g_lbl] = LABEL_POSITIVE
+            tb_prov = str(g_info["provenance"])
+            any_non_tb = bool(g_info["any_non_tb_disease"] or has_box_disease)
+        else:
+            targets["TB_ACT_INFILTRATE"] = LABEL_UNANNOTATED
+            tb_prov = "box_only_tb_masked"
+            any_non_tb = bool(has_box_disease)
+
+        is_hn = bool(
+            int(targets["TB_ACT_INFILTRATE"]) == LABEL_NEGATIVE
+            and (compute_is_ptb_hard_negative(targets) or any_non_tb)
+        )
+        pid = str((rows[0].get("patient_id") if rows else None) or f"vindr_{iid}")
         records.append(
             {
                 "raw_path": p,
@@ -540,13 +698,75 @@ def collect_vindr_cxr_records_v2_2(vindr_csv: Path, image_dir: Path) -> List[Dic
                 "patient_id": pid,
                 "view_position": "PA",
                 "targets": targets,
-                "is_ptb_hard_negative": compute_is_ptb_hard_negative(targets),
+                "is_ptb_hard_negative": is_hn,
                 "has_chest_tube": False,
                 "label_source": "single",
+                "tb_consensus_provenance": tb_prov,
                 "chexpert_uncertainty_policy": "n/a",
                 "bboxes": boxes,
             }
         )
+    return records
+
+
+def collect_india_dadb_records_v2_5(dadb_dir: Path) -> List[Dict[str, Any]]:
+    """Collect balanced NITRD India DA & DB TB vs Normal CXRs (`vbookshelf/da-and-db-tb-chest-x-ray-datasets`).
+
+    Filename convention: `da_test_px*.jpg` / `db_*_pd*.dcm` -> `TB_ACT_INFILTRATE=1`;
+    `da_test_nx*.jpg` / `db_*_nd*.dcm` -> `TB_ACT_INFILTRATE=0`. All non-TB heads stay `-9`.
+    """
+    if not dadb_dir.exists():
+        return []
+    pydicom_ok = True
+    try:
+        import pydicom  # noqa: F401
+    except ImportError:
+        pydicom_ok = False
+
+    records: List[Dict[str, Any]] = []
+    skipped_dcm = 0
+    for p in sorted(dadb_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        if ext not in SUPPORTED_IMAGE_EXTS:
+            continue
+        if ext == ".dcm" and not pydicom_ok:
+            skipped_dcm += 1
+            continue
+        stem_low = p.stem.lower()
+        if re.search(r"_(?:p[xd]?\d+|pos\d*)$", stem_low) or "_p" in stem_low.split("_")[-1:]:
+            tb_val = LABEL_POSITIVE
+        elif re.search(r"_(?:n[xd]?\d+|neg\d*)$", stem_low) or "_n" in stem_low.split("_")[-1:]:
+            tb_val = LABEL_NEGATIVE
+        elif re.search(r"_(?:px|pd)\d+", stem_low):
+            tb_val = LABEL_POSITIVE
+        elif re.search(r"_(?:nx|nd)\d+", stem_low):
+            tb_val = LABEL_NEGATIVE
+        else:
+            continue
+
+        targets = _empty_targets(LABEL_UNANNOTATED)
+        targets["TB_ACT_INFILTRATE"] = tb_val
+        sub = "da" if "da" in stem_low else ("db" if "db" in stem_low else p.parent.name.lower())
+        records.append(
+            {
+                "raw_path": p,
+                "raw_filename": p.name,
+                "source": "India_NITRD_DADB",
+                "patient_id": f"india_{sub}_{stem_low}",
+                "view_position": "PA",
+                "targets": targets,
+                "is_ptb_hard_negative": False,
+                "has_chest_tube": False,
+                "label_source": "single",
+                "tb_consensus_provenance": f"india_nitrd_{sub}",
+                "chexpert_uncertainty_policy": "n/a",
+                "bboxes": [],
+            }
+        )
+    if skipped_dcm > 0:
+        print(f"[WARN] Skipped {skipped_dcm} DICOM files in {dadb_dir} because pydicom is not installed.")
     return records
 
 
@@ -841,17 +1061,30 @@ def split_patients_70_15_15(
     strata_patients: Dict[str, List[str]] = defaultdict(list)
     for pkey, recs in sorted(patient_groups.items()):
         pos_labels = set()
+        tb_states = set()
+        any_hard_neg = False
         for r in recs:
             t = r.get("targets") or {}
+            tb_states.add(int(t.get("TB_ACT_INFILTRATE", LABEL_UNANNOTATED)))
+            if bool(r.get("is_ptb_hard_negative", False)):
+                any_hard_neg = True
             for lbl in PATHOLOGY_LABELS:
                 if int(t.get(lbl, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
                     pos_labels.add(lbl)
-        if pos_labels:
-            rarest_lbl = min(pos_labels, key=lambda l: (cls_counts[l], l))
+        if LABEL_POSITIVE in tb_states:
+            # Ensure >= 15% of each hospital source's TB_ACT_INFILTRATE+ patients land in val
+            stratum_lbl = "TB_ACT_INFILTRATE"
+        elif LABEL_NEGATIVE in tb_states and any_hard_neg:
+            # Ensure >= 15% of each hospital source's non-TB sick hard-negative patients land in val
+            stratum_lbl = "TB_HARD_NEG"
+        elif pos_labels:
+            stratum_lbl = min(pos_labels, key=lambda l: (cls_counts[l], l))
+        elif LABEL_NEGATIVE in tb_states:
+            stratum_lbl = "TB_HEALTHY_NEG"
         else:
-            rarest_lbl = "NEGATIVE_ONLY"
+            stratum_lbl = "NEGATIVE_ONLY"
         src = str(recs[0].get("source", "src"))
-        strata_patients[f"{src}|{rarest_lbl}"].append(pkey)
+        strata_patients[f"{src}|{stratum_lbl}"].append(pkey)
 
     patient_to_split: Dict[str, str] = {}
     for _, pkeys in sorted(strata_patients.items()):
@@ -1139,6 +1372,176 @@ def validate_manifest_sanity_v2_4(
     }
 
 
+def validate_manifest_sanity_v2_5(
+    records: Sequence[Mapping[str, Any]],
+    dedup_report: Optional[Mapping[str, Any]] = None,
+    *,
+    min_tbx_sick_non_tb: int = 2000,
+    min_tb_hospitals: int = 2,
+    required_tb_hospitals: Sequence[str] = ("TBX11K", "VinDr_CXR"),
+    min_val_tb_pos_frac_per_hospital: float = 0.12,
+    allow_rahman_tb: bool = False,
+    required_active_classes: Sequence[str] = V24_REQUIRED_ACTIVE_CLASSES,
+    min_train_pos_per_active_class: int = 20,
+    min_val_pos_per_active_class: int = 5,
+    require_split_check: bool = True,
+) -> Dict[str, Any]:
+    """Fail-fast v2.5 multi-hospital sanity gate enforcing balanced cross-hospital TB+ & hard-neg supervision."""
+    if dedup_report is not None:
+        leaked = int(dedup_report.get("leaked_into_manifest", -1))
+        if not bool(dedup_report.get("passed")) or leaked != 0:
+            raise ValueError(
+                f"Sanity gate v2.5 failed: Tier-1 exclusion vault check failed "
+                f"(passed={dedup_report.get('passed')}, leaked_into_manifest={leaked})."
+            )
+
+    strict_non_tb_violations: List[str] = []
+    rahman_count = 0
+    tbx_sick_non_tb = 0
+    tbx_hs_violations = 0
+    train_pos: Counter[str] = Counter()
+    val_pos: Counter[str] = Counter()
+    tb_by_source: Dict[str, Dict[str, Counter[str]]] = defaultdict(
+        lambda: {"train": Counter(), "val": Counter(), "internal_test": Counter(), "all": Counter()}
+    )
+
+    for rec in records:
+        src = str(rec.get("source") or "UNKNOWN").strip()
+        src_low = src.lower()
+        targets = rec.get("targets") or {}
+        tb_val = int(targets.get("TB_ACT_INFILTRATE", LABEL_UNANNOTATED))
+        split = str(rec.get("split") or "train").strip().lower()
+        if split not in ("train", "val", "internal_test"):
+            split = "train"
+
+        if src_low == "rahman_tb_multihospital":
+            rahman_count += 1
+        if src_low in V25_STRICT_NON_TB_SOURCES and tb_val in (LABEL_NEGATIVE, LABEL_POSITIVE):
+            strict_non_tb_violations.append(f"{src}:{rec.get('patient_id')}:{tb_val}")
+
+        if src_low == "tbx11k":
+            pid_low = str(rec.get("patient_id") or "").strip().lower()
+            stem_low = Path(str(rec.get("raw_path") or rec.get("raw_filename") or "")).stem.lower()
+            is_h = pid_low.startswith("tbx_h") or bool(re.match(r"^h(?:[_-]|\d)", stem_low))
+            is_s = pid_low.startswith("tbx_s") or bool(re.match(r"^s(?:[_-]|\d)", stem_low))
+            if (is_h or is_s) and tb_val == LABEL_POSITIVE:
+                tbx_hs_violations += 1
+                raise ValueError(
+                    f"Sanity gate v2.5 failed: TBX11K healthy/sick record leaked TB_ACT_INFILTRATE=1 "
+                    f"(patient_id={rec.get('patient_id')})"
+                )
+            if tb_val == LABEL_NEGATIVE and is_s:
+                tbx_sick_non_tb += 1
+
+        if tb_val == LABEL_POSITIVE:
+            bucket_key = "pos"
+        elif tb_val == LABEL_NEGATIVE:
+            bucket_key = "neg_hard" if bool(rec.get("is_ptb_hard_negative", False)) else "neg_healthy"
+        else:
+            bucket_key = "masked"
+        tb_by_source[src][split][bucket_key] += 1
+        tb_by_source[src]["all"][bucket_key] += 1
+
+        if split in ("train", "val"):
+            cls_bucket = train_pos if split == "train" else val_pos
+            for cls_name in required_active_classes:
+                if int(targets.get(cls_name, LABEL_UNANNOTATED)) == LABEL_POSITIVE:
+                    cls_bucket[cls_name] += 1
+
+    if not allow_rahman_tb and rahman_count > 0:
+        raise ValueError(f"Sanity gate v2.5 failed: found {rahman_count} Rahman_TB_MultiHospital records.")
+    if strict_non_tb_violations:
+        raise ValueError(
+            f"Sanity gate v2.5 failed: {len(strict_non_tb_violations)} NIH14/SIIM records injected TB_ACT_INFILTRATE in (0, 1)."
+        )
+    if tbx_sick_non_tb < int(min_tbx_sick_non_tb):
+        raise ValueError(
+            f"Sanity gate v2.5 failed: TBX11K sick non-TB (s*) count {tbx_sick_non_tb} < required {min_tbx_sick_non_tb}."
+        )
+
+    # Check every TB-supervised hospital has BOTH positives and negatives (reject single-class TB shortcut!)
+    supervised_tb_hospitals: List[str] = []
+    source_tb_summary: Dict[str, Dict[str, Any]] = {}
+    for src, sp_map in sorted(tb_by_source.items()):
+        tot_pos = int(sp_map["all"]["pos"])
+        tot_neg = int(sp_map["all"]["neg_hard"]) + int(sp_map["all"]["neg_healthy"])
+        tr_pos = int(sp_map["train"]["pos"])
+        va_pos = int(sp_map["val"]["pos"])
+        tr_neg = int(sp_map["train"]["neg_hard"]) + int(sp_map["train"]["neg_healthy"])
+        va_neg = int(sp_map["val"]["neg_hard"]) + int(sp_map["val"]["neg_healthy"])
+        val_pos_share = (va_pos / float(max(1, tot_pos))) if tot_pos > 0 else 0.0
+
+        source_tb_summary[src] = {
+            "total_pos": tot_pos,
+            "total_neg_hard": int(sp_map["all"]["neg_hard"]),
+            "total_neg_healthy": int(sp_map["all"]["neg_healthy"]),
+            "total_masked": int(sp_map["all"]["masked"]),
+            "train": dict(sp_map["train"]),
+            "val": dict(sp_map["val"]),
+            "internal_test": dict(sp_map["internal_test"]),
+            "val_pos_share": round(val_pos_share, 4),
+        }
+        if tot_pos > 0:
+            if tot_neg == 0:
+                raise ValueError(
+                    f"Sanity gate v2.5 failed: source '{src}' is positive-only TB ({tot_pos} pos, 0 neg), "
+                    f"which creates a fatal P(TB=1|domain)=1.0 scanner shortcut!"
+                )
+            if require_split_check:
+                if tr_pos == 0 or va_pos == 0 or tr_neg == 0 or va_neg == 0:
+                    raise ValueError(
+                        f"Sanity gate v2.5 failed: source '{src}' missing TB pos/neg coverage across train & val "
+                        f"(train={tr_pos}+/{tr_neg}-, val={va_pos}+/{va_neg}-)."
+                    )
+                if val_pos_share < float(min_val_tb_pos_frac_per_hospital):
+                    raise ValueError(
+                        f"Sanity gate v2.5 failed: source '{src}' val TB+ share {val_pos_share:.3f} "
+                        f"< {min_val_tb_pos_frac_per_hospital:.2f}."
+                    )
+            supervised_tb_hospitals.append(src)
+
+    if len(supervised_tb_hospitals) < int(min_tb_hospitals):
+        raise ValueError(
+            f"Sanity gate v2.5 failed: only {len(supervised_tb_hospitals)} TB-supervised hospital source(s) "
+            f"{supervised_tb_hospitals} < required {min_tb_hospitals}."
+        )
+    missing_req_hospitals = [h for h in required_tb_hospitals if h not in supervised_tb_hospitals]
+    if missing_req_hospitals:
+        raise ValueError(
+            f"Sanity gate v2.5 failed: required multi-hospital TB sources missing TB+ & TB- supervision: "
+            f"{missing_req_hospitals} (found={supervised_tb_hospitals})."
+        )
+
+    if require_split_check:
+        failing_classes: List[str] = []
+        for cls_name in required_active_classes:
+            tr_n = int(train_pos.get(cls_name, 0))
+            va_n = int(val_pos.get(cls_name, 0))
+            if tr_n < int(min_train_pos_per_active_class) or va_n < int(min_val_pos_per_active_class):
+                failing_classes.append(
+                    f"{cls_name}(train={tr_n}<{min_train_pos_per_active_class} or val={va_n}<{min_val_pos_per_active_class})"
+                )
+        if failing_classes:
+            raise ValueError(
+                "Sanity gate v2.5 failed: insufficient positives in active pathology classes -> "
+                + ", ".join(failing_classes)
+            )
+
+    return {
+        "version": "v2.5",
+        "supervised_tb_hospitals": supervised_tb_hospitals,
+        "source_tb_summary": source_tb_summary,
+        "tbx_sick_non_tb": tbx_sick_non_tb,
+        "tbx_hs_positive_violations": tbx_hs_violations,
+        "strict_non_tb_source_infiltrate_violations": len(strict_non_tb_violations),
+        "rahman_tb_count": rahman_count,
+        "active_class_train_positives": {c: int(train_pos.get(c, 0)) for c in required_active_classes},
+        "active_class_val_positives": {c: int(val_pos.get(c, 0)) for c in required_active_classes},
+        "leaked_into_manifest": int(dedup_report.get("leaked_into_manifest", 0)) if dedup_report is not None else 0,
+        "passed": True,
+    }
+
+
 def build_dataset_v2_2(
     raw_records: Sequence[Dict[str, Any]],
     output_dir: Path,
@@ -1149,24 +1552,31 @@ def build_dataset_v2_2(
     sanity_mode: str = "v2_3",
 ) -> Dict[str, Any]:
     """Run full dedup + sanity gate + patient-level 70/15/15 split + manifest CSV/JSONL + double-read package export."""
-    if sanity_mode not in ("v2_3", "v2_4"):
+    if sanity_mode not in ("v2_3", "v2_4", "v2_5"):
         raise ValueError(f"Unsupported sanity_mode: {sanity_mode}")
     output_dir.mkdir(parents=True, exist_ok=True)
     clean_records, dedup_report = filter_and_deduplicate_records(raw_records, vault=vault)
     if not dedup_report["passed"]:
         raise RuntimeError(f"Tier-1 / Holdout leakage detected! {dedup_report}")
 
+    sanity_v24: Optional[Dict[str, Any]] = None
+    sanity_v25: Optional[Dict[str, Any]] = None
     if sanity_mode == "v2_3":
         sanity_report = validate_manifest_sanity_v2_3(clean_records)
         dedup_report["manifest_sanity_v2_3"] = sanity_report
         split_records = split_patients_70_15_15(clean_records, seed=seed)
-        sanity_v24: Optional[Dict[str, Any]] = None
-    else:
+    elif sanity_mode == "v2_4":
         split_records = split_patients_70_15_15(clean_records, seed=seed)
         sanity_v24 = validate_manifest_sanity_v2_4(split_records, dedup_report=dedup_report)
         sanity_report = sanity_v24
         dedup_report["version"] = "v2.4"
         dedup_report["manifest_sanity_v2_4"] = sanity_v24
+    else:
+        split_records = split_patients_70_15_15(clean_records, seed=seed)
+        sanity_v25 = validate_manifest_sanity_v2_5(split_records, dedup_report=dedup_report)
+        sanity_report = sanity_v25
+        dedup_report["version"] = "v2.5"
+        dedup_report["manifest_sanity_v2_5"] = sanity_v25
 
     train_only = [r for r in split_records if r["split"] == "train"]
     train_oversampled, oversample_summary = compute_train_oversampling_factors(
@@ -1235,6 +1645,7 @@ def build_dataset_v2_2(
                 "is_ptb_hard_negative": bool(rec.get("is_ptb_hard_negative", False)),
                 "has_chest_tube": bool(rec.get("has_chest_tube", False)),
                 "chexpert_uncertainty_policy": rec.get("chexpert_uncertainty_policy", "n/a"),
+                "tb_consensus_provenance": rec.get("tb_consensus_provenance", "source_native"),
                 "view_position": rec.get("view_position", "PA"),
                 "train_repeat_factor": int(train_rep_map.get(rec["image_id"], 1)),
             }
@@ -1278,7 +1689,7 @@ def build_dataset_v2_2(
         dr_writer.writerows(double_read_rows)
 
     split_counts = Counter(r["split"] for r in split_records)
-    version_str = "v2.4" if sanity_mode == "v2_4" else "v2.3"
+    version_str = "v2.5" if sanity_mode == "v2_5" else ("v2.4" if sanity_mode == "v2_4" else "v2.3")
     dr_summary = {
         "version": version_str,
         "total_clean_images": len(split_records),
@@ -1288,12 +1699,18 @@ def build_dataset_v2_2(
         "oversampling_summary": oversample_summary,
         "chexpert_uncertainty_policy_doc": CHEXPERT_UNCERTAINTY_POLICIES["multi_domain"],
     }
-    if sanity_v24 is not None:
+    if sanity_v25 is not None:
+        dr_summary["manifest_sanity_v2_5"] = sanity_v25
+    elif sanity_v24 is not None:
         dr_summary["manifest_sanity_v2_4"] = sanity_v24
     else:
         dr_summary["manifest_sanity_v2_3"] = sanity_report
     double_read_json.write_text(json.dumps(dr_summary, indent=2), encoding="utf-8")
     dedup_path.write_text(json.dumps(dedup_report, indent=2), encoding="utf-8")
+    if sanity_mode == "v2_5":
+        import shutil
+        shutil.copy2(csv_path, output_dir / "dataset_manifest_v2.5.csv")
+        shutil.copy2(dedup_path, output_dir / "dedup_verification_report_v2.5.json")
 
     return {
         "manifest_csv": str(csv_path),
@@ -1302,14 +1719,15 @@ def build_dataset_v2_2(
         "double_read_csv": str(double_read_csv),
         "double_read_json": str(double_read_json),
         "dedup_report": dedup_report,
-        "manifest_sanity_v2_3": None if sanity_v24 is not None else sanity_report,
+        "manifest_sanity_v2_3": None if (sanity_v24 is not None or sanity_v25 is not None) else sanity_report,
         "manifest_sanity_v2_4": sanity_v24,
+        "manifest_sanity_v2_5": sanity_v25,
         "summary": dr_summary,
     }
 
 
 def _cli() -> None:
-    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.4 manifest & dedup report")
+    parser = argparse.ArgumentParser(description="Build leak-free SPECTRA-LHI v2.4 / v2.5 manifest & dedup report")
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--shenzhen-dir", type=Path, default=None)
     parser.add_argument("--montgomery-dir", type=Path, default=None)
@@ -1322,6 +1740,11 @@ def _cli() -> None:
     parser.add_argument("--siim-csv", type=Path, nargs="+", default=None)
     parser.add_argument("--vindr-csv", type=Path, default=None)
     parser.add_argument("--vindr-dir", type=Path, default=None)
+    parser.add_argument("--vindr-global-csv", type=Path, default=None)
+    parser.add_argument("--vindr-test-csv", type=Path, default=None)
+    parser.add_argument("--vindr-test-dir", type=Path, default=None)
+    parser.add_argument("--vindr-test-global-csv", type=Path, default=None)
+    parser.add_argument("--india-dadb-dir", type=Path, default=None)
     parser.add_argument("--node21-csv", type=Path, default=None)
     parser.add_argument("--node21-dir", type=Path, default=None)
     parser.add_argument("--nih-meta", type=Path, default=None)
@@ -1332,11 +1755,15 @@ def _cli() -> None:
     parser.add_argument("--chexpert-policy", type=str, default="multi_domain")
     parser.add_argument("--allow-nih-pneumothorax", action="store_true")
     parser.add_argument("--materialise-512", action="store_true")
-    parser.add_argument("--sanity-mode", type=str, default="v2_4", choices=["v2_3", "v2_4"])
+    parser.add_argument("--sanity-mode", type=str, default="v2_4", choices=["v2_3", "v2_4", "v2_5"])
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    vault = Tier1AndHoldoutExclusionVault()
+    vault = (
+        Tier1AndHoldoutExclusionVault.for_v2_5()
+        if args.sanity_mode == "v2_5"
+        else Tier1AndHoldoutExclusionVault()
+    )
     if args.shenzhen_dir:
         vault.add_directory(args.shenzhen_dir, tier="tier1_shenzhen_montgomery")
     if args.montgomery_dir:
@@ -1353,8 +1780,25 @@ def _cli() -> None:
         raw.extend(collect_rahman_tb_records_v2_3(args.rahman_tb_dir))
     if args.siim_dir:
         raw.extend(collect_siim_acr_pneumothorax_v2_2(args.siim_dir, args.siim_csv))
-    if args.vindr_csv and args.vindr_dir:
-        raw.extend(collect_vindr_cxr_records_v2_2(args.vindr_csv, args.vindr_dir))
+    if args.vindr_dir and (args.vindr_csv or args.vindr_global_csv):
+        raw.extend(
+            collect_vindr_cxr_records_v2_2(
+                args.vindr_csv,
+                args.vindr_dir,
+                global_labels_csv=args.vindr_global_csv,
+            )
+        )
+    if args.vindr_test_dir and (args.vindr_test_csv or args.vindr_test_global_csv):
+        raw.extend(
+            collect_vindr_cxr_records_v2_2(
+                args.vindr_test_csv,
+                args.vindr_test_dir,
+                global_labels_csv=args.vindr_test_global_csv,
+                allow_preaggregated_global_tb=True,
+            )
+        )
+    if args.india_dadb_dir:
+        raw.extend(collect_india_dadb_records_v2_5(args.india_dadb_dir))
     if args.node21_csv and args.node21_dir:
         raw.extend(collect_node21_records_v2_2(args.node21_csv, args.node21_dir))
     if args.nih_meta:

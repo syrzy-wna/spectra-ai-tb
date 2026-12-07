@@ -30,7 +30,11 @@ _V2_PKG_DIR = os.path.join(_REPO_ROOT, "deep-learning", "spectra-lhi-v2")
 if _V2_PKG_DIR not in sys.path:
     sys.path.insert(0, _V2_PKG_DIR)
 
-from dicom_windowing_and_cr_restore import build_3ch_radiological_tensor, letterbox_1to1
+from dicom_windowing_and_cr_restore import (
+    build_3ch_radiological_tensor,
+    letterbox_1to1,
+    trim_dark_borders_safe,
+)
 from ontology_v2 import (
     LHI_PREVALENCE_PRESETS,
     PATHOLOGY_LABELS,
@@ -531,6 +535,7 @@ class SpectraV2Engine:
 
         hw = report.get("hardware") or report.get("config") or {}
         self.input_size = int(hw.get("image_size", 512 if self.is_v2_1 else 384))
+        self.trim_dark_borders = bool(hw.get("trim_dark_borders", False))
         self.backbone_name = str(hw.get("backbone") or hw.get("backbone_name") or "convnext_tiny")
         self.engine_id = "spectra-lhi-v2.2" if self.is_v2_2 else ("spectra-lhi-v2.1.1" if self.is_v2_1 else "spectra-lhi-v2")
         self.schema_version = (
@@ -619,6 +624,8 @@ class SpectraV2Engine:
                 if rgb_u8.ndim == 3
                 else rgb_u8.astype(np.uint8)
             )
+            if getattr(self, "trim_dark_borders", False):
+                gray_u8 = trim_dark_borders_safe(gray_u8)
             gray_lb = letterbox_1to1(gray_u8, target_size=self.input_size, pad_value=0)
             ten_3ch = build_3ch_radiological_tensor(
                 gray_lb.astype(np.float32),

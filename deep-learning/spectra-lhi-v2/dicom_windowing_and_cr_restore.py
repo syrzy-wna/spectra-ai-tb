@@ -42,6 +42,62 @@ def load_cxr_array(path: Path | str) -> np.ndarray:
     return raw.astype(np.float32)
 
 
+def trim_dark_borders_safe(
+    img: np.ndarray,
+    dark_thresh: float = 0.03,
+    max_trim_frac: float = 0.12,
+    safety_margin_px: int = 2,
+) -> np.ndarray:
+    """Deterministically trim contiguous dark outer scanner/letterbox margins without cropping lung fields."""
+    if img is None or img.size == 0:
+        raise ValueError("Empty image passed to trim_dark_borders_safe")
+    work = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    h, w = work.shape[:2]
+    if h < 16 or w < 16:
+        return work.copy()
+
+    wf = work.astype(np.float32)
+    p99 = float(np.percentile(wf, 99.0))
+    if p99 <= 1e-6:
+        return work.copy()
+    norm = np.clip(wf / p99, 0.0, 1.0)
+
+    row_p90 = np.percentile(norm, 90.0, axis=1)
+    col_p90 = np.percentile(norm, 90.0, axis=0)
+    max_y = int(max_trim_frac * h)
+    max_x = int(max_trim_frac * w)
+
+    top = 0
+    while top < max_y and row_p90[top] <= dark_thresh:
+        top += 1
+    bottom = h
+    while (h - bottom) < max_y and bottom > top + 1 and row_p90[bottom - 1] <= dark_thresh:
+        bottom -= 1
+
+    left = 0
+    while left < max_x and col_p90[left] <= dark_thresh:
+        left += 1
+    right = w
+    while (w - right) < max_x and right > left + 1 and col_p90[right - 1] <= dark_thresh:
+        right -= 1
+
+    if top > 0:
+        top = max(0, top - int(safety_margin_px))
+    if bottom < h:
+        bottom = min(h, bottom + int(safety_margin_px))
+    if left > 0:
+        left = max(0, left - int(safety_margin_px))
+    if right < w:
+        right = min(w, right + int(safety_margin_px))
+
+    min_keep = 1.0 - 2.0 * float(max_trim_frac)
+    if (bottom - top) < int(round(min_keep * h)) or (right - left) < int(round(min_keep * w)):
+        return work.copy()
+    if top == 0 and bottom == h and left == 0 and right == w:
+        return work.copy()
+    return work[top:bottom, left:right].copy()
+
+
 def letterbox_1to1(img: np.ndarray, target_size: int = 384, pad_value: float = 0.0) -> np.ndarray:
     """Aspect-preserving resize + symmetric zero padding so CTR geometry is never warped."""
     h, w = img.shape[:2]
@@ -124,6 +180,7 @@ def build_3ch_radiological_tensor(
     raw_arr: np.ndarray,
     target_size: int = 384,
     is_monitor_photo: bool = False,
+    trim_dark_borders: bool = False,
 ) -> np.ndarray:
     """Build 3-channel physical input (Lung/CLAHE1.5, Mediastinal/CLAHE3.0, Full P0.1-P99.9)."""
     if is_monitor_photo:
@@ -131,6 +188,8 @@ def build_3ch_radiological_tensor(
         raw_work = gray01
     else:
         raw_2d = cv2.cvtColor(raw_arr, cv2.COLOR_BGR2GRAY) if raw_arr.ndim == 3 else raw_arr
+        if trim_dark_borders:
+            raw_2d = trim_dark_borders_safe(raw_2d)
         raw_norm = _percentile_norm(raw_2d.astype(np.float32), 0.1, 99.9)
         raw_work = letterbox_1to1(raw_norm, target_size=target_size, pad_value=0.0)
 

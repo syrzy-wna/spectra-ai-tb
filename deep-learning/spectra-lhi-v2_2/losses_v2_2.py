@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Optional, Sequence
+from typing import Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -53,15 +53,22 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
         ptb_hard_neg_weight: float = 2.0,
         anatomy_loss_weight: float = 0.25,
         tb_label_smoothing: float = 0.0,
+        triage_label_smoothing: float = 0.0,
+        logit_penalty_weight: float = 0.0,
+        logit_penalty_margin: float = 2.5,
     ) -> None:
         super().__init__()
         self.focal_gamma = float(focal_gamma)
         self.ptb_hard_neg_weight = float(ptb_hard_neg_weight)
         self.anatomy_loss_weight = float(anatomy_loss_weight)
         eps = float(tb_label_smoothing)
-        if eps < 0.0 or eps >= 0.5:
-            raise ValueError(f"tb_label_smoothing must be in [0.0, 0.5), got {eps}")
+        t_eps = float(triage_label_smoothing)
+        if eps < 0.0 or eps >= 0.5 or t_eps < 0.0 or t_eps >= 0.5:
+            raise ValueError(f"label smoothing must be in [0.0, 0.5), got tb={eps}, triage={t_eps}")
         self.tb_label_smoothing = eps
+        self.triage_label_smoothing = t_eps
+        self.logit_penalty_weight = float(logit_penalty_weight)
+        self.logit_penalty_margin = float(logit_penalty_margin)
 
         if pos_weight is not None:
             self.register_buffer("pos_weight", torch.as_tensor(pos_weight, dtype=torch.float32).clone())
@@ -73,6 +80,19 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
             if lbl in PATHOLOGY_LABELS:
                 f_mask[PATHOLOGY_LABELS.index(lbl)] = True
         self.register_buffer("focal_mask", f_mask)
+        triage_names = (
+            "TB_ACT_INFILTRATE",
+            "CRIT_PNEUMOTHORAX",
+            "CA_SPN_NODULE",
+            "CA_MASS",
+            "TB_ACT_CONSOLIDATION",
+            "TB_INACT_FIBROSIS",
+        )
+        t_mask = torch.zeros(len(PATHOLOGY_LABELS), dtype=torch.bool)
+        for lbl in triage_names:
+            if lbl in PATHOLOGY_LABELS:
+                t_mask[PATHOLOGY_LABELS.index(lbl)] = True
+        self.register_buffer("triage_mask", t_mask)
         self.tb_inf_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
 
     def forward(
@@ -82,16 +102,22 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
         anatomy_logits: Optional[torch.Tensor] = None,
         anatomy_targets: Optional[torch.Tensor] = None,
         is_ptb_hard_negative: Optional[torch.Tensor] = None,
+        tb_source_weight: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         logits_f = pathology_logits.float()
         rt_f = pathology_targets.float()
 
         valid_mask = torch.isfinite(rt_f) & ((rt_f == float(LABEL_POSITIVE)) | (rt_f == float(LABEL_NEGATIVE)))
         y_hard = torch.where(rt_f == float(LABEL_POSITIVE), torch.ones_like(rt_f), torch.zeros_like(rt_f))
-        if self.tb_label_smoothing > 0.0:
+        if self.tb_label_smoothing > 0.0 or self.triage_label_smoothing > 0.0:
             y_bce = y_hard.clone()
-            eps = self.tb_label_smoothing
-            y_bce[:, self.tb_inf_idx] = y_hard[:, self.tb_inf_idx] * (1.0 - eps) + 0.5 * eps
+            if self.triage_label_smoothing > 0.0:
+                t_smooth = y_hard * (1.0 - self.triage_label_smoothing) + 0.5 * self.triage_label_smoothing
+                tr_m = self.triage_mask.to(device=logits_f.device).view(1, -1)
+                y_bce = torch.where(tr_m, t_smooth, y_bce)
+            if self.tb_label_smoothing > 0.0:
+                eps = self.tb_label_smoothing
+                y_bce[:, self.tb_inf_idx] = y_hard[:, self.tb_inf_idx] * (1.0 - eps) + 0.5 * eps
         else:
             y_bce = y_hard
 
@@ -108,18 +134,25 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
 
         loss_elem = bce * pos_mult * mod
 
-        # Hard-negative PTB boost (non-TB consolidation / fibrosis / mass with TB=0)
+        # Hard-negative PTB boost (non-TB consolidation / fibrosis / mass with TB=0) & per-source TB balancing
         sample_weights = valid_mask.to(logits_f.dtype)
+        tb_w_col = sample_weights[:, self.tb_inf_idx]
+        changed_tb = False
         if is_ptb_hard_negative is not None:
             hn_mask = is_ptb_hard_negative.bool() & (rt_f[:, self.tb_inf_idx] == float(LABEL_NEGATIVE))
             if torch.any(hn_mask):
-                w_tb = torch.where(
+                tb_w_col = torch.where(
                     hn_mask,
-                    torch.full_like(sample_weights[:, self.tb_inf_idx], self.ptb_hard_neg_weight),
-                    sample_weights[:, self.tb_inf_idx],
+                    tb_w_col * self.ptb_hard_neg_weight,
+                    tb_w_col,
                 )
-                sample_weights = sample_weights.clone()
-                sample_weights[:, self.tb_inf_idx] = w_tb
+                changed_tb = True
+        if tb_source_weight is not None:
+            tb_w_col = tb_w_col * tb_source_weight.to(device=logits_f.device, dtype=logits_f.dtype)
+            changed_tb = True
+        if changed_tb:
+            sample_weights = sample_weights.clone()
+            sample_weights[:, self.tb_inf_idx] = tb_w_col
 
         weighted = loss_elem * sample_weights
         cls_denom = sample_weights.sum(dim=0)
@@ -128,6 +161,13 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
             path_loss = (weighted.sum(dim=0)[active] / cls_denom[active]).mean()
         else:
             path_loss = logits_f.sum() * 0.0
+
+        logit_pen = logits_f.sum() * 0.0
+        if self.logit_penalty_weight > 0.0:
+            tr_valid = valid_mask & self.triage_mask.to(device=logits_f.device).view(1, -1)
+            if torch.any(tr_valid):
+                excess = torch.relu(logits_f.abs() - self.logit_penalty_margin)
+                logit_pen = self.logit_penalty_weight * ((excess.pow(2) * tr_valid.to(logits_f.dtype)).sum() / tr_valid.sum().clamp(min=1.0))
 
         anat_loss = logits_f.sum() * 0.0
         if anatomy_logits is not None and anatomy_targets is not None:
@@ -138,12 +178,13 @@ class PerClassWeightedBCEAndFocalLoss(nn.Module):
                 a_bce = F.binary_cross_entropy_with_logits(anatomy_logits.float(), a_y, reduction="none")
                 anat_loss = (a_bce * a_valid.to(a_bce.dtype)).sum() / a_valid.sum().clamp(min=1.0)
 
-        total = path_loss + self.anatomy_loss_weight * anat_loss
+        total = path_loss + logit_pen + self.anatomy_loss_weight * anat_loss
         return {
             "total_loss": total,
             "pathology_loss": path_loss,
+            "logit_penalty_loss": logit_pen,
             "anatomy_loss": anat_loss,
         }
 
 
-from typing import Dict  # noqa: E402
+# End of losses_v2_2.py

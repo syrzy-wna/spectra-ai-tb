@@ -74,26 +74,51 @@ def phash64_hex(gray_u8: np.ndarray, flip_horizontal: bool = False) -> str:
     return f"{compute_phash64(gray_u8, flip_horizontal=flip_horizontal):016x}"
 
 
+def compute_dhash64(gray_u8: np.ndarray, flip_horizontal: bool = False) -> int:
+    """Compute standard 64-bit difference hash (dHash64) invariant to resize/intensity shifts."""
+    if gray_u8 is None or gray_u8.size == 0:
+        raise ValueError("Empty image array passed to compute_dhash64")
+    img = cv2.flip(gray_u8, 1) if flip_horizontal else gray_u8
+    resized = cv2.resize(img, (9, 8), interpolation=cv2.INTER_AREA)
+    diff = resized[:, 1:] > resized[:, :-1]
+    val = 0
+    for bit in diff.flatten():
+        val = (val << 1) | int(bool(bit))
+    return int(val)
+
+
 def hamming_distance(a: int, b: int) -> int:
     return int((int(a) ^ int(b)).bit_count())
 
 
 class Tier1AndHoldoutExclusionVault:
-    """Strict SHA-256 + 64-bit pHash + 256-bit dHash exclusion vault for Shenzhen/Montgomery + External Holdouts."""
+    """Strict SHA-256 + 64-bit pHash + 64/256-bit dHash exclusion vault for Shenzhen/Montgomery + External Holdouts."""
 
     def __init__(
         self,
         phash_hamming_thr: int = 2,
         dhash_hamming_thr: int = 12,
         phash_corroborated_thr: int = 4,
+        dhash64_hamming_thr: Optional[int] = None,
     ) -> None:
         self.phash_hamming_thr = int(phash_hamming_thr)
         self.phash_corroborated_thr = int(phash_corroborated_thr)
         self.dhash_hamming_thr = int(dhash_hamming_thr)
+        self.dhash64_hamming_thr = None if dhash64_hamming_thr is None else int(dhash64_hamming_thr)
         self.entries: List[Dict[str, Any]] = []
         self.sha256_map: Dict[str, Dict[str, Any]] = {}
         self.phash_buckets: Dict[int, List[int]] = {}
         self.counts_by_tier: Dict[str, int] = {"tier1_shenzhen_montgomery": 0, "external_holdout": 0}
+
+    @classmethod
+    def for_v2_5(cls) -> "Tier1AndHoldoutExclusionVault":
+        """Strict v2.5 vault enforcing SHA-256 + pHash64 <= 6 + dHash64 <= 6 + dHash256 <= 12."""
+        return cls(
+            phash_hamming_thr=6,
+            dhash_hamming_thr=12,
+            phash_corroborated_thr=6,
+            dhash64_hamming_thr=6,
+        )
 
     def add_image(self, img_path: Path, tier: str = "tier1_shenzhen_montgomery") -> bool:
         if not img_path.is_file():
@@ -104,6 +129,8 @@ class Tier1AndHoldoutExclusionVault:
             return False
         ph = compute_phash64(gray, flip_horizontal=False)
         ph_flip = compute_phash64(gray, flip_horizontal=True)
+        dh64 = compute_dhash64(gray, flip_horizontal=False)
+        dh64_flip = compute_dhash64(gray, flip_horizontal=True)
         dh = compute_dhash256(gray, False)
         dh_flip = compute_dhash256(gray, True)
 
@@ -115,6 +142,8 @@ class Tier1AndHoldoutExclusionVault:
             "sha256": sha,
             "phash": ph,
             "phash_flip": ph_flip,
+            "dhash64": dh64,
+            "dhash64_flip": dh64_flip,
             "dhash": dh,
             "dhash_flip": dh_flip,
         }
@@ -144,6 +173,7 @@ class Tier1AndHoldoutExclusionVault:
         sha256: Optional[str] = None,
         phash: Optional[int] = None,
         dhash: Optional[int] = None,
+        dhash64: Optional[int] = None,
     ) -> Tuple[bool, Optional[Dict[str, Any]]]:
         """Return (is_clean, match_info). Clean means ZERO match to Shenzhen/Montgomery/Holdouts."""
         combined_name = f"{source_name} {raw_filename} {img_path}".strip()
@@ -168,15 +198,17 @@ class Tier1AndHoldoutExclusionVault:
         if not self.entries:
             return True, None
 
-        if phash is None or dhash is None:
+        if phash is None or dhash is None or (self.dhash64_hamming_thr is not None and dhash64 is None):
             gray = _load_gray_for_hash(img_path)
             if gray is None:
                 return False, {"reason": "unreadable_image", "candidate": str(img_path)}
             cand_ph = compute_phash64(gray, flip_horizontal=False) if phash is None else int(phash)
             cand_dh = compute_dhash256(gray, False) if dhash is None else int(dhash)
+            cand_dh64 = compute_dhash64(gray, flip_horizontal=False) if dhash64 is None else int(dhash64)
         else:
             cand_ph = int(phash)
             cand_dh = int(dhash)
+            cand_dh64 = int(dhash64) if dhash64 is not None else 0
 
         for entry in self.entries:
             p_dist = min(
@@ -191,6 +223,19 @@ class Tier1AndHoldoutExclusionVault:
                     "matched_tier": entry["tier"],
                     "matched_file": entry["path"],
                 }
+            if self.dhash64_hamming_thr is not None:
+                d64_dist = min(
+                    hamming_distance(cand_dh64, entry["dhash64"]),
+                    hamming_distance(cand_dh64, entry["dhash64_flip"]),
+                )
+                if d64_dist <= self.dhash64_hamming_thr:
+                    return False, {
+                        "reason": "perceptual_dhash64",
+                        "distance": d64_dist,
+                        "threshold": self.dhash64_hamming_thr,
+                        "matched_tier": entry["tier"],
+                        "matched_file": entry["path"],
+                    }
             d_dist = min(
                 hamming_distance(cand_dh, entry["dhash"]),
                 hamming_distance(cand_dh, entry["dhash_flip"]),
@@ -234,6 +279,7 @@ def filter_and_deduplicate_records(
         "filename_or_source_rule": 0,
         "exact_sha256": 0,
         "perceptual_phash64": 0,
+        "perceptual_dhash64": 0,
         "perceptual_phash64_dhash256": 0,
         "perceptual_dhash256": 0,
         "unreadable_image": 0,
@@ -252,6 +298,7 @@ def filter_and_deduplicate_records(
             continue
         ph = compute_phash64(gray, flip_horizontal=False)
         ph_flip = compute_phash64(gray, flip_horizontal=True)
+        dh64 = compute_dhash64(gray, flip_horizontal=False)
         dh = compute_dhash256(gray, False)
 
         is_clean, match_info = vault.check_candidate(
@@ -261,6 +308,7 @@ def filter_and_deduplicate_records(
             sha256=sha,
             phash=ph,
             dhash=dh,
+            dhash64=dh64,
         )
         if not is_clean:
             reason = str((match_info or {}).get("reason", "unknown"))
@@ -297,6 +345,8 @@ def filter_and_deduplicate_records(
         rec_copy["sha256"] = sha
         rec_copy["phash"] = f"{ph:016x}"
         rec_copy["phash_int"] = ph
+        rec_copy["dhash64"] = f"{dh64:016x}"
+        rec_copy["dhash64_int"] = dh64
         rec_copy["dhash256"] = f"{dh:064x}"
         clean_records.append(rec_copy)
 
@@ -310,6 +360,7 @@ def filter_and_deduplicate_records(
             sha256=rec["sha256"],
             phash=rec["phash_int"],
             dhash=int(rec["dhash256"], 16),
+            dhash64=rec.get("dhash64_int"),
         )
         if not ok:
             leaked_after += 1
@@ -323,6 +374,7 @@ def filter_and_deduplicate_records(
         "blocked_by_filename_rule": block_counts["filename_or_source_rule"],
         "blocked_by_sha256": block_counts["exact_sha256"],
         "blocked_by_phash64": block_counts["perceptual_phash64"],
+        "blocked_by_dhash64": block_counts["perceptual_dhash64"],
         "blocked_by_phash64_dhash256": block_counts["perceptual_phash64_dhash256"],
         "blocked_by_dhash256": block_counts["perceptual_dhash256"],
         "blocked_unreadable": block_counts["unreadable_image"],
@@ -332,6 +384,7 @@ def filter_and_deduplicate_records(
         "thresholds": {
             "phash_hard": vault.phash_hamming_thr,
             "phash_corroborated": vault.phash_corroborated_thr,
+            "dhash64_hard": vault.dhash64_hamming_thr,
             "dhash": vault.dhash_hamming_thr,
         },
         "sample_blocked": blocked_records[:25],

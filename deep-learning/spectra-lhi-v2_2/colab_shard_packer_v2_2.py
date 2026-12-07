@@ -20,7 +20,23 @@ if __package__ in (None, ""):
     import _bootstrap  # noqa: F401
     __package__ = "spectra_lhi_v2_2"
 
-from spectra_lhi_v2.dicom_windowing_and_cr_restore import letterbox_1to1
+from spectra_lhi_v2.dicom_windowing_and_cr_restore import (
+    letterbox_1to1,
+    load_cxr_array,
+    trim_dark_borders_safe,
+)
+
+
+def _read_cxr_u8(src: Path) -> Optional[np.ndarray]:
+    if src.suffix.lower() == ".dcm":
+        try:
+            arr = load_cxr_array(src)
+            lo, hi = np.percentile(arr, [0.1, 99.9])
+            denom = max(float(hi - lo), 1e-6)
+            return np.clip((arr - float(lo)) / denom * 255.0, 0, 255).astype(np.uint8)
+        except Exception:
+            return None
+    return cv2.imread(str(src), cv2.IMREAD_GRAYSCALE)
 
 
 def pack_manifest_into_sharded_tars(
@@ -30,6 +46,8 @@ def pack_manifest_into_sharded_tars(
     shard_size: int = 2000,
     prefix: str = "spectra_v2_2",
     workers: int = 4,
+    trim_dark_borders: bool = False,
+    version: str = "v2.2",
 ) -> Dict[str, Any]:
     """Pre-resize manifest images into 1:1 letterboxed PNGs and pack into sharded `.tar` archives.
 
@@ -43,9 +61,11 @@ def pack_manifest_into_sharded_tars(
 
     def _encode_item(rec: Mapping[str, Any]) -> Tuple[str, bytes, Dict[str, Any]]:
         src = Path(rec.get("image_path") or rec["raw_path"])
-        gray = cv2.imread(str(src), cv2.IMREAD_GRAYSCALE)
+        gray = _read_cxr_u8(src)
         if gray is None:
             raise FileNotFoundError(f"Cannot read CXR image: {src}")
+        if trim_dark_borders:
+            gray = trim_dark_borders_safe(gray)
         lb = letterbox_1to1(gray, target_size=int(image_size), pad_value=0)
         ok, buf = cv2.imencode(".png", lb)
         if not ok:
@@ -54,6 +74,8 @@ def pack_manifest_into_sharded_tars(
         updated = dict(rec)
         updated["shard_rel_path"] = rel_name
         updated["image_size"] = int(image_size)
+        if trim_dark_borders:
+            updated["borders_pretrimmed"] = True
         return rel_name, buf.tobytes(), updated
 
     shard_paths: List[str] = []
@@ -82,8 +104,9 @@ def pack_manifest_into_sharded_tars(
             mf.write(json.dumps(r) + "\n")
 
     index = {
-        "version": "v2.2",
+        "version": str(version),
         "image_size": int(image_size),
+        "trim_dark_borders": bool(trim_dark_borders),
         "total_images": len(updated_records),
         "shard_size": int(shard_size),
         "num_shards": len(shard_paths),

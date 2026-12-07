@@ -1,4 +1,11 @@
-# Model Card — SPECTRA-LHI v2.3 (Round 3 External Validation)
+# Model Card — SPECTRA-LHI v2.5 (Multi-Hospital Anti-Shortcut Release Candidate)
+
+> **Target Branch:** `v2.5-training` (branched from `v2.4-training` @ `43bcee2`; `MyDrive/SPECTRA_v2_5/`)  
+> **Multi-Hospital Architecture (`v2.5`):** `convnext_tiny_in22k` (`timm` `convnext_tiny.fb_in22k_ft_in1k_384` + `torchvision` fallback), `ModelEMA (0.999)`, `5x` Multi-Sample Dropout, `LLRD=0.75`, deterministic dark-border auto-trim, cardiac-situs-safe augmentation (`hflip_prob=0.0`, JPEG/downscale compression sim, margin Cutout), `TBX11K` + `VinDr-CXR` (PhysioNet 3-rad `>=2/3` consensus) + `India_NITRD_DADB` balanced TB supervision, `val_normal_only_fp <= 0.5%` PTX banner guard, and worst-hospital composite selection. Live `v2.1.1-prod` on Cloud Run remains untouched pending `v2.5` GPU training & Tier-1 validation.
+
+---
+
+# Historical Model Card — SPECTRA-LHI v2.3 / v2.4 (Round 3 External Validation)
 
 > **Release Target:** `v2.3` (`schema_version: spectra-v2.2`, `thresholds_v2.3.yaml`)  
 > **Colab Pro L4 Training & Calibration Status:** `COMPLETE (Epoch 20 best, ConvNeXt-Tiny + FPN 512px, Platt-enforced 6 triage heads)`  

@@ -2,6 +2,19 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.5.0-prep] — 2026-12-07 (Branch `v2.5-training`: Multi-Hospital Anti-Shortcut Architecture & Colab Pro Pipeline)
+
+> **Baseline Preservation:** Live `v2.1.1-prod` (`main`), `feat/clinical-ai-cpg`, `v2.2-training` (`734fac5`), `v2.3-training` (`c4f7207`), and `v2.4-training` (`43bcee2`) remain completely untouched.  
+> **Colab Target:** Isolated Google Drive folder `MyDrive/SPECTRA_v2_5/` via [`SPECTRA_v2_5_Train_Colab_Pro.ipynb`](deep-learning/spectra-lhi-v2_2/SPECTRA_v2_5_Train_Colab_Pro.ipynb).
+
+### Added / Changed (Pre-Training `v2.5`)
+- **Multi-Hospital Active TB Supervision (`dataset_builder_v2_2.py`, `audit_manifest_shortcuts_v2_5.py`):** Added PhysioNet `VinDr-CXR` 3-radiologist consensus parsing (`>=2/3 -> 1`, unanimous `0/3 -> 0` sick hard-neg & healthy, ambiguous `1/3 -> -9`) plus optional `image_labels_test.csv` 5-rad consensus panel and balanced `India_NITRD_DADB` (`125` TB+ / `153` TB- across DA JPG & DB DICOM scanners); kept `NIH14` & `SIIM` strictly `-9` on `TB_ACT_INFILTRATE`, excluded `Rahman_TB` and positive-only `Belarus_TB`, enforced `>= 15%` per-hospital TB+ & hard-neg representation in `val`, and enforced `SHA-256 + pHash64 <= 6 + dHash64 <= 6 + dHash256 <= 12` Tier-1 dedup (`validate_manifest_sanity_v2_5`).
+- **Scanner-Shortcut Neutralization (`dicom_windowing_and_cr_restore.py`, `colab_shard_packer_v2_2.py`, `augment_v2_2.py`, `spectra_lhi_v2_runtime.py`):** Added deterministic `trim_dark_borders_safe` (capped at `<= 12%`/edge before 1:1 letterboxing), disabled `hflip` for cardiac-situs integrity (`hflip_prob=0.0`), and added JPEG/downscale-upscale compression simulation + margin-biased CoarseDropout/Cutout (`RadiologyAugmentorV22.for_v2_5`).
+- **IN22K ConvNeXt + EMA + 5× Multi-Sample Dropout + LLRD + Worst-Hospital Selection (`model_v2_2.py`, `losses_v2_2.py`, `train_v2_2.py`):** Added `convnext_tiny_in22k` (`timm` `convnext_tiny.fb_in22k_ft_in1k_384` with `torchvision` fallback), `ModelEMA (0.999)`, 5× Multi-Sample Dropout, `LLRD=0.75`, `tb_label_smoothing=0.04` / `triage_label_smoothing=0.03`, logit penalty (`1e-3`, margin `2.5`), per-source TB loss/sampler balancing, and composite checkpoint selection `0.5 * val_macro + 0.5 * min(val_tb_tbx11k, val_tb_vindr)` saving `val_sources` in `val_outputs_best.npz`.
+- **Cross-Hospital Platt Calibration, Normal-FP Guard & 1,000-Iter Bootstrap CIs (`calibrate_and_export_v2_2.py`, `evaluate_tier1_v2_2.py`):** Enforced L2-regularized Platt scaling (`triage_l2_reg=0.05, max_slope=2.0`), logged `calibration_report_v2.5.csv` & `cross_hospital_tb_diagnostics_v2.5.json`, enforced `banner_threshold_pneumo` `normal_only_fp <= 0.5%` (`>= 8%` safety floor), added 1,000-iter stratified bootstrap 95% CIs, read-only 2-view TTA diagnostic (`--eval-tta`), and 5-way benchmark table (`v2.1.1`–`v2.5`). Verified `23/23` `test_v2_2_pipeline.py`, `8/8` `test_v2_1_1_safety_and_ci.py`, `3/3` `test_auth_and_report_gate.py`, and CPU 512×512 TorchScript median latency `0.617s` (`max_abs_logit_diff=0.0`, `cam_min_spearman=1.0`).
+
+---
+
 ## [v2.4.0-rc1] — 2026-12-07 (Round 3: Colab Pro `v2.4` Artifacts, CPU Platt Calibration & Locked Tier-1 Gate)
 
 > **Colab Pro Training (`MyDrive/SPECTRA_v2_4/`):** Epoch 15 best (`Val Macro AUROC 0.9185`, `val_tb 0.9989`, `val_pneumo 0.9432`, `val_spn 0.8109`, plateaued after Epoch 15 across 19 epochs; `overall ECE10 0.00289`; `max_abs_logit_diff = 0.0`, `cam_min_spearman = 1.0`).  

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -25,16 +26,31 @@ from spectra_lhi_v2.v2_1.model_v2_1 import MaskedLogSumExpPool2d
 from . import ANATOMY_COMPARTMENTS
 
 
+logger = logging.getLogger(__name__)
+
+
 def compute_deterministic_effusion_max(right_prob: float, left_prob: float) -> float:
     """Deterministic 5-Sign Effusion aggregator (`max(Right, Left)` — never trained separately)."""
     return float(max(float(right_prob), float(left_prob)))
 
 
 class PerClassSpatialHead(nn.Module):
-    """Dedicated per-class residual convolutional head outputting `[B, 1, H_c, W_c]` spatial CAM."""
+    """Dedicated per-class residual convolutional head outputting `[B, 1, H_c, W_c]` spatial CAM.
 
-    def __init__(self, in_channels: int, hidden_dim: int = 96, dropout: float = 0.1) -> None:
+    Supports Multi-Sample Dropout (`num_ms_dropout > 1`) during training with zero extra parameters
+    so existing `state_dict` checkpoints and eval/TorchScript paths stay identical.
+    """
+
+    def __init__(
+        self,
+        in_channels: int,
+        hidden_dim: int = 96,
+        dropout: float = 0.1,
+        num_ms_dropout: int = 1,
+    ) -> None:
         super().__init__()
+        self.num_ms_dropout = max(1, int(num_ms_dropout))
+        self.dropout_p = float(dropout)
         self.net = nn.Sequential(
             nn.Conv2d(in_channels, hidden_dim, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(num_groups=8, num_channels=hidden_dim),
@@ -44,7 +60,16 @@ class PerClassSpatialHead(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        if (not self.training) or self.num_ms_dropout <= 1 or self.dropout_p <= 0.0 or torch.jit.is_tracing():
+            return self.net(x)
+        # Share conv1 + gn + gelu; average K independent 2D-dropout samples through conv2
+        h = self.net[2](self.net[1](self.net[0](x)))
+        drop_fn = self.net[3]
+        conv2 = self.net[4]
+        out = conv2(drop_fn(h))
+        for _ in range(1, self.num_ms_dropout):
+            out = out + conv2(drop_fn(h))
+        return out / float(self.num_ms_dropout)
 
 
 class SpectraLHIV22Net(nn.Module):
@@ -70,23 +95,50 @@ class SpectraLHIV22Net(nn.Module):
         lse_r: float = 5.0,
         grad_checkpointing: bool = False,
         dropout: float = 0.0,
+        num_ms_dropout: int = 1,
     ) -> None:
         super().__init__()
         self.backbone_name = str(backbone_name)
         self.use_fpn_multiscale = bool(use_fpn_multiscale)
         self.grad_checkpointing = bool(grad_checkpointing)
         self.dropout = float(dropout)
+        self.num_ms_dropout = max(1, int(num_ms_dropout))
+        self.backbone_backend = "torchvision"
 
-        if backbone_name == "convnext_tiny":
+        if backbone_name in ("convnext_tiny_in22k", "convnext_tiny.fb_in22k_ft_in1k_384"):
+            timm_mod = None
+            try:
+                import timm  # type: ignore
+
+                timm_mod = timm.create_model(
+                    "convnext_tiny.fb_in22k_ft_in1k_384",
+                    pretrained=pretrained,
+                    features_only=True,
+                    out_indices=(1, 2, 3),
+                )
+            except Exception as exc:
+                logger.warning(
+                    "timm ConvNeXt-IN22K unavailable (%s); falling back cleanly to torchvision convnext_tiny.",
+                    exc,
+                )
+                timm_mod = None
+
+            if timm_mod is not None:
+                self.backbone_features = timm_mod
+                self.backbone_backend = "timm"
+            else:
+                weights = ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
+                self.backbone_features = convnext_tiny(weights=weights).features
+                self.backbone_backend = "torchvision_fallback"
+        elif backbone_name == "convnext_tiny":
             weights = ConvNeXt_Tiny_Weights.DEFAULT if pretrained else None
-            backbone = convnext_tiny(weights=weights)
+            self.backbone_features = convnext_tiny(weights=weights).features
         elif backbone_name == "convnext_small":
             weights = ConvNeXt_Small_Weights.DEFAULT if pretrained else None
-            backbone = convnext_small(weights=weights)
+            self.backbone_features = convnext_small(weights=weights).features
         else:
             raise ValueError(f"Unsupported backbone_name: {backbone_name}")
 
-        self.backbone_features = backbone.features
         self.fpn = FeaturePyramidNeck(in_channels=(192, 384, 768), fpn_dim=fpn_dim)
         head_in_ch = fpn_dim * 2 if self.use_fpn_multiscale else fpn_dim
 
@@ -102,7 +154,12 @@ class SpectraLHIV22Net(nn.Module):
         # Dedicated separate head per pathology class
         self.class_heads = nn.ModuleList(
             [
-                PerClassSpatialHead(in_channels=fpn_dim, hidden_dim=head_hidden_dim, dropout=head_drop)
+                PerClassSpatialHead(
+                    in_channels=fpn_dim,
+                    hidden_dim=head_hidden_dim,
+                    dropout=head_drop,
+                    num_ms_dropout=self.num_ms_dropout,
+                )
                 for _ in range(num_pathology)
             ]
         )
@@ -126,7 +183,29 @@ class SpectraLHIV22Net(nn.Module):
         )
         self.seg_decoder = AnatomicalSegDecoder(fpn_dim=fpn_dim, num_masks=num_seg_masks)
 
+    def _backbone_stage_modules(self) -> List[List[nn.Module]]:
+        """Group backbone layers into 4 hierarchical stages `[stage0, stage1, stage2, stage3]`."""
+        if self.backbone_backend == "timm":
+            children = dict(self.backbone_features.named_children())
+            s0 = [m for k, m in children.items() if k.startswith("stem") or k == "stages_0"]
+            s1 = [m for k, m in children.items() if k == "stages_1"]
+            s2 = [m for k, m in children.items() if k == "stages_2"]
+            s3 = [m for k, m in children.items() if k == "stages_3"]
+            assigned = set(id(m) for grp in (s0, s1, s2, s3) for m in grp)
+            rem = [m for m in children.values() if id(m) not in assigned]
+            s3.extend(rem)
+            return [s0, s1, s2, s3]
+
+        # torchvision ConvNeXt Sequential(stem, stage0, ds1, stage1, ds2, stage2, ds3, stage3)
+        blocks = list(self.backbone_features)
+        if len(blocks) >= 8:
+            return [blocks[0:2], blocks[2:4], blocks[4:6], blocks[6:8]]
+        return [blocks]
+
     def _extract_pyramid(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if self.backbone_backend == "timm":
+            feats = self.backbone_features(x)
+            return feats[0], feats[1], feats[2]
         feats: List[torch.Tensor] = []
         h = x
         use_ckpt = self.training and self.grad_checkpointing and not torch.jit.is_tracing()
@@ -140,11 +219,14 @@ class SpectraLHIV22Net(nn.Module):
         return feats[0], feats[1], feats[2]
 
     def freeze_for_stage1_warmup(self) -> None:
-        """Freeze early backbone stages and unfreeze ONLY the last 2 stages (6, 7) + all task heads."""
-        for idx, block in enumerate(self.backbone_features):
-            req = idx >= 6
-            for p in block.parameters():
-                p.requires_grad = req
+        """Freeze early backbone stages and unfreeze ONLY the last 2 stages + all task heads."""
+        stages = self._backbone_stage_modules()
+        n_stages = len(stages)
+        for s_idx, mod_list in enumerate(stages):
+            req = s_idx >= max(0, n_stages - 2)
+            for mod in mod_list:
+                for p in mod.parameters():
+                    p.requires_grad = req
         for mod in (self.fpn, self.shared_proj, self.class_heads, self.anatomy_head, self.qa_head, self.seg_decoder):
             for p in mod.parameters():
                 p.requires_grad = True
@@ -154,19 +236,55 @@ class SpectraLHIV22Net(nn.Module):
         lr_head: float = 1e-4,
         lr_backbone: float = 1e-5,
         weight_decay: float = 1e-2,
+        llrd: float = 1.0,
     ) -> List[Dict[str, object]]:
-        """Create differential AdamW parameter groups (`lr_head=1e-4`, `lr_backbone=1e-5`)."""
-        backbone_params = [p for p in self.backbone_features.parameters() if p.requires_grad]
+        """Create differential AdamW parameter groups with optional Layer-wise Learning Rate Decay (LLRD)."""
+        groups: List[Dict[str, object]] = []
+        llrd_val = float(llrd)
+        if 0.0 < llrd_val < 1.0:
+            stages = self._backbone_stage_modules()
+            n_stages = len(stages)
+            seen_ids: set[int] = set()
+            for s_idx, mod_list in enumerate(stages):
+                stage_lr = float(lr_backbone) * (llrd_val ** max(0, n_stages - 1 - s_idx))
+                decay_p: List[nn.Parameter] = []
+                no_decay_p: List[nn.Parameter] = []
+                for mod in mod_list:
+                    for name, p in mod.named_parameters():
+                        if not p.requires_grad or id(p) in seen_ids:
+                            continue
+                        seen_ids.add(id(p))
+                        if p.ndim <= 1 or name.endswith(".bias"):
+                            no_decay_p.append(p)
+                        else:
+                            decay_p.append(p)
+                if decay_p:
+                    groups.append({"params": decay_p, "lr": stage_lr, "weight_decay": float(weight_decay)})
+                if no_decay_p:
+                    groups.append({"params": no_decay_p, "lr": stage_lr, "weight_decay": 0.0})
+        else:
+            backbone_params = [p for p in self.backbone_features.parameters() if p.requires_grad]
+            if backbone_params:
+                groups.append({"params": backbone_params, "lr": float(lr_backbone), "weight_decay": float(weight_decay)})
+
         head_params: List[nn.Parameter] = []
         for mod in (self.fpn, self.shared_proj, self.class_heads, self.anatomy_head, self.qa_head, self.seg_decoder):
             head_params.extend([p for p in mod.parameters() if p.requires_grad])
-
-        groups: List[Dict[str, object]] = []
-        if backbone_params:
-            groups.append({"params": backbone_params, "lr": float(lr_backbone), "weight_decay": float(weight_decay)})
         if head_params:
             groups.append({"params": head_params, "lr": float(lr_head), "weight_decay": float(weight_decay)})
         return groups
+
+    @staticmethod
+    def _ms_linear_head(seq: nn.Sequential, x: torch.Tensor, k: int) -> torch.Tensor:
+        if (not seq.training) or k <= 1 or torch.jit.is_tracing():
+            return seq(x)
+        h = seq[2](seq[1](seq[0](x)))
+        drop = seq[3]
+        lin = seq[4]
+        out = lin(drop(h))
+        for _ in range(1, k):
+            out = out + lin(drop(h))
+        return out / float(k)
 
     def forward(self, x: torch.Tensor) -> Dict[str, torch.Tensor]:
         c3, c4, c5 = self._extract_pyramid(x)
@@ -194,8 +312,8 @@ class SpectraLHIV22Net(nn.Module):
             ],
             dim=1,
         )
-        anatomy_logits = self.anatomy_head(p_cat)
-        qa_logits = self.qa_head(p_cat)
+        anatomy_logits = self._ms_linear_head(self.anatomy_head, p_cat, self.num_ms_dropout)
+        qa_logits = self._ms_linear_head(self.qa_head, p_cat, self.num_ms_dropout)
 
         return {
             "pathology_logits": pathology_logits,
