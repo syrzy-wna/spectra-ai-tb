@@ -554,6 +554,17 @@ def _parse_vindr_global_labels_csv(
     return out
 
 
+def _safe_float(val: Any, default: float) -> float:
+    """Safely convert CSV cell value to float, treating None/NaN/empty as default."""
+    if val is None or pd.isna(val):
+        return float(default)
+    try:
+        out = float(val)
+        return float(default) if np.isnan(out) else out
+    except (TypeError, ValueError):
+        return float(default)
+
+
 def collect_vindr_cxr_records_v2_2(
     vindr_csv: Optional[Path],
     image_dir: Path,
@@ -567,8 +578,12 @@ def collect_vindr_cxr_records_v2_2(
     When `global_labels_csv` is supplied, multi-reader `Tuberculosis` votes map deterministically:
     `>= tb_min_consensus_votes` (default `2/3`) -> `1`, unanimous `0/3` -> `0`, ambiguous `1/3` -> `-9`.
     """
-    if not image_dir.exists():
+    if image_dir is None or not Path(image_dir).exists():
         return []
+    image_dir = Path(image_dir)
+    if not any(p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTS for p in image_dir.rglob("*")):
+        return []
+
     global_meta: Dict[str, Dict[str, Any]] = {}
     if global_labels_csv is not None and Path(global_labels_csv).is_file():
         global_meta = _parse_vindr_global_labels_csv(
@@ -579,6 +594,24 @@ def collect_vindr_cxr_records_v2_2(
 
     grouped: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     meta_width_map: Dict[str, float] = {}
+    meta_candidates: List[Path] = []
+    if vindr_csv is not None:
+        meta_candidates.extend([Path(vindr_csv).parent / "train_meta.csv", Path(vindr_csv).parent / "test_meta.csv"])
+    meta_candidates.extend([
+        image_dir / "train_meta.csv",
+        image_dir.parent / "train_meta.csv",
+        image_dir / "test_meta.csv",
+        image_dir.parent / "test_meta.csv",
+    ])
+    for meta_csv_p in meta_candidates:
+        if meta_csv_p.is_file():
+            mdf = pd.read_csv(meta_csv_p)
+            for _, mrow in mdf.iterrows():
+                miid = str(mrow.get("image_id") or "")
+                dim1 = mrow.get("dim1")
+                if miid and dim1 is not None and not pd.isna(dim1):
+                    meta_width_map[miid] = float(dim1)
+
     if vindr_csv is not None and Path(vindr_csv).exists():
         df = pd.read_csv(vindr_csv)
         cols_low = {str(c).strip().lower() for c in df.columns}
@@ -587,15 +620,6 @@ def collect_vindr_cxr_records_v2_2(
                 f"VinDr CSV {Path(vindr_csv).name} missing required 'class_name'/'image_id' columns "
                 f"(got {sorted(cols_low)}); refuse to load train_meta.csv."
             )
-        meta_csv_p = Path(vindr_csv).parent / "train_meta.csv"
-        if meta_csv_p.exists():
-            mdf = pd.read_csv(meta_csv_p)
-            for _, mrow in mdf.iterrows():
-                miid = str(mrow.get("image_id") or "")
-                dim1 = mrow.get("dim1")
-                if miid and dim1 is not None and not pd.isna(dim1):
-                    meta_width_map[miid] = float(dim1)
-
         for _, row in df.iterrows():
             iid = str(row.get("image_id") or "")
             if iid:
@@ -655,15 +679,16 @@ def collect_vindr_cxr_records_v2_2(
         has_box_disease = False
         for r in rows:
             cname = str(r.get("class_name") or "").strip().lower()
-            w_img = float(r.get("img_width") or r.get("width") or meta_width_map.get(iid) or 1024.0)
+            w_img = _safe_float(r.get("img_width"), _safe_float(r.get("width"), meta_width_map.get(iid, 1024.0)))
             if cname == "pleural effusion":
                 has_box_disease = True
-                xmin = float(r.get("x_min") or 0.0)
-                xmax = float(r.get("x_max") or xmin)
+                xmin = _safe_float(r.get("x_min"), 0.0)
+                xmax = _safe_float(r.get("x_max"), xmin)
                 cx = 0.5 * (xmin + xmax) / max(w_img, 1.0)
                 side = "PLEURA_EFFUSION_RIGHT" if cx < 0.5 else "PLEURA_EFFUSION_LEFT"
                 targets[side] = LABEL_POSITIVE
-                boxes.append({"label": side, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
+                if r.get("x_min") is not None and not pd.isna(r.get("x_min")):
+                    boxes.append({"label": side, "xyxy": [r.get("x_min"), r.get("y_min"), r.get("x_max"), r.get("y_max")]})
             elif cname in vindr_map and vindr_map[cname] != "__NO_FINDING__":
                 has_box_disease = True
                 v_lbl = vindr_map[cname]
@@ -1774,40 +1799,58 @@ def _cli() -> None:
         vault.add_directory(args.rm_audit_dir, tier="external_holdout")
 
     raw: List[Dict[str, Any]] = []
+    source_counts: Dict[str, int] = {}
     if args.tbx11k_dir:
-        raw.extend(collect_tbx11k_records_v2_2(args.tbx11k_dir, args.tbx11k_csv))
+        recs = collect_tbx11k_records_v2_2(args.tbx11k_dir, args.tbx11k_csv)
+        source_counts["TBX11K"] = len(recs)
+        raw.extend(recs)
     if args.rahman_tb_dir:
-        raw.extend(collect_rahman_tb_records_v2_3(args.rahman_tb_dir))
+        recs = collect_rahman_tb_records_v2_3(args.rahman_tb_dir)
+        source_counts["Rahman_TB"] = len(recs)
+        raw.extend(recs)
     if args.siim_dir:
-        raw.extend(collect_siim_acr_pneumothorax_v2_2(args.siim_dir, args.siim_csv))
+        recs = collect_siim_acr_pneumothorax_v2_2(args.siim_dir, args.siim_csv)
+        source_counts["SIIM_ACR_Pneumothorax"] = len(recs)
+        raw.extend(recs)
     if args.vindr_dir and (args.vindr_csv or args.vindr_global_csv):
-        raw.extend(
-            collect_vindr_cxr_records_v2_2(
-                args.vindr_csv,
-                args.vindr_dir,
-                global_labels_csv=args.vindr_global_csv,
-            )
+        recs = collect_vindr_cxr_records_v2_2(
+            args.vindr_csv,
+            args.vindr_dir,
+            global_labels_csv=args.vindr_global_csv,
         )
+        source_counts["VinDr_CXR_train"] = len(recs)
+        raw.extend(recs)
     if args.vindr_test_dir and (args.vindr_test_csv or args.vindr_test_global_csv):
-        raw.extend(
-            collect_vindr_cxr_records_v2_2(
-                args.vindr_test_csv,
-                args.vindr_test_dir,
-                global_labels_csv=args.vindr_test_global_csv,
-                allow_preaggregated_global_tb=True,
-            )
+        recs = collect_vindr_cxr_records_v2_2(
+            args.vindr_test_csv,
+            args.vindr_test_dir,
+            global_labels_csv=args.vindr_test_global_csv,
+            allow_preaggregated_global_tb=True,
         )
+        source_counts["VinDr_CXR_test"] = len(recs)
+        raw.extend(recs)
     if args.india_dadb_dir:
-        raw.extend(collect_india_dadb_records_v2_5(args.india_dadb_dir))
+        recs = collect_india_dadb_records_v2_5(args.india_dadb_dir)
+        source_counts["India_NITRD_DADB"] = len(recs)
+        raw.extend(recs)
     if args.node21_csv and args.node21_dir:
-        raw.extend(collect_node21_records_v2_2(args.node21_csv, args.node21_dir))
+        recs = collect_node21_records_v2_2(args.node21_csv, args.node21_dir)
+        source_counts["NODE21"] = len(recs)
+        raw.extend(recs)
     if args.nih_meta:
-        raw.extend(collect_nih14_relabeled_v2_2(args.nih_meta, allow_nih_pneumothorax=args.allow_nih_pneumothorax))
+        recs = collect_nih14_relabeled_v2_2(args.nih_meta, allow_nih_pneumothorax=args.allow_nih_pneumothorax)
+        source_counts["NIH_ChestXray14_Relabeled"] = len(recs)
+        raw.extend(recs)
     if args.chexpert_csv and args.chexpert_root:
-        raw.extend(collect_chexpert_records_v2_2(args.chexpert_csv, args.chexpert_root, args.chexpert_policy))
+        recs = collect_chexpert_records_v2_2(args.chexpert_csv, args.chexpert_root, args.chexpert_policy)
+        source_counts["CheXpert"] = len(recs)
+        raw.extend(recs)
     if args.padchest_csv and args.padchest_dir:
-        raw.extend(collect_padchest_records_v2_2(args.padchest_csv, args.padchest_dir))
+        recs = collect_padchest_records_v2_2(args.padchest_csv, args.padchest_dir)
+        source_counts["PadChest"] = len(recs)
+        raw.extend(recs)
 
+    print("[COLLECTED_RAW_COUNTS]", json.dumps(source_counts), flush=True)
     res = build_dataset_v2_2(
         raw_records=raw,
         output_dir=args.output_dir,

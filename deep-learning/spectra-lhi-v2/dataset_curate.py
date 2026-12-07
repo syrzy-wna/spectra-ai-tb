@@ -59,6 +59,18 @@ def _load_gray_for_hash(path: Path) -> Optional[np.ndarray]:
 
             ds = pydicom.dcmread(str(path))
             arr = ds.pixel_array.astype(np.float32)
+            slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+            arr = arr * slope + intercept
+            try:
+                from pydicom.pixel_data_handlers.util import apply_voi_lut
+
+                arr = apply_voi_lut(arr, ds).astype(np.float32)
+            except Exception:
+                pass
+            photometric = str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).upper()
+            if photometric == "MONOCHROME1":
+                arr = float(np.max(arr)) - arr
             p1, p99 = np.percentile(arr, [1.0, 99.0])
             denom = max(p99 - p1, 1e-6)
             norm = np.clip((arr - p1) / denom, 0.0, 1.0)

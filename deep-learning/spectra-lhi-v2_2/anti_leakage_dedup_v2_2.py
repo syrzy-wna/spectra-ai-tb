@@ -100,11 +100,15 @@ class Tier1AndHoldoutExclusionVault:
         dhash_hamming_thr: int = 12,
         phash_corroborated_thr: int = 4,
         dhash64_hamming_thr: Optional[int] = None,
+        dhash64_corroborated_phash_thr: Optional[int] = None,
     ) -> None:
         self.phash_hamming_thr = int(phash_hamming_thr)
         self.phash_corroborated_thr = int(phash_corroborated_thr)
         self.dhash_hamming_thr = int(dhash_hamming_thr)
         self.dhash64_hamming_thr = None if dhash64_hamming_thr is None else int(dhash64_hamming_thr)
+        self.dhash64_corroborated_phash_thr = (
+            None if dhash64_corroborated_phash_thr is None else int(dhash64_corroborated_phash_thr)
+        )
         self.entries: List[Dict[str, Any]] = []
         self.sha256_map: Dict[str, Dict[str, Any]] = {}
         self.phash_buckets: Dict[int, List[int]] = {}
@@ -112,12 +116,13 @@ class Tier1AndHoldoutExclusionVault:
 
     @classmethod
     def for_v2_5(cls) -> "Tier1AndHoldoutExclusionVault":
-        """Strict v2.5 vault enforcing SHA-256 + pHash64 <= 6 + dHash64 <= 6 + dHash256 <= 12."""
+        """Strict v2.5 vault: SHA-256 + pHash64<=6 + corroborated (dHash64<=6 & pHash64<=8) + dHash256<=12."""
         return cls(
             phash_hamming_thr=6,
             dhash_hamming_thr=12,
             phash_corroborated_thr=6,
             dhash64_hamming_thr=6,
+            dhash64_corroborated_phash_thr=8,
         )
 
     def add_image(self, img_path: Path, tier: str = "tier1_shenzhen_montgomery") -> bool:
@@ -228,11 +233,18 @@ class Tier1AndHoldoutExclusionVault:
                     hamming_distance(cand_dh64, entry["dhash64"]),
                     hamming_distance(cand_dh64, entry["dhash64_flip"]),
                 )
-                if d64_dist <= self.dhash64_hamming_thr:
+                corroborated_ok = (
+                    True
+                    if self.dhash64_corroborated_phash_thr is None
+                    else (p_dist <= self.dhash64_corroborated_phash_thr)
+                )
+                if d64_dist <= self.dhash64_hamming_thr and corroborated_ok:
                     return False, {
                         "reason": "perceptual_dhash64",
                         "distance": d64_dist,
+                        "phash_distance": p_dist,
                         "threshold": self.dhash64_hamming_thr,
+                        "corroborated_phash_threshold": self.dhash64_corroborated_phash_thr,
                         "matched_tier": entry["tier"],
                         "matched_file": entry["path"],
                     }
@@ -385,6 +397,7 @@ def filter_and_deduplicate_records(
             "phash_hard": vault.phash_hamming_thr,
             "phash_corroborated": vault.phash_corroborated_thr,
             "dhash64_hard": vault.dhash64_hamming_thr,
+            "dhash64_corroborated_phash_thr": vault.dhash64_corroborated_phash_thr,
             "dhash": vault.dhash_hamming_thr,
         },
         "sample_blocked": blocked_records[:25],

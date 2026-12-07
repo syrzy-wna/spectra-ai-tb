@@ -1276,7 +1276,62 @@ class TestSpectraV22Pipeline(unittest.TestCase):
             vault25 = Tier1AndHoldoutExclusionVault.for_v2_5()
             self.assertEqual(vault25.phash_hamming_thr, 6)
             self.assertEqual(vault25.dhash64_hamming_thr, 6)
+            self.assertEqual(vault25.dhash64_corroborated_phash_thr, 8)
             self.assertEqual(compute_dhash64(_make_synth_cxr(seed=1910, size=64)) >= 0, True)
+
+            # Verify corroborated dHash64<=6 rule: blocks pHash<=8 & dHash64<=6, does NOT false-prune when pHash>8
+            ref_v25 = root / "ref_v25.png"
+            cand_v25 = root / "cand_v25.png"
+            cv2.imwrite(str(ref_v25), _make_synth_cxr(seed=1920, size=128))
+            cv2.imwrite(str(cand_v25), _make_synth_cxr(seed=1921, size=128))
+            vault25.add_image(ref_v25, tier="tier1_shenzhen_montgomery")
+            r_ph = vault25.entries[0]["phash"]
+            r_dh64 = vault25.entries[0]["dhash64"]
+            r_dh256 = vault25.entries[0]["dhash"]
+            ok_corr_block, info_corr = vault25.check_candidate(
+                cand_v25,
+                sha256="f" * 64,
+                phash=r_ph ^ ((1 << 7) - 1),
+                dhash=r_dh256 ^ ((1 << 40) - 1),
+                dhash64=r_dh64 ^ ((1 << 4) - 1),
+            )
+            self.assertFalse(ok_corr_block)
+            self.assertEqual(info_corr["reason"], "perceptual_dhash64")
+            ok_no_false_prune, _ = vault25.check_candidate(
+                cand_v25,
+                sha256="f" * 64,
+                phash=r_ph ^ ((1 << 14) - 1),
+                dhash=r_dh256 ^ ((1 << 40) - 1),
+                dhash64=r_dh64 ^ ((1 << 4) - 1),
+            )
+            self.assertTrue(ok_no_false_prune)
+
+            # Verify VinDr fallback: annotations_train.csv in vindr_global/, train_meta.csv in vindr_cxr/, & NaN x_min
+            vg_dir = root / "vindr_global"
+            vc_dir = root / "vindr_cxr"
+            (vc_dir / "train").mkdir(parents=True)
+            vg_dir.mkdir(parents=True)
+            cv2.imwrite(str(vc_dir / "train" / "vg_0.png"), _make_synth_cxr(seed=1930, size=64))
+            (vc_dir / "train_meta.csv").write_text("image_id,dim0,dim1\nvg_0,512,512\n", encoding="utf-8")
+            ann_csv = vg_dir / "annotations_train.csv"
+            ann_csv.write_text(
+                "image_id,rad_id,class_name,x_min,y_min,x_max,y_max\n"
+                "vg_0,R1,Pleural effusion,10,10,50,50\n"
+                "vg_0,R2,No finding,,,,\n",
+                encoding="utf-8",
+            )
+            gl_csv = vg_dir / "image_labels_train.csv"
+            gl_csv.write_text(
+                "image_id,rad_id,Tuberculosis,No finding\n"
+                "vg_0,R1,1,0\nvg_0,R2,1,0\nvg_0,R3,0,1\n",
+                encoding="utf-8",
+            )
+            vg_recs = collect_vindr_cxr_records_v2_2(ann_csv, vc_dir / "train", global_labels_csv=gl_csv)
+            self.assertEqual(len(vg_recs), 1)
+            self.assertEqual(vg_recs[0]["targets"]["TB_ACT_INFILTRATE"], LABEL_POSITIVE)
+            self.assertEqual(vg_recs[0]["targets"]["PLEURA_EFFUSION_RIGHT"], LABEL_POSITIVE)
+            # Non-existent or empty vindr dir returns [] cleanly
+            self.assertEqual(collect_vindr_cxr_records_v2_2(ann_csv, root / "missing_test_dir"), [])
 
             # validate_manifest_sanity_v2_5 passes multi-hospital TB and rejects positive-only domain shortcut
             non_tb_active = [c for c in V24_REQUIRED_ACTIVE_CLASSES if c != "TB_ACT_INFILTRATE"]
@@ -1459,7 +1514,9 @@ class TestSpectraV22Pipeline(unittest.TestCase):
             self.assertIn("VinDr_CXR", th["cross_hospital_tb_transfer"])
 
     def test_23_v2_5_bootstrap_95ci_and_colab_notebook_audit(self) -> None:
-        """Verify stratified 1000-iter bootstrap 95% CIs and SPECTRA_v2_5_Train_Colab_Pro.ipynb invariants."""
+        """Verify stratified bootstrap 95% CIs and SPECTRA_v2_5_Train_Colab_Pro.ipynb AST/cache/fix invariants."""
+        import ast
+
         y = np.array([1] * 60 + [0] * 60, dtype=np.int64)
         p = np.concatenate([np.linspace(0.45, 0.98, 60), np.linspace(0.02, 0.55, 60)])
         ci = compute_stratified_bootstrap_ci(y, p, thr=0.50, n_boot=200, seed=42)
@@ -1473,12 +1530,22 @@ class TestSpectraV22Pipeline(unittest.TestCase):
         nb_path = V2_2_DIR / "SPECTRA_v2_5_Train_Colab_Pro.ipynb"
         self.assertTrue(nb_path.is_file())
         nb_obj = json.loads(nb_path.read_text(encoding="utf-8"))
+        for idx, cell in enumerate(nb_obj.get("cells", [])):
+            if cell.get("cell_type") == "code":
+                ast.parse("".join(cell.get("source", [])), filename=f"SPECTRA_v2_5_cell_{idx}.py")
         nb_text = "\n".join("".join(cell.get("source", [])) for cell in nb_obj.get("cells", []))
         self.assertNotIn("tawsifurrahman/tuberculosis-tb-chest-xray-dataset", nb_text)
         self.assertNotIn("frapa/tbcnn", nb_text)
+        self.assertIn("SPECTRA_CACHE_5TB/raw_zips", nb_text)
         self.assertIn("MyDrive/SPECTRA_v2_5", nb_text)
+        self.assertIn("_SHARDS_COMPLETE.json", nb_text)
+        self.assertIn("_run_streamed", nb_text)
+        self.assertIn("pylibjpeg", nb_text)
+        self.assertIn("imagehash", nb_text)
+        self.assertIn("albumentations", nb_text)
         self.assertIn("v2.5-training", nb_text)
         self.assertIn("tuktuai/vindr-physionet-annotations", nb_text)
+        self.assertIn("annotations_train.csv", nb_text)
         self.assertIn("vbookshelf/da-and-db-tb-chest-x-ray-datasets", nb_text)
         self.assertIn("convnext_tiny_in22k", nb_text)
         self.assertIn("use_ema=True", nb_text)
