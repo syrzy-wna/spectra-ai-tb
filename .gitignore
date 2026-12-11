@@ -67,6 +67,7 @@ deep-learning/spectra-lhi-v2_2/artifacts_v2_5/*
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/shortcut_audit_v2.5.json
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/**
+deep-learning/spectra-lhi-v2_6/artifacts_v2_6/*
 deep-learning/spectra-lhi-v2_2/tier1_vault_readonly/
 deep-learning/spectra-lhi-v2_2/shards*/
 
