@@ -2,6 +2,9 @@
 # SPECTRA-LHI v2.6 Turnkey Colab Pro L4 Training, Calibration, LoRA Merge & Tier-1 Evaluation Runner
 set -euo pipefail
 
+export HF_HUB_DISABLE_XET=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+
 REPO_DIR="${REPO_DIR:-/content/spectra-ai-tb}"
 DRIVE_V25_DIR="${DRIVE_V25_DIR:-/content/drive/MyDrive/SPECTRA_v2_5}"
 DRIVE_V26_DIR="${DRIVE_V26_DIR:-/content/drive/MyDrive/SPECTRA_v2_6}"

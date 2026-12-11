@@ -264,6 +264,9 @@ class RadDinoTrainAugmentorV26:
         blur_or_sharpen_prob: float = 0.30,
         downscale_sim_prob: float = 0.35,
         downscale_min_px: int = 256,
+        corner_cutout_prob: float = 0.50,
+        corner_cutout_frac_range: Tuple[float, float] = (0.10, 0.14),
+        corner_cutout_max_corners: int = 2,
         seed: int = 42,
     ) -> None:
         self.max_rotate_deg = float(max_rotate_deg)
@@ -275,6 +278,9 @@ class RadDinoTrainAugmentorV26:
         self.blur_or_sharpen_prob = float(blur_or_sharpen_prob)
         self.downscale_sim_prob = float(downscale_sim_prob)
         self.downscale_min_px = int(downscale_min_px)
+        self.corner_cutout_prob = float(corner_cutout_prob)
+        self.corner_cutout_frac_range = (float(corner_cutout_frac_range[0]), float(corner_cutout_frac_range[1]))
+        self.corner_cutout_max_corners = max(1, min(4, int(corner_cutout_max_corners)))
         self.rng = np.random.default_rng(seed)
 
     def __call__(self, gray_u8_518: np.ndarray) -> np.ndarray:
@@ -328,4 +334,24 @@ class RadDinoTrainAugmentorV26:
             b_add = float(self.rng.uniform(self.brightness_range[0], self.brightness_range[1]))
             f01 = np.clip((f01 - 0.5) * c_mult + 0.5 + b_add, 0.0, 1.0)
 
-        return np.clip(f01 * 255.0, 0, 255).astype(np.uint8)
+        out_u8 = np.clip(f01 * 255.0, 0, 255).astype(np.uint8)
+
+        # 5. Train-only Random Corner Cutout (1-2 corners, 10%-14% W/H) disrupting PA ERECT / L-R stamps
+        if self.rng.random() < self.corner_cutout_prob:
+            n_corners = int(self.rng.integers(1, self.corner_cutout_max_corners + 1))
+            chosen_corners = self.rng.choice(4, size=n_corners, replace=False)
+            fill_val = 0 if self.rng.random() < 0.5 else int(round(float(np.median(out_u8))))
+            lo_f, hi_f = self.corner_cutout_frac_range
+            for corner_id in chosen_corners:
+                ch = max(4, int(round(float(self.rng.uniform(lo_f, hi_f)) * h)))
+                cw = max(4, int(round(float(self.rng.uniform(lo_f, hi_f)) * w)))
+                if int(corner_id) == 0:  # top-left
+                    out_u8[:ch, :cw] = fill_val
+                elif int(corner_id) == 1:  # top-right
+                    out_u8[:ch, w - cw :] = fill_val
+                elif int(corner_id) == 2:  # bottom-left
+                    out_u8[h - ch :, :cw] = fill_val
+                else:  # bottom-right
+                    out_u8[h - ch :, w - cw :] = fill_val
+
+        return out_u8

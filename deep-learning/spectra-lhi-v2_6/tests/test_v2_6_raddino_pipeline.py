@@ -38,6 +38,7 @@ from spectra_lhi_v2_6.preprocessing_v2_6 import (  # noqa: E402
     V26PreprocessConfig,
     detect_and_fix_inverted_polarity,
     lung_roi_crop_safe_v26,
+    prepare_raddino_uint8_518,
     preprocess_gray_to_raddino_tensor,
 )
 from spectra_lhi_v2_6.train_raddino_v2_6 import MaskedBalancedBCELossV26, train_raddino_v2_6  # noqa: E402
@@ -138,6 +139,38 @@ class TestSpectraV26RadDinoPipeline(unittest.TestCase):
         asym[100:400, 60:180] = 220
         asym_aug = aug(asym)
         self.assertGreater(float(np.mean(asym_aug[:, :259])), float(np.mean(asym_aug[:, 259:])) + 30.0)
+
+        # Train-only Random Corner Cutout masks stamped corners during training while leaving eval untouched
+        stamped = np.full((518, 518), 110, dtype=np.uint8)
+        stamped[:40, :40] = 250
+        stamped[:40, -40:] = 250
+        stamped[-40:, :40] = 250
+        stamped[-40:, -40:] = 250
+        eval_u8 = prepare_raddino_uint8_518(stamped, cfg=V26PreprocessConfig(apply_lung_roi_crop=False, apply_pct_clip_1_99=False))
+        for corner in (eval_u8[:25, :25], eval_u8[:25, -25:], eval_u8[-25:, :25], eval_u8[-25:, -25:]):
+            self.assertEqual(int(np.min(corner)), 250)
+
+        cutout_aug = RadDinoTrainAugmentorV26(
+            max_rotate_deg=0.0,
+            max_shift_frac=0.0,
+            scale_range=(1.0, 1.0),
+            gamma_range=(1.0, 1.0),
+            brightness_range=(0.0, 0.0),
+            contrast_range=(1.0, 1.0),
+            blur_or_sharpen_prob=0.0,
+            downscale_sim_prob=0.0,
+            corner_cutout_prob=1.0,
+            corner_cutout_frac_range=(0.10, 0.14),
+            corner_cutout_max_corners=2,
+            seed=11,
+        )
+        aug_u8 = cutout_aug(stamped)
+        masked_corners = sum(
+            1
+            for corner in (aug_u8[:40, :40], aug_u8[:40, -40:], aug_u8[-40:, :40], aug_u8[-40:, -40:])
+            if int(np.min(corner)) < 200
+        )
+        self.assertIn(masked_corners, (1, 2))
 
     def test_03_temperature_calibration_restores_ptx_spn_and_guards_normal_fp(self) -> None:
         rng = np.random.default_rng(123)
