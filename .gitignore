@@ -5,9 +5,13 @@
 *.pt
 *.pth
 *.npz
+*.safetensors
 *.tflite
 *.zip
+.venv*/
 deep-learning/**/*.ts
+deep-learning/**/tier1_cache*/
+deep-learning/**/hf_cache/
 app-movil/backend-cnn/**/*.ts
 **/artifacts*/**/*.ts
 
@@ -61,6 +65,8 @@ deep-learning/spectra-lhi-v2_2/artifacts_v2_5/*
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/experiment_log.json
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/dedup_verification_report_v2.5.json
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/shortcut_audit_v2.5.json
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/
+!deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/**
 deep-learning/spectra-lhi-v2_2/tier1_vault_readonly/
 deep-learning/spectra-lhi-v2_2/shards*/
 
