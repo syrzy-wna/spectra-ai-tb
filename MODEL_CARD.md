@@ -1,7 +1,8 @@
 # Model Card — SPECTRA-LHI v2.5 (Multi-Hospital Anti-Shortcut Release Candidate)
 
-> **Target Branch:** `v2.5-training` (branched from `v2.4-training` @ `43bcee2`; `MyDrive/SPECTRA_v2_5/`)  
-> **Multi-Hospital Architecture (`v2.5`):** `convnext_tiny_in22k` (`timm` `convnext_tiny.fb_in22k_ft_in1k_384` + `torchvision` fallback), `ModelEMA (0.999)`, `5x` Multi-Sample Dropout, `LLRD=0.75`, deterministic dark-border auto-trim, cardiac-situs-safe augmentation (`hflip_prob=0.0`, JPEG/downscale compression sim, margin Cutout), `TBX11K` + `VinDr-CXR` (PhysioNet 3-rad `>=2/3` consensus) + `India_NITRD_DADB` balanced TB supervision, `val_normal_only_fp <= 0.5%` PTX banner guard, and worst-hospital composite selection. Live `v2.1.1-prod` on Cloud Run remains untouched pending `v2.5` GPU training & Tier-1 validation.
+> **Target Branch:** `v2.5-training` (`MyDrive/SPECTRA_v2_5/`)  
+> **Colab Pro Training & Calibration Status:** `COMPLETE` (Epoch 8 best, `convnext_tiny_in22k` + FPN 512px, `ModelEMA 0.999`, `5x` Multi-Sample Dropout, `LLRD 0.75`; `val_macro_auroc = 0.8816`, `val_tb = 0.9726` across `TBX11K 0.9633` / `VinDr 0.9735` / `India NITRD 0.9100`, `val_pneumo = 0.9369`, `val_spn = 0.7922`; `9` heads calibrated `< 0.05` ECE10, `8` suppressed incl. `CRIT_PNEUMOTHORAX` `0.06878` and `CA_SPN_NODULE` `0.09197`)  
+> **Round 3 Tier-1 Gate Verdict (`2026-12-11`):** `NO_GO (Core Tier-1 Threshold Gate Not Met)` — `7/13` automated checks passed (`zero_tier1_leakage=PASS`, **first anti-saturation `PASS` at `3.75%`**; balanced cross-hospital `Shenzhen AUROC 0.8415` / `Montgomery AUROC 0.8345` / `Combined AUPRC 0.8758` / `Sens 0.7640`); live `v2.1.1-prod` on Cloud Run remains untouched (`spectrapkdkn-00024-g6q`).
 
 ---
 
@@ -80,4 +81,11 @@
 | **`v2.4` Tier-1 Combined (`n=800`, Zero Refit)** | **PTB AUROC `0.7837`**, AUPRC `0.7584` (`NO_GO`, `7/13`) | Locked `89.6%`: Sens `0.6218`, Spec `0.8916`, PPV `0.8478`, NPV `0.7084`, ECE10 `0.20533` (`20%`: Sens `0.7640` / Spec `0.6182`) |
 | **`v2.4` Tier-1 Anti-Saturation (`<= 5%` 1-d.p.)** | **`9.75%` at `0.2%` (`FAIL`), `3` at `88/99`** | `305` unique 1-d.p. bins (vs `223` in `v2.3`); `3/800` at `88.0%`/`99.0%` |
 | **`v2.4` Normal PTX Banner FP (`>= 4.3%`)** | **`3.69%` (`15 / 406`)**, clinical `>=10.9%`: `0.49%` | TB+ subset PTX banner FP: `14.97%` (`59 / 394`); clinical `>=10.9%`: `5.58%` (`22 / 394`) |
+| **`v2.5` Val Macro / Cross-Hospital TB (Epoch 8)** | **`0.8816`** (`PTB 0.9726`, `PTX 0.9369`, `SPN 0.7922`) | `TBX11K 0.9633` / `VinDr 0.9735` / `India NITRD 0.9100`; `9` heads `<0.05` ECE10, `8` suppressed (`PTX 0.06878`, `SPN 0.09197` > `0.05`) |
+| **`v2.5` Exclusion Vault Audit (`50,724` scanned)** | **`0` leaked (`3,788` pHash64 + `4,891` dHash64 + `2,167` dupes)** | `39,878` clean retained (`TBX11K` `3,106` `s*`, `VinDr` `>=2/3` TB+, `India NITRD`, `0` Rahman, `0` Tier-1 leaked) |
+| **`v2.5` Tier-1 Montgomery (`n=138`, Zero Refit)** | **PTB AUROC `0.8345`** (`0.7567`–`0.9011`), AUPRC `0.8441` | Locked `4.5%`: Sens `0.8793` (`0.7931`–`0.9655`), Spec `0.3875` (`0.2750`–`0.4875`), PPV `0.5100`, ECE10 `0.14224` (`20%`: `0.6207` / `0.9250`) |
+| **`v2.5` Tier-1 Shenzhen (`n=662`, Zero Refit)** | **PTB AUROC `0.8415`** (`0.8090`–`0.8732`), AUPRC `0.8880` | Locked `4.5%`: Sens `0.7440` (`0.6964`–`0.7917`), Spec `0.7975` (`0.7515`–`0.8405`), PPV `0.7911`, ECE10 `0.22327` (`20%`: `0.6131` / `0.9663`) |
+| **`v2.5` Tier-1 Combined (`n=800`, Zero Refit)** | **PTB AUROC `0.8322`** (`0.8020`–`0.8609`), AUPRC `0.8758` (`NO_GO`, `7/13`) | Locked `4.5%`: Sens `0.7640` (`0.7208`–`0.8071`), Spec `0.7167` (`0.6724`–`0.7586`), PPV `0.7236`, NPV `0.7578`, ECE10 `0.20784` (`20%`: `0.6142` / `0.9581`) |
+| **`v2.5` Tier-1 Anti-Saturation (`<= 5%` 1-d.p.)** | **`3.75%` at `1.2%` (`PASS`)**, `3` at `88/99` | `285` unique 1-d.p. bins across 800 images (`3/800` at `88.0%`/`99.0%`) |
+| **`v2.5` Normal PTX Banner FP (`>= 65.5%`)** | **`0.00%` (`0 / 406`)**, clinical `>=25.2%`: `0.00%` | `CRIT_PNEUMOTHORAX` suppressed (`0.0`) at runtime because val `platt_ece10 = 0.06878 >= 0.05` |
 | External Holdouts (`Radiopaedia 30` / `RM 29`) | **`NOT_CACHED_LOCALLY`** | Offline holdout images not yet present locally |

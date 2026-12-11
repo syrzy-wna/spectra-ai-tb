@@ -1,0 +1,280 @@
+{
+  "manifest_path": "/content/drive/MyDrive/SPECTRA_v2_5/manifest/dataset_manifest_v2.2.jsonl",
+  "total_records": 39878,
+  "sources": {
+    "India_NITRD_DADB": {
+      "total_records": 229,
+      "tb_total_pos": 114,
+      "tb_total_neg": 115,
+      "val_tb_pos_fraction": 0.1491,
+      "single_class_tb_shortcut_risk": false,
+      "splits": {
+        "train": {
+          "total": 161,
+          "tb_pos": 80,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 81,
+          "tb_neg_total": 81,
+          "tb_masked": 0
+        },
+        "val": {
+          "total": 34,
+          "tb_pos": 17,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 17,
+          "tb_neg_total": 17,
+          "tb_masked": 0
+        },
+        "internal_test": {
+          "total": 34,
+          "tb_pos": 17,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 17,
+          "tb_neg_total": 17,
+          "tb_masked": 0
+        }
+      },
+      "image_stats": {
+        "sampled_images": 87,
+        "aspect_ratio_p10_p50_p90": [
+          0.8204,
+          1.0,
+          1.0
+        ],
+        "dark_border_ratio_p50_p90": [
+          0.4149,
+          0.5686
+        ],
+        "intensity_p05_median": 0.0,
+        "intensity_p50_median": 0.6314,
+        "intensity_p95_median": 0.8706
+      },
+      "pathology_positive_counts": {
+        "TB_ACT_INFILTRATE": 114
+      }
+    },
+    "NIH_ChestXray14_Relabeled": {
+      "total_records": 9231,
+      "tb_total_pos": 0,
+      "tb_total_neg": 0,
+      "val_tb_pos_fraction": 0.0,
+      "single_class_tb_shortcut_risk": false,
+      "splits": {
+        "train": {
+          "total": 6528,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 6528
+        },
+        "val": {
+          "total": 1185,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 1185
+        },
+        "internal_test": {
+          "total": 1518,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 1518
+        }
+      },
+      "image_stats": {
+        "sampled_images": 150,
+        "aspect_ratio_p10_p50_p90": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "dark_border_ratio_p50_p90": [
+          0.1242,
+          0.3936
+        ],
+        "intensity_p05_median": 0.051,
+        "intensity_p50_median": 0.5137,
+        "intensity_p95_median": 0.8275
+      },
+      "pathology_positive_counts": {
+        "CA_MASS": 946,
+        "CA_SPN_NODULE": 1117,
+        "CARDIO_CARDIOMEGALY": 789,
+        "AIR_HYPERINFLATION": 440,
+        "TB_ACT_CONSOLIDATION": 1302,
+        "TB_INACT_FIBROSIS": 542
+      }
+    },
+    "SIIM_ACR_Pneumothorax": {
+      "total_records": 10878,
+      "tb_total_pos": 0,
+      "tb_total_neg": 0,
+      "val_tb_pos_fraction": 0.0,
+      "single_class_tb_shortcut_risk": false,
+      "splits": {
+        "train": {
+          "total": 7614,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 7614
+        },
+        "val": {
+          "total": 1632,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 1632
+        },
+        "internal_test": {
+          "total": 1632,
+          "tb_pos": 0,
+          "tb_neg_hard": 0,
+          "tb_neg_healthy": 0,
+          "tb_neg_total": 0,
+          "tb_masked": 1632
+        }
+      },
+      "image_stats": {
+        "sampled_images": 150,
+        "aspect_ratio_p10_p50_p90": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "dark_border_ratio_p50_p90": [
+          0.1749,
+          0.4026
+        ],
+        "intensity_p05_median": 0.0392,
+        "intensity_p50_median": 0.4922,
+        "intensity_p95_median": 0.8353
+      },
+      "pathology_positive_counts": {
+        "CRIT_PNEUMOTHORAX": 2472
+      }
+    },
+    "TBX11K": {
+      "total_records": 5646,
+      "tb_total_pos": 468,
+      "tb_total_neg": 5056,
+      "val_tb_pos_fraction": 0.1496,
+      "single_class_tb_shortcut_risk": false,
+      "splits": {
+        "train": {
+          "total": 3954,
+          "tb_pos": 328,
+          "tb_neg_hard": 2174,
+          "tb_neg_healthy": 1366,
+          "tb_neg_total": 3540,
+          "tb_masked": 86
+        },
+        "val": {
+          "total": 846,
+          "tb_pos": 70,
+          "tb_neg_hard": 466,
+          "tb_neg_healthy": 292,
+          "tb_neg_total": 758,
+          "tb_masked": 18
+        },
+        "internal_test": {
+          "total": 846,
+          "tb_pos": 70,
+          "tb_neg_hard": 466,
+          "tb_neg_healthy": 292,
+          "tb_neg_total": 758,
+          "tb_masked": 18
+        }
+      },
+      "image_stats": {
+        "sampled_images": 150,
+        "aspect_ratio_p10_p50_p90": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "dark_border_ratio_p50_p90": [
+          0.2701,
+          0.5117
+        ],
+        "intensity_p05_median": 0.0078,
+        "intensity_p50_median": 0.5824,
+        "intensity_p95_median": 0.8569
+      },
+      "pathology_positive_counts": {
+        "TB_INACT_FIBROSIS": 122,
+        "TB_ACT_INFILTRATE": 468
+      }
+    },
+    "VinDr_CXR": {
+      "total_records": 13894,
+      "tb_total_pos": 506,
+      "tb_total_neg": 13171,
+      "val_tb_pos_fraction": 0.1502,
+      "single_class_tb_shortcut_risk": false,
+      "splits": {
+        "train": {
+          "total": 9724,
+          "tb_pos": 354,
+          "tb_neg_hard": 2691,
+          "tb_neg_healthy": 6530,
+          "tb_neg_total": 9221,
+          "tb_masked": 149
+        },
+        "val": {
+          "total": 2085,
+          "tb_pos": 76,
+          "tb_neg_hard": 576,
+          "tb_neg_healthy": 1399,
+          "tb_neg_total": 1975,
+          "tb_masked": 34
+        },
+        "internal_test": {
+          "total": 2085,
+          "tb_pos": 76,
+          "tb_neg_hard": 576,
+          "tb_neg_healthy": 1399,
+          "tb_neg_total": 1975,
+          "tb_masked": 34
+        }
+      },
+      "image_stats": {
+        "sampled_images": 150,
+        "aspect_ratio_p10_p50_p90": [
+          1.0,
+          1.0,
+          1.0
+        ],
+        "dark_border_ratio_p50_p90": [
+          0.1873,
+          0.4856
+        ],
+        "intensity_p05_median": 0.0431,
+        "intensity_p50_median": 0.6392,
+        "intensity_p95_median": 0.8863
+      },
+      "pathology_positive_counts": {
+        "TB_ACT_INFILTRATE": 506,
+        "TB_ACT_CONSOLIDATION": 401,
+        "CA_SPN_NODULE": 843,
+        "CA_MASS": 182,
+        "TB_INACT_FIBROSIS": 1466,
+        "ILD_RETICULAR": 532,
+        "CARDIO_CARDIOMEGALY": 2253,
+        "PLEURA_EFFUSION_RIGHT": 692,
+        "PLEURA_EFFUSION_LEFT": 538,
+        "TB_INACT_CALCIFICATION": 532,
+        "AIR_HYPERINFLATION": 28,
+        "CRIT_PNEUMOTHORAX": 98
+      }
+    }
+  },
+  "shortcut_warnings": [],
+  "passed": true
+}

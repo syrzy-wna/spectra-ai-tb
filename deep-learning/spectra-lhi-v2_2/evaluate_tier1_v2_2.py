@@ -12,21 +12,27 @@ ZIP immediately so local SSD free space remains protected.
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, deque
+import concurrent.futures
 import csv
 import datetime
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
+import time
 import urllib.request
 import zipfile
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+import zlib
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
+import requests
 import torch
 import yaml
 
@@ -207,6 +213,258 @@ def _saturation_summary(probs: Sequence[float]) -> Dict[str, Any]:
     }
 
 
+_RANGE_USER_AGENT = "SPECTRA-LHI-Tier1-Validator/2.5"
+_THREAD_LOCAL_HTTP = threading.local()
+
+
+def _get_thread_requests_session() -> requests.Session:
+    sess = getattr(_THREAD_LOCAL_HTTP, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": _RANGE_USER_AGENT})
+        _THREAD_LOCAL_HTTP.session = sess
+    return sess
+
+
+def _resolve_range_target(session: requests.Session, url: str, timeout: Tuple[int, int] = (15, 30)) -> Tuple[str, int]:
+    resp = session.get(url, headers={"Range": "bytes=0-15"}, timeout=timeout, allow_redirects=True)
+    try:
+        if resp.status_code != 206:
+            raise RuntimeError(f"HTTP Range not supported (status={resp.status_code}) for {url}")
+        content_range = str(resp.headers.get("Content-Range") or "")
+        m = re.search(r"/(\d+)$", content_range.strip())
+        if not m:
+            raise RuntimeError(f"Missing total size in Content-Range '{content_range}' for {url}")
+        return str(resp.url), int(m.group(1))
+    finally:
+        resp.close()
+
+
+class _HTTPRangeFile(io.RawIOBase):
+    """Seekable read-only file-like object backed by HTTP 206 Range requests."""
+
+    def __init__(self, orig_url: str, final_url: str, total_size: int, session: Optional[requests.Session] = None) -> None:
+        super().__init__()
+        self.orig_url = orig_url
+        self.final_url = final_url
+        self.total_size = int(total_size)
+        self.pos = 0
+        self.session = session or requests.Session()
+        self.session.headers.update({"User-Agent": _RANGE_USER_AGENT})
+
+    def seekable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_SET:
+            new_pos = int(offset)
+        elif whence == io.SEEK_CUR:
+            new_pos = self.pos + int(offset)
+        elif whence == io.SEEK_END:
+            new_pos = self.total_size + int(offset)
+        else:
+            raise ValueError(f"Unsupported whence={whence}")
+        if new_pos < 0:
+            raise ValueError(f"Negative seek position: {new_pos}")
+        self.pos = new_pos
+        return self.pos
+
+    def tell(self) -> int:
+        return self.pos
+
+    def readinto(self, b: bytearray | memoryview) -> int:
+        if self.pos >= self.total_size:
+            return 0
+        req_len = len(b)
+        if req_len <= 0:
+            return 0
+        end = min(self.total_size - 1, self.pos + req_len - 1)
+        last_exc: Optional[Exception] = None
+        for attempt in range(4):
+            try:
+                resp = self.session.get(
+                    self.final_url,
+                    headers={"Range": f"bytes={self.pos}-{end}"},
+                    timeout=(15, 60),
+                )
+                try:
+                    if resp.status_code in (401, 403, 410):
+                        self.final_url, _ = _resolve_range_target(self.session, self.orig_url)
+                        continue
+                    if resp.status_code not in (200, 206):
+                        raise RuntimeError(f"Range read failed: HTTP {resp.status_code}")
+                    data = resp.content
+                finally:
+                    resp.close()
+                n = min(len(data), req_len)
+                b[:n] = data[:n]
+                self.pos += n
+                return n
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(min(6.0, 0.75 * (2 ** attempt)))
+        raise RuntimeError(f"HTTP Range read failed after retries: {last_exc}")
+
+
+def _inspect_remote_zip(
+    url: str,
+    filename_re: re.Pattern[str],
+) -> Tuple[str, int, List[Tuple[str, int, str, int, int, int, int]]]:
+    sess = requests.Session()
+    sess.headers.update({"User-Agent": _RANGE_USER_AGENT})
+    try:
+        final_url, total_size = _resolve_range_target(sess, url)
+        range_f = _HTTPRangeFile(url, final_url, total_size, session=sess)
+        with zipfile.ZipFile(io.BufferedReader(range_f, buffer_size=262144), "r") as zf:
+            seen: Dict[str, Tuple[int, str, int, int, int, int]] = {}
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if info.is_dir():
+                    continue
+                low = info.filename.lower()
+                if "__macosx" in low or "mask" in low or "manualmask" in low:
+                    continue
+                base = Path(info.filename).name
+                m = filename_re.match(base)
+                if not m:
+                    continue
+                if base not in seen:
+                    seen[base] = (
+                        int(m.group(1)),
+                        info.filename,
+                        int(info.header_offset),
+                        int(info.compress_size),
+                        int(info.compress_type),
+                        int(info.CRC) & 0xFFFFFFFF,
+                    )
+        entries = [(k, *seen[k]) for k in sorted(seen.keys())]
+        return final_url, total_size, entries
+    finally:
+        sess.close()
+
+
+def _fetch_remote_zip_entry(
+    orig_url: str,
+    state: Dict[str, Any],
+    state_lock: threading.Lock,
+    entry: Tuple[str, int, str, int, int, int, int],
+) -> Tuple[str, int, bytes]:
+    basename, label, member_name, header_offset, compress_size, compress_type, expected_crc = entry
+    sess = _get_thread_requests_session()
+    total_size = int(state["total_size"])
+    est_header = 30 + len(member_name.encode("utf-8", errors="ignore")) + 512
+    fetch_end = min(total_size - 1, header_offset + est_header + compress_size)
+
+    def _range_get(start_byte: int, end_byte: int) -> bytes:
+        last_exc: Optional[Exception] = None
+        for attempt in range(4):
+            with state_lock:
+                target_url = str(state["final_url"])
+            try:
+                resp = sess.get(
+                    target_url,
+                    headers={"Range": f"bytes={start_byte}-{end_byte}"},
+                    timeout=(15, 60),
+                )
+                try:
+                    if resp.status_code in (401, 403, 410):
+                        new_url, new_size = _resolve_range_target(sess, orig_url)
+                        with state_lock:
+                            state["final_url"] = new_url
+                            state["total_size"] = new_size
+                        continue
+                    if resp.status_code not in (200, 206):
+                        raise RuntimeError(f"HTTP {resp.status_code} fetching {basename}")
+                    return resp.content
+                finally:
+                    resp.close()
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 3:
+                    time.sleep(min(6.0, 0.75 * (2 ** attempt)))
+        raise RuntimeError(f"Failed fetching remote ZIP entry {basename} after retries: {last_exc}")
+
+    buf = _range_get(header_offset, fetch_end)
+    if len(buf) < 30 or buf[:4] != b"PK\x03\x04":
+        raise RuntimeError(f"Invalid local ZIP header signature for {basename}")
+    fname_len = int.from_bytes(buf[26:28], "little")
+    extra_len = int.from_bytes(buf[28:30], "little")
+    data_start = 30 + fname_len + extra_len
+    need_end = data_start + compress_size
+    if len(buf) < need_end:
+        tail_start = header_offset + len(buf)
+        tail_end = min(total_size - 1, header_offset + need_end - 1)
+        buf = buf + _range_get(tail_start, tail_end)
+
+    comp_bytes = buf[data_start : data_start + compress_size]
+    if len(comp_bytes) != compress_size:
+        raise RuntimeError(f"Truncated payload for {basename}: {len(comp_bytes)} != {compress_size}")
+
+    if compress_type == zipfile.ZIP_STORED:
+        raw_bytes = comp_bytes
+    elif compress_type == zipfile.ZIP_DEFLATED:
+        raw_bytes = zlib.decompress(comp_bytes, -zlib.MAX_WBITS)
+    else:
+        raise RuntimeError(f"Unsupported ZIP compression method {compress_type} for {basename}")
+
+    actual_crc = zlib.crc32(raw_bytes) & 0xFFFFFFFF
+    if actual_crc != expected_crc:
+        raise RuntimeError(f"CRC32 mismatch for {basename}: got 0x{actual_crc:08x}, expected 0x{expected_crc:08x}")
+    return basename, label, raw_bytes
+
+
+def _prepare_remote_zip_stream(
+    urls: Sequence[str],
+    filename_re: re.Pattern[str],
+    expected_total: int,
+    expected_pos: int,
+    expected_neg: int,
+    max_workers: int = 2,
+) -> Tuple[str, Iterable[Tuple[str, int, bytes]]]:
+    last_err: Optional[Exception] = None
+    for url in urls:
+        try:
+            final_url, total_size, entries = _inspect_remote_zip(url, filename_re)
+            if len(entries) != expected_total:
+                raise RuntimeError(f"Expected {expected_total} remote ZIP entries, got {len(entries)}")
+            n_pos = sum(1 for e in entries if e[1] == 1)
+            n_neg = sum(1 for e in entries if e[1] == 0)
+            if n_pos != expected_pos or n_neg != expected_neg:
+                raise RuntimeError(f"Remote ZIP count mismatch: pos={n_pos}, neg={n_neg}")
+            print(
+                f"[STREAM] Streaming {len(entries)} entries ({total_size / (1024 * 1024):.1f} MB remote ZIP) "
+                f"via HTTP 206 Range requests from {url} (0 disk bytes)...",
+                flush=True,
+            )
+            state: Dict[str, Any] = {"final_url": final_url, "total_size": total_size}
+            state_lock = threading.Lock()
+
+            def _gen() -> Iterable[Tuple[str, int, bytes]]:
+                max_in_flight = max(max_workers * 4, 8)
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
+                    pending: deque = deque()
+                    idx = 0
+                    while idx < len(entries) and len(pending) < max_in_flight:
+                        pending.append(pool.submit(_fetch_remote_zip_entry, url, state, state_lock, entries[idx]))
+                        idx += 1
+                    while pending:
+                        fut = pending.popleft()
+                        item = fut.result()
+                        if idx < len(entries):
+                            pending.append(pool.submit(_fetch_remote_zip_entry, url, state, state_lock, entries[idx]))
+                            idx += 1
+                        yield item
+
+            return f"stream:{url}", _gen()
+        except Exception as exc:
+            last_err = exc
+            print(f"[WARN] Remote Range inspection failed for {url}: {exc}", flush=True)
+    raise RuntimeError(f"Remote HTTP Range streaming unavailable across all mirrors: {last_err}")
+
+
 def _download_with_fallback(urls: Sequence[str], dest_zip: Path) -> str:
     dest_zip.parent.mkdir(parents=True, exist_ok=True)
     last_err: Optional[Exception] = None
@@ -217,7 +475,7 @@ def _download_with_fallback(urls: Sequence[str], dest_zip: Path) -> str:
                 tmp_part.unlink()
             print(f"[DOWNLOAD] Fetching {url} -> {dest_zip.name}", flush=True)
             req = urllib.request.Request(url, headers={"User-Agent": "SPECTRA-LHI-Tier1-Validator/2.2"})
-            with urllib.request.urlopen(req, timeout=180) as resp:
+            with urllib.request.urlopen(req, timeout=60) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
                 downloaded = 0
                 next_log_mb = 250
@@ -389,15 +647,19 @@ def _iter_cohort_from_dir(root_dir: Path, filename_re: re.Pattern[str]) -> List[
 
 def evaluate_cohort_records(
     cohort_name: str,
-    samples: Sequence[Tuple[str, int, bytes]],
+    samples: Iterable[Tuple[str, int, bytes]],
     evaluator: LockedV22Evaluator,
     batch_size: int = 8,
     n_boot: int = 1000,
     eval_tta: bool = False,
+    total_expected: Optional[int] = None,
 ) -> Dict[str, Any]:
     tb_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
     ptx_idx = PATHOLOGY_LABELS.index("CRIT_PNEUMOTHORAX")
     sup_idxs = [PATHOLOGY_LABELS.index(c) for c in evaluator.suppressed_classes]
+
+    if total_expected is None and isinstance(samples, Sequence):
+        total_expected = len(samples)
 
     y_tb_list: List[int] = []
     p_tb_list: List[float] = []
@@ -408,6 +670,21 @@ def evaluate_cohort_records(
 
     buf_imgs: List[np.ndarray] = []
     t0 = datetime.datetime.now(datetime.timezone.utc)
+    seen_count = 0
+
+    def _flush_batch() -> None:
+        nonlocal sup_max_val
+        if not buf_imgs:
+            return
+        cal_probs = evaluator.predict_batch(buf_imgs)
+        p_tb_list.extend(cal_probs[:, tb_idx].tolist())
+        p_ptx_list.extend(cal_probs[:, ptx_idx].tolist())
+        if eval_tta:
+            tta_probs = evaluator.predict_batch_tta_2view(buf_imgs)
+            p_tb_tta_list.extend(tta_probs[:, tb_idx].tolist())
+        if sup_idxs:
+            sup_max_val = max(sup_max_val, float(np.max(np.abs(cal_probs[:, sup_idxs]))))
+        buf_imgs.clear()
 
     for idx, (fname, lbl, raw_bytes) in enumerate(samples, start=1):
         arr = np.frombuffer(raw_bytes, dtype=np.uint8)
@@ -417,19 +694,19 @@ def evaluate_cohort_records(
         hashes.append(hashlib.sha256(raw_bytes).hexdigest())
         y_tb_list.append(int(lbl))
         buf_imgs.append(gray)
+        seen_count = idx
 
-        if len(buf_imgs) >= batch_size or idx == len(samples):
-            cal_probs = evaluator.predict_batch(buf_imgs)
-            p_tb_list.extend(cal_probs[:, tb_idx].tolist())
-            p_ptx_list.extend(cal_probs[:, ptx_idx].tolist())
-            if eval_tta:
-                tta_probs = evaluator.predict_batch_tta_2view(buf_imgs)
-                p_tb_tta_list.extend(tta_probs[:, tb_idx].tolist())
-            if sup_idxs:
-                sup_max_val = max(sup_max_val, float(np.max(np.abs(cal_probs[:, sup_idxs]))))
-            buf_imgs.clear()
-            if idx % 50 == 0 or idx == len(samples):
-                print(f"  [{cohort_name}] {idx}/{len(samples)} evaluated...", flush=True)
+        if len(buf_imgs) >= batch_size:
+            _flush_batch()
+        if idx % 50 == 0 or (total_expected is not None and idx == total_expected):
+            denom_s = str(total_expected) if total_expected is not None else "?"
+            print(f"  [{cohort_name}] {idx}/{denom_s} evaluated...", flush=True)
+
+    _flush_batch()
+    if total_expected is not None and seen_count != total_expected:
+        raise RuntimeError(f"Expected {total_expected} streamed {cohort_name} CXRs, got {seen_count}")
+    if total_expected is None and seen_count > 0 and seen_count % 50 != 0:
+        print(f"  [{cohort_name}] {seen_count}/{seen_count} evaluated...", flush=True)
 
     elapsed_s = (datetime.datetime.now(datetime.timezone.utc) - t0).total_seconds()
     y_tb = np.asarray(y_tb_list, dtype=np.int64)
@@ -956,35 +1233,65 @@ def run_tier1_validation(
 
     for cname, spec in TIER1_COHORT_SOURCES.items():
         local_dir = vault_dir / cname.lower()
-        samples: List[Tuple[str, int, bytes]] = []
+        samples_iter: Iterable[Tuple[str, int, bytes]] = []
         source_used = "local_cache"
+        expected_total = int(spec["expected_total"])
+        expected_pos = int(spec["expected_pos"])
+        expected_neg = int(spec["expected_neg"])
+        used_stream = False
+
         if local_dir.exists():
-            samples = _iter_cohort_from_dir(local_dir, spec["pattern"])
-        if len(samples) != spec["expected_total"]:
-            zip_p = vault_dir / spec["zip_name"]
-            source_used = _download_with_fallback(spec["urls"], zip_p)
+            local_samples = _iter_cohort_from_dir(local_dir, spec["pattern"])
+            if len(local_samples) == expected_total:
+                n_pos = sum(1 for _, l, _ in local_samples if l == 1)
+                n_neg = sum(1 for _, l, _ in local_samples if l == 0)
+                if n_pos != expected_pos or n_neg != expected_neg:
+                    raise RuntimeError(f"{cname} count mismatch: pos={n_pos}, neg={n_neg}")
+                samples_iter = local_samples
+
+        if not samples_iter:
             try:
-                samples = _iter_cohort_from_zip(zip_p, spec["pattern"])
-            finally:
-                if zip_p.exists():
-                    zip_p.unlink()
-                    print(f"[CLEANUP] Deleted temporary archive {zip_p.name} to preserve SSD space.", flush=True)
+                source_used, samples_iter = _prepare_remote_zip_stream(
+                    spec["urls"],
+                    spec["pattern"],
+                    expected_total=expected_total,
+                    expected_pos=expected_pos,
+                    expected_neg=expected_neg,
+                    max_workers=2,
+                )
+                used_stream = True
+            except Exception as exc:
+                print(f"[WARN] Remote Range stream fallback to full ZIP download for {cname}: {exc}", flush=True)
+                zip_p = vault_dir / spec["zip_name"]
+                source_used = _download_with_fallback(spec["urls"], zip_p)
+                try:
+                    full_samples = _iter_cohort_from_zip(zip_p, spec["pattern"])
+                finally:
+                    if zip_p.exists():
+                        zip_p.unlink()
+                        print(f"[CLEANUP] Deleted temporary archive {zip_p.name} to preserve SSD space.", flush=True)
+                if len(full_samples) != expected_total:
+                    raise RuntimeError(f"Expected {expected_total} {cname} CXRs, got {len(full_samples)}")
+                n_pos = sum(1 for _, l, _ in full_samples if l == 1)
+                n_neg = sum(1 for _, l, _ in full_samples if l == 0)
+                if n_pos != expected_pos or n_neg != expected_neg:
+                    raise RuntimeError(f"{cname} count mismatch: pos={n_pos}, neg={n_neg}")
+                samples_iter = full_samples
 
-        if len(samples) != spec["expected_total"]:
-            raise RuntimeError(f"Expected {spec['expected_total']} {cname} CXRs, got {len(samples)}")
-        n_pos = sum(1 for _, l, _ in samples if l == 1)
-        n_neg = sum(1 for _, l, _ in samples if l == 0)
-        if n_pos != spec["expected_pos"] or n_neg != spec["expected_neg"]:
-            raise RuntimeError(f"{cname} count mismatch: pos={n_pos}, neg={n_neg}")
-
-        print(f"[EVAL] Running locked {version_label} inference on {cname} ({len(samples)} CXRs: {n_pos} TB / {n_neg} Normal)...", flush=True)
+        print(
+            f"[EVAL] Running locked {version_label} inference on {cname} "
+            f"({expected_total} CXRs: {expected_pos} TB / {expected_neg} Normal"
+            f"{', zero-disk stream' if used_stream else ''})...",
+            flush=True,
+        )
         res = evaluate_cohort_records(
             cname,
-            samples,
+            samples_iter,
             evaluator=evaluator,
             batch_size=batch_size,
             n_boot=n_boot,
             eval_tta=eval_tta,
+            total_expected=expected_total,
         )
         res["metrics"]["source_url_or_dir"] = source_used
         cohort_results[cname] = res["metrics"]

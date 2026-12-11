@@ -54,7 +54,6 @@ deep-learning/spectra-lhi-v2_2/artifacts_v2_4/*
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_4/experiment_log.json
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_4/dedup_verification_report_v2.2.json
 deep-learning/spectra-lhi-v2_2/artifacts_v2_5/*
-!deep-learning/spectra-lhi-v2_2/artifacts_v2_5/calibrator_v2_2.npz
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/calibration_report_v2.2.csv
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/calibration_report_v2.5.csv
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/cross_hospital_tb_diagnostics_v2.5.json

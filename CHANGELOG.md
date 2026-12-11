@@ -2,6 +2,21 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.5.0-rc1] — 2026-12-11 (Round 3: Colab Pro `v2.5` Multi-Hospital Validation & Locked Tier-1 Gate)
+
+> **Colab Pro Training (`MyDrive/SPECTRA_v2_5/`):** Epoch 8 best (`composite_score = 0.89582`, `val_macro_auroc = 0.8816`, `val_tb = 0.9726`, `val_tb_tbx11k = 0.96329`, `val_tb_vindr = 0.97354`, `val_tb_india = 0.91003`, `val_pneumo = 0.9369`, `val_spn = 0.7922`; early-stopped at Epoch 16).  
+> **Governance Verdict:** **`NO_GO`** (`Core Tier-1 Threshold Gate Not Met` — passed 7/13 automated checks) — live `v2.1.1-prod` on Cloud Run (`main`), `feat/clinical-ai-cpg`, `v2.2-training`, `v2.3-training`, and `v2.4-training` remain untouched.
+
+### Added / Changed (Round 3 `v2.5`)
+- **Synced Locked `v2.5` Artifacts & Calibration (`artifacts_v2_5/`, `config/thresholds_v2.5.yaml`):** Verified zero Tier-1 leakage across `50,724` candidates (`39,878` clean retained; `3,788` blocked by `pHash64`, `4,891` by corroborated `dHash64`, `2,167` internal dupes removed; `0` Rahman; `0` Tier-1 leaked), keeping `spectra_lhi_v2_2.ts` (`143.7 MB`) and `calibrator_v2_2.npz` gitignored. Locked `TB_ACT_INFILTRATE = 4.5%` (`0.045`, val sens `0.9018`, spec `0.9233`; transfer: TBX11K `0.9000`/`0.9011`, VinDr `0.8816`/`0.9342`, India NITRD `1.0000`/`0.6471`) and `banner_threshold_pneumo = 65.5%` (`0.655`, val normal-only FP `0.479% <= 0.5%`). All 6 primary triage heads used `platt`, with `TB_ACT_INFILTRATE` ECE10 = `0.01592`, `TB_ACT_CONSOLIDATION` `0.03947`, `TB_INACT_FIBROSIS` `0.03308`, and `CA_MASS` `0.04830` (`9` active heads calibrated `< 0.05`); `CRIT_PNEUMOTHORAX` (`platt_ece10 = 0.06878`) and `CA_SPN_NODULE` (`platt_ece10 = 0.09197`) exceeded the `< 0.05` ECE gate and were therefore strictly suppressed (`0.0` / `None`) at runtime alongside the 6 unannotated heads (`8` total suppressed).
+- **Zero-Disk HTTP 206 Range Streaming (`evaluate_tier1_v2_2.py`):** Added `_inspect_remote_zip`, `_fetch_remote_zip_entry`, and `_prepare_remote_zip_stream` with CRC32 verification and full fallback to `_download_with_fallback`, preventing local `[Errno 28]` disk-exhaustion stalls on `3.5+ GB` remote archives.
+- **Locked Tier-1 External Validation (`evaluate_tier1_v2_2.py`, `tier1_validation_report_v2.5.md`, `tier1_validation_metrics_v2.5.json`):** Zero-refit evaluation on `800` Tier-1 CXRs with 1,000-iteration stratified bootstrap 95% CIs (`7/13` checks passed; **first version to pass anti-saturation `<= 5.0%`**):
+  - **Shenzhen (`n=662`):** PTB AUROC `0.8415` (`0.8090`–`0.8732`), AUPRC `0.8880`, Sens `0.7440` (`0.6964`–`0.7917`), Spec `0.7975` (`0.7515`–`0.8405`), PPV `0.7911`, NPV `0.7514`, ECE10 `0.22327`, max 1-d.p. `4.53%` (`1.2%`); read-only `50%/30%/20%` Sens `0.5238`/`0.5804`/`0.6131` (Spec `0.9939`/`0.9877`/`0.9663`).
+  - **Montgomery (`n=138`):** PTB AUROC `0.8345` (`0.7567`–`0.9011`), AUPRC `0.8441`, Sens `0.8793` (`0.7931`–`0.9655`), Spec `0.3875` (`0.2750`–`0.4875`), PPV `0.5100`, NPV `0.8158`, ECE10 `0.14224`, max 1-d.p. `2.90%` (`2.8%`); read-only `50%/30%/20%` Sens `0.5345`/`0.5690`/`0.6207` (Spec `0.9750`/`0.9375`/`0.9250`).
+  - **Combined (`n=800`):** PTB AUROC `0.8322` (`0.8020`–`0.8609`), AUPRC `0.8758`, Sens `0.7640` (`0.7208`–`0.8071`), Spec `0.7167` (`0.6724`–`0.7586`), PPV `0.7236` (`0.6921`–`0.7562`), NPV `0.7578` (`0.7234`–`0.7930`), ECE10 `0.20784` (`0.18556`–`0.22771`), `285` unique 1-d.p. bins with max identical rate **`3.75%`** (`PASS <= 5.0%`), `3/800` at `88.0%`/`99.0%`, and PTX Normal-only banner FP `0.00%` (`0/406`, `CRIT_PNEUMOTHORAX` suppressed at runtime due to val `platt_ece10=0.06878`).
+
+---
+
 ## [v2.5.0-prep] — 2026-12-07 (Branch `v2.5-training`: Multi-Hospital Anti-Shortcut Architecture & Colab Pro Pipeline)
 
 > **Baseline Preservation:** Live `v2.1.1-prod` (`main`), `feat/clinical-ai-cpg`, `v2.2-training` (`734fac5`), `v2.3-training` (`c4f7207`), and `v2.4-training` (`43bcee2`) remain completely untouched.  
