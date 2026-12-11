@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
+import json
 import math
 from pathlib import Path
 import sys
@@ -24,6 +26,8 @@ for _p in (str(V26_DIR), str(DL_ROOT), str(BACKEND_CNN_DIR), str(APP_MOVIL_DIR))
         sys.path.insert(0, _p)
 
 import _bootstrap_v2_6 as _v26_boot  # noqa: F401, E402
+if __package__ in (None, ""):
+    __package__ = "spectra_lhi_v2_6"
 from spectra_lhi_v2.ontology_v2 import PATHOLOGY_LABELS  # noqa: E402
 from . import V26_BACKBONE_ID, V26_HIDDEN_SIZE, V26_IMAGE_SIZE  # noqa: E402
 
@@ -320,3 +324,48 @@ def load_merged_inference_checkpoint(
     )
     net.load_state_dict(payload["state_dict"], strict=True)
     return net.to(map_location).eval()
+
+
+def merge_training_checkpoint_to_inference(
+    ckpt_path: Path | str,
+    output_path: Path | str,
+    map_location: str | torch.device = "cpu",
+) -> Dict[str, Any]:
+    """Load a LoRA training checkpoint (`best_v2_6.pt`) and merge adapters into base weights."""
+    ckpt = Path(ckpt_path)
+    out_p = Path(output_path)
+    payload = torch.load(str(ckpt), map_location=map_location, weights_only=False)
+    if payload.get("format") == "spectra_raddino_v2_6_merged":
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        if ckpt.resolve() != out_p.resolve():
+            torch.save(payload, out_p)
+        return {"merged_checkpoint_path": str(out_p), "size_mb": round(out_p.stat().st_size / (1024 * 1024), 2)}
+
+    cfg = payload.get("config") or {}
+    net = SpectraRadDinoV26Net(
+        model_id=str(cfg.get("backbone_id") or V26_BACKBONE_ID),
+        lora_r=int(cfg.get("lora_r", 16)),
+        lora_alpha=int(cfg.get("lora_alpha", 32)),
+        lora_dropout=float(cfg.get("lora_dropout", 0.05)),
+        head_dropout=float(cfg.get("head_dropout", 0.2)),
+        grad_checkpointing=False,
+    )
+    net.load_state_dict(payload["model_state_dict"], strict=True)
+    return net.merge_and_export_inference_checkpoint(out_p)
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="Merge SPECTRA-LHI v2.6 LoRA training checkpoint into standalone inference weights")
+    p.add_argument("--ckpt-path", type=Path, required=True)
+    p.add_argument("--output-path", type=Path, required=True)
+    return p
+
+
+def _cli() -> None:
+    args = build_arg_parser().parse_args()
+    res = merge_training_checkpoint_to_inference(ckpt_path=args.ckpt_path, output_path=args.output_path)
+    print(json.dumps(res, indent=2))
+
+
+if __name__ == "__main__":
+    _cli()

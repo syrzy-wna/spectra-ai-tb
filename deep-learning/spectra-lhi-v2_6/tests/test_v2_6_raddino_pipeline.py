@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 import sys
 import tempfile
 import unittest
@@ -26,11 +27,15 @@ for _p in (str(V2_6_DIR), str(DL_ROOT), str(V2_2_DIR), str(BACKEND_CNN), str(APP
 
 import _bootstrap_v2_6 as _v26_boot  # noqa: F401, E402
 from spectra_lhi_v2.ontology_v2 import LABEL_NEGATIVE, LABEL_POSITIVE, LABEL_UNANNOTATED, PATHOLOGY_LABELS  # noqa: E402
-from spectra_lhi_v2_6.calibrate_v2_6 import run_calibration_and_lock_v2_6  # noqa: E402
-from spectra_lhi_v2_6.evaluate_tier1_v2_6 import _readonly_scalar_temperature_diagnostic  # noqa: E402
+from spectra_lhi_v2_6.calibrate_v2_6 import build_arg_parser as cal_arg_parser, run_calibration_and_lock_v2_6  # noqa: E402
+from spectra_lhi_v2_6.evaluate_tier1_v2_6 import (  # noqa: E402
+    _readonly_scalar_temperature_diagnostic,
+    build_arg_parser as eval_arg_parser,
+)
 from spectra_lhi_v2_6.model_raddino_v2_6 import (  # noqa: E402
     RAD_DINO_LORA_TARGET_MODULES,
     SpectraRadDinoV26Net,
+    build_arg_parser as model_arg_parser,
     load_merged_inference_checkpoint,
 )
 from spectra_lhi_v2_6.preprocessing_v2_6 import (  # noqa: E402
@@ -41,7 +46,11 @@ from spectra_lhi_v2_6.preprocessing_v2_6 import (  # noqa: E402
     prepare_raddino_uint8_518,
     preprocess_gray_to_raddino_tensor,
 )
-from spectra_lhi_v2_6.train_raddino_v2_6 import MaskedBalancedBCELossV26, train_raddino_v2_6  # noqa: E402
+from spectra_lhi_v2_6.train_raddino_v2_6 import (  # noqa: E402
+    MaskedBalancedBCELossV26,
+    build_arg_parser as train_arg_parser,
+    train_raddino_v2_6,
+)
 
 
 def _make_tiny_dinov2(image_size: int = 56, patch_size: int = 14) -> Dinov2Model:
@@ -299,6 +308,84 @@ class TestSpectraV26RadDinoPipeline(unittest.TestCase):
                 backbone_override=_make_tiny_dinov2(image_size=518, patch_size=14),
             )
             self.assertEqual(len(out2["history"]), 2)
+
+    def test_05_colab_notebook_and_shell_runner_flags_match_argparse(self) -> None:
+        nb_path = V2_6_DIR / "SPECTRA_LHI_v2_6_Colab_L4.ipynb"
+        sh_path = V2_6_DIR / "colab_l4_run_v2_6.sh"
+        self.assertTrue(nb_path.is_file())
+        self.assertTrue(sh_path.is_file())
+
+        nb = json.loads(nb_path.read_text(encoding="utf-8"))
+        self.assertEqual(nb.get("nbformat"), 4)
+        self.assertEqual((nb.get("metadata") or {}).get("accelerator"), "GPU")
+        self.assertEqual(((nb.get("metadata") or {}).get("colab") or {}).get("gpuType"), "L4")
+
+        all_cells = nb.get("cells") or []
+        self.assertGreaterEqual(len(all_cells), 7)
+        md0 = "".join(all_cells[0].get("source") or [])
+        expected_url = "https://colab.research.google.com/github/syrzy-wna/spectra-ai-tb/blob/v2.6-raddino/deep-learning/spectra-lhi-v2_6/SPECTRA_LHI_v2_6_Colab_L4.ipynb"
+        self.assertIn(expected_url, md0)
+
+        code_sources = ["".join(c.get("source") or []) for c in all_cells if c.get("cell_type") == "code"]
+        self.assertEqual(len(code_sources), 6)
+        for idx, src in enumerate(code_sources):
+            compile(src, f"SPECTRA_LHI_v2_6_Colab_L4_cell_{idx + 1}.py", "exec")
+
+        sh_src = sh_path.read_text(encoding="utf-8")
+        nb_full = "\n".join(code_sources)
+
+        for corpus_name, text in (("notebook", nb_full), ("shell_runner", sh_src)):
+            for req_tok in (
+                "HF_HUB_DISABLE_XET",
+                "PYTORCH_CUDA_ALLOC_CONF",
+                "expandable_segments:True",
+                "STAGE1_TRAIN_DONE",
+                "STAGE2_CALIBRATE_DONE",
+                "STAGE3_TIER1_DONE",
+                "SPECTRA_LHI_v2_6_artifacts",
+                "SPECTRA_v2_5",
+            ):
+                self.assertIn(req_tok, text, f"{req_tok} missing in {corpus_name}")
+
+        # Verify every CLI flag passed to our 4 scripts matches live argparse options
+        parsers = {
+            "train_raddino_v2_6.py": set(train_arg_parser()._option_string_actions.keys()),
+            "calibrate_v2_6.py": set(cal_arg_parser()._option_string_actions.keys()),
+            "evaluate_tier1_v2_6.py": set(eval_arg_parser()._option_string_actions.keys()),
+            "model_raddino_v2_6.py": set(model_arg_parser()._option_string_actions.keys()),
+        }
+
+        # Extract notebook command blocks & check flags against parsers
+        expected_train_flags = {
+            "--manifest-jsonl", "--output-dir", "--dedup-report-json", "--epochs",
+            "--batch-size", "--grad-accum-steps", "--lr-lora", "--lr-head",
+            "--loss-type", "--label-smoothing", "--resume-if-exists", "--no-export-merged-on-best",
+        }
+        expected_cal_flags = {"--val-outputs-npz", "--artifact-dir", "--thresholds-yaml"}
+        expected_eval_flags = {
+            "--ckpt-path", "--calibrator-npz", "--thresholds-yaml", "--exp-log-json",
+            "--dedup-report-json", "--output-json", "--output-md", "--batch-size",
+            "--n-boot", "--local-cache-dir",
+        }
+        expected_merge_flags = {"--ckpt-path", "--output-path"}
+
+        self.assertTrue(expected_train_flags.issubset(parsers["train_raddino_v2_6.py"]))
+        self.assertTrue(expected_cal_flags.issubset(parsers["calibrate_v2_6.py"]))
+        self.assertTrue(expected_eval_flags.issubset(parsers["evaluate_tier1_v2_6.py"]))
+        self.assertTrue(expected_merge_flags.issubset(parsers["model_raddino_v2_6.py"]))
+
+        for flg in expected_train_flags | expected_cal_flags | expected_eval_flags | expected_merge_flags:
+            self.assertIn(flg, nb_full, f"Notebook missing CLI flag {flg}")
+            self.assertIn(flg, sh_src, f"Shell script missing CLI flag {flg}")
+
+        # Also validate every `--flag` token inside shell script command blocks for our 4 scripts
+        for script_name, valid_opts in parsers.items():
+            # Grab up to 15 lines after each invocation of script_name in sh_src
+            for m in re.finditer(re.escape(script_name) + r"([\s\S]{0,600}?)(?:\n\s*\n|\n\s*fi|\n\s*date)", sh_src):
+                block = m.group(1)
+                found_flags = set(re.findall(r"(--[a-z0-9-]+)", block))
+                unknown = found_flags - valid_opts
+                self.assertEqual(unknown, set(), f"Unknown flags {unknown} for {script_name} in sh_src")
 
 
 if __name__ == "__main__":

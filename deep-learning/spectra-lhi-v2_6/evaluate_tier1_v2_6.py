@@ -445,7 +445,7 @@ def evaluate_tier1_v2_6(
     return payload
 
 
-def _cli() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run Locked Zero-Refit Tier-1 External Validation on SPECTRA-LHI v2.6")
     p.add_argument("--ckpt-path", type=Path, required=True)
     p.add_argument("--calibrator-npz", type=Path, required=True)
@@ -457,7 +457,11 @@ def _cli() -> None:
     p.add_argument("--batch-size", type=int, default=16)
     p.add_argument("--n-boot", type=int, default=1000)
     p.add_argument("--local-cache-dir", type=Path, default=None)
-    args = p.parse_args()
+    return p
+
+
+def _cli() -> None:
+    args = build_arg_parser().parse_args()
 
     res = evaluate_tier1_v2_6(
         ckpt_path=args.ckpt_path,

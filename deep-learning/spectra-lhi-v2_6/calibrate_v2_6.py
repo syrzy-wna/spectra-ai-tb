@@ -314,14 +314,18 @@ def run_calibration_and_lock_v2_6(
     }
 
 
-def _cli() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Validate-only Temperature/Platt calibration for SPECTRA-LHI v2.6")
     p.add_argument("--val-outputs-npz", type=Path, required=True)
     p.add_argument("--artifact-dir", type=Path, required=True)
     p.add_argument("--thresholds-yaml", type=Path, default=REPO_ROOT / "config" / "thresholds_v2.6.yaml")
     p.add_argument("--ece-target", type=float, default=0.05)
     p.add_argument("--max-pneumo-normal-fp", type=float, default=0.005)
-    args = p.parse_args()
+    return p
+
+
+def _cli() -> None:
+    args = build_arg_parser().parse_args()
 
     out = run_calibration_and_lock_v2_6(
         val_outputs_npz=args.val_outputs_npz,

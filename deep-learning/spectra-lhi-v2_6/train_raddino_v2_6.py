@@ -691,7 +691,7 @@ def train_raddino_v2_6(
     }
 
 
-def _cli() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Train SPECTRA-LHI v2.6 (RAD-DINO + All-Linear LoRA)")
     p.add_argument("--manifest-jsonl", type=Path, required=True)
     p.add_argument("--output-dir", type=Path, required=True)
@@ -717,7 +717,12 @@ def _cli() -> None:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--resume-if-exists", action="store_true")
     p.add_argument("--no-grad-checkpointing", action="store_true")
-    args = p.parse_args()
+    p.add_argument("--no-export-merged-on-best", action="store_true")
+    return p
+
+
+def _cli() -> None:
+    args = build_arg_parser().parse_args()
 
     res = train_raddino_v2_6(
         manifest_jsonl=args.manifest_jsonl,
@@ -744,6 +749,7 @@ def _cli() -> None:
         seed=args.seed,
         resume_if_exists=args.resume_if_exists,
         grad_checkpointing=not args.no_grad_checkpointing,
+        export_merged_on_best=not args.no_export_merged_on_best,
     )
     print(json.dumps({"best_composite_score": res["best_composite_score"], "best_merged_ckpt": res["best_merged_ckpt"]}, indent=2))
 
