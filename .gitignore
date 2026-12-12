@@ -68,6 +68,15 @@ deep-learning/spectra-lhi-v2_2/artifacts_v2_5/*
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/
 !deep-learning/spectra-lhi-v2_2/artifacts_v2_5/diagnostics/**
 deep-learning/spectra-lhi-v2_6/artifacts_v2_6/*
+deep-learning/spectra-lhi-v2_6/local_release_v2_6_1/
+deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/*
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/thresholds_v2.6.yaml
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/calibration_report_v2.6.csv
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/cross_hospital_tb_diagnostics_v2.6.json
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/experiment_log_v2_6.json
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/tier1_validation_metrics_v2.6.json
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/tier1_validation_report_v2.6.md
+!deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/RELEASE_MANIFEST_v2.6.1.json
 deep-learning/spectra-lhi-v2_2/tier1_vault_readonly/
 deep-learning/spectra-lhi-v2_2/shards*/
 

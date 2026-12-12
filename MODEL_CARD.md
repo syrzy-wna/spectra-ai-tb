@@ -1,4 +1,24 @@
-# Model Card — SPECTRA-LHI v2.5 (Multi-Hospital Anti-Shortcut Release Candidate)
+# Model Card — SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 LoRA + Silent Shadow Release)
+
+> **Target Branch:** `v2.6-raddino` (`MyDrive/SPECTRA_LHI_v2_6_artifacts/RELEASE_V2_6_1_SHADOW_BUNDLE/`)  
+> **Backbone & Training Summary:** `microsoft/rad-dino` (`ViT-B/14` + All-Linear LoRA `r=16, alpha=32` merged into zero-PEFT `best_v2_6_merged.pt`, `348.104 MB`), `518x518` deterministic lung-ROI crop (`3%`) + `[1%, 99%]` percentile clip, `No HFlip`, Epoch 4 best (`val_macro_auroc = 0.9398`, `val_tb = 0.9848`, `val_tb_tbx11k = 0.9861`, `val_tb_vindr = 0.9831`, `val_tb_india = 0.8754`, `val_pneumo = 0.9778`, `val_spn = 0.8646`; `11` heads `< 0.05` ECE10 incl. `CRIT_PNEUMOTHORAX` `0.0174` & `CA_SPN_NODULE` `0.0389`).  
+> **Strict 13-Point Tier-1 Gate Verdict (`2026-12-12`):** **`CONDITIONAL_GO_PILOT_WITH_MO_REVIEW`** — **`11/13` checks passed** (Combined Tier-1 PTB **AUROC `0.9500` [`0.9323–0.9659`]**, Sens **`0.8909` (`89.1%`)**, Spec **`0.9163` (`91.6%`)**, PPV **`0.9117` (`91.2%`)**, NPV **`0.8964` (`89.6%`)**, Anti-Saturation **`4.75%` / `244` unique bins**, Normal PTX Banner FP **`0.00%` (`0/406`)**, **`0/50,724` leakage**). Deployed ONLY via feature-flagged **Silent Shadow Mode** (`SHADOW_V26_ENABLED=false` by default; live `v2.1.1-prod` unchanged).
+
+### `v2.1.1` -> `v2.5` -> `v2.6.1` Cross-Hospital Generalization Progression (Locked Zero-Refit Tier-1 `n=800`)
+
+| Version | Backbone / Key Change | Combined AUROC | Montgomery AUROC / Sens / Spec | Shenzhen AUROC / Sens / Spec | Combined Sens / Spec / PPV / NPV | ECE10 | Anti-Sat Max Bin (Unique) | Normal PTX Banner FP | PTX & SPN Heads (`Val ECE10`) | Leak-Free Audit |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`v2.1.1-prod`** (Live Baseline) | ConvNeXt-Tiny 512px | N/A (Blind Audit PPV `0.20`) | N/A | N/A | PPV `0.20` (Blind Audit) | N/A | Saturated (`88/99`) | N/A | PTX `0/3`, SPN `0/2` (Blind Audit) | Val contaminated (`SZ/MC` leak) |
+| **`v2.5-rc1`** (`v2.5-training`) | `convnext_tiny_in22k` + EMA + 3-Hospital Consensus | `0.8322` | `0.8345` / `0.8793` / `0.3875` | `0.8415` / `0.7440` / `0.7975` | `0.7640` / `0.7167` / `0.7236` / `0.7578` | `0.20784` | `3.75%` (`285`) | `0.00%` (suppressed) | Suppressed (`0.0688` / `0.0920`) | `0 / 50,724` |
+| **`v2.6.1`** (`v2.6-raddino`) | `microsoft/rad-dino` LoRA `518px` + `min_temp=1.0` + `0.96` Val Sens Rule | **`0.9500`** (`0.9323–0.9659`) | **`0.9226`** / `0.7931` / `0.8875` | **`0.9548`** / `0.9077` / `0.9233` | **`0.8909` / `0.9163` / `0.9117` / `0.8964`** | `0.15224` (`0.02773` prior-adj) | **`4.75%` (`244`)** | **`0.00%` (`0/406`)** | **Restored (`0.0174` / `0.0389`)** | **`0 / 50,724`** |
+
+**MO & FAST TB Governance Notes (`v2.6.1`):**
+1. **External Prevalence-Shift `ECE10` (`0.15224`):** Internal validation TB prevalence is `~5.6%` (`163/2,913`) whereas the frozen Tier-1 vault is `49.25%` (`394/800`). Under read-only scalar prior/temperature shift (`T=0.7975, delta=2.8773`), Tier-1 `ECE10` drops from `0.15224` to **`0.02773`**, confirming rank discrimination is intact (`AUROC 0.9500`) and external probability shift is benign Bayes prior shift. Pilot operation requires Medical Officer (MO) clinical review and local site-calibration (`>= 100` clinic CXRs) before threshold promotion.
+2. **Natural `88/99` Rounding Hits (`4/800 = 0.50%`):** `2/138` Montgomery and `2/662` Shenzhen scans naturally round to `88.0%` or `99.0%` after smooth parametric Platt scaling with **zero artificial ceiling clamps**.
+
+---
+
+# Historical Model Card — SPECTRA-LHI v2.5 (Multi-Hospital Anti-Shortcut Release Candidate)
 
 > **Target Branch:** `v2.5-training` (`MyDrive/SPECTRA_v2_5/`)  
 > **Colab Pro Training & Calibration Status:** `COMPLETE` (Epoch 8 best, `convnext_tiny_in22k` + FPN 512px, `ModelEMA 0.999`, `5x` Multi-Sample Dropout, `LLRD 0.75`; `val_macro_auroc = 0.8816`, `val_tb = 0.9726` across `TBX11K 0.9633` / `VinDr 0.9735` / `India NITRD 0.9100`, `val_pneumo = 0.9369`, `val_spn = 0.7922`; `9` heads calibrated `< 0.05` ECE10, `8` suppressed incl. `CRIT_PNEUMOTHORAX` `0.06878` and `CA_SPN_NODULE` `0.09197`)  

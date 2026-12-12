@@ -1,0 +1,66 @@
+{
+  "val_tb_auroc_overall": 0.98485,
+  "per_source": {
+    "India_NITRD_DADB": {
+      "val_tb_auroc": 0.87543,
+      "logit_quantiles_tb_pos": {
+        "n": 17,
+        "p10": 0.9221,
+        "p50": 4.5625,
+        "p90": 6.7
+      },
+      "logit_quantiles_tb_neg_sick_hard": null,
+      "logit_quantiles_tb_neg_healthy": {
+        "n": 17,
+        "p10": -3.5344,
+        "p50": -2.2344,
+        "p90": 3.2094
+      },
+      "threshold_transfer": null
+    },
+    "TBX11K": {
+      "val_tb_auroc": 0.98607,
+      "logit_quantiles_tb_pos": {
+        "n": 70,
+        "p10": -1.4633,
+        "p50": 3.6016,
+        "p90": 6.6312
+      },
+      "logit_quantiles_tb_neg_sick_hard": {
+        "n": 466,
+        "p10": -5.9219,
+        "p50": -4.5625,
+        "p90": -2.7266
+      },
+      "logit_quantiles_tb_neg_healthy": {
+        "n": 292,
+        "p10": -5.0906,
+        "p50": -4.25,
+        "p90": -3.4391
+      },
+      "threshold_transfer": null
+    },
+    "VinDr_CXR": {
+      "val_tb_auroc": 0.98314,
+      "logit_quantiles_tb_pos": {
+        "n": 76,
+        "p10": -1.125,
+        "p50": 2.2812,
+        "p90": 5.5312
+      },
+      "logit_quantiles_tb_neg_sick_hard": {
+        "n": 576,
+        "p10": -5.6719,
+        "p50": -4.1562,
+        "p90": -1.7969
+      },
+      "logit_quantiles_tb_neg_healthy": {
+        "n": 1399,
+        "p10": -5.2188,
+        "p50": -4.2812,
+        "p90": -3.375
+      },
+      "threshold_transfer": null
+    }
+  }
+}

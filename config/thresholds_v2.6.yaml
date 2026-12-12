@@ -1,0 +1,191 @@
+version: v2.6
+status: LOCKED_VALIDATION_V2_6
+locked_at_utc: '2026-12-12T10:54:49.174574+00:00'
+selection_policy:
+  ptb_and_pneumothorax_clinical: TB internal val sens_ge_0.96 (max spec >= 0.80)
+  banner_threshold_pneumo: normal_only_fp <= 0.005 & thr >= 0.08 (max sensitivity)
+  all_other_classes: maximize Youden J subject to validation specificity >= 0.80
+safety_banners:
+  banner_threshold_pneumo: 0.899
+  banner_threshold_pneumo_pct: 89.9
+  val_sensitivity: 0.4385
+  val_specificity: 0.9961
+  val_normal_only_fp_rate: 0.00479
+  val_normal_only_n: 2714
+  normal_fp_guard_enforced: true
+classes:
+  TB_ACT_INFILTRATE:
+    threshold: 0.036
+    threshold_pct: 3.6
+    sensitivity: 0.9632
+    specificity: 0.9309
+    youden_j: 0.8941
+    rule: sens_ge_0.96
+  TB_ACT_CONSOLIDATION:
+    threshold: 0.129
+    threshold_pct: 12.9
+    sensitivity: 0.7778
+    specificity: 0.8091
+    youden_j: 0.5868
+    rule: youden_spec_ge_0.80
+  TB_ACT_CAVITATION:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  TB_ACT_MILIARY:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  TB_ACT_HILAR_ADENOPATHY:
+    threshold: 0.5
+    threshold_pct: 50.0
+    rule: default_unannotated
+  TB_INACT_FIBROSIS:
+    threshold: 0.083
+    threshold_pct: 8.3
+    sensitivity: 0.8889
+    specificity: 0.8001
+    youden_j: 0.689
+    rule: youden_spec_ge_0.80
+  TB_INACT_CALCIFICATION:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  CA_SPN_NODULE:
+    threshold: 0.16
+    threshold_pct: 16.0
+    sensitivity: 0.7491
+    specificity: 0.8089
+    youden_j: 0.558
+    rule: youden_spec_ge_0.80
+  CA_MASS:
+    threshold: 0.103
+    threshold_pct: 10.3
+    sensitivity: 0.8323
+    specificity: 0.8681
+    youden_j: 0.7004
+    rule: youden_spec_ge_0.80
+  CA_MEDIASTINAL_WIDENING:
+    threshold: 0.5
+    sensitivity: null
+    specificity: null
+    youden_j: null
+    rule: youden_spec_ge_0.80
+  AIR_BRONCHIECTASIS:
+    threshold: 0.5
+    threshold_pct: 50.0
+    rule: default_unannotated
+  AIR_HYPERINFLATION:
+    threshold: 0.099
+    threshold_pct: 9.9
+    sensitivity: 0.8873
+    specificity: 0.9117
+    youden_j: 0.799
+    rule: youden_spec_ge_0.80
+  ILD_RETICULAR:
+    threshold: 0.039
+    threshold_pct: 3.9
+    sensitivity: 0.8974
+    specificity: 0.8296
+    youden_j: 0.727
+    rule: youden_spec_ge_0.80
+  CRIT_PNEUMOTHORAX:
+    threshold: 0.057
+    threshold_pct: 5.7
+    sensitivity: 0.9641
+    specificity: 0.8792
+    youden_j: 0.8433
+    rule: sens_ge_0.96
+  PLEURA_EFFUSION_RIGHT:
+    threshold: 0.181
+    threshold_pct: 18.1
+    sensitivity: 0.9381
+    specificity: 0.9526
+    youden_j: 0.8906
+    rule: youden_spec_ge_0.80
+  PLEURA_EFFUSION_LEFT:
+    threshold: 0.135
+    threshold_pct: 13.5
+    sensitivity: 0.8764
+    specificity: 0.9503
+    youden_j: 0.8267
+    rule: youden_spec_ge_0.80
+  CARDIO_CARDIOMEGALY:
+    threshold: 0.204
+    threshold_pct: 20.4
+    sensitivity: 0.8892
+    specificity: 0.9062
+    youden_j: 0.7953
+    rule: youden_spec_ge_0.80
+cross_hospital_tb_transfer:
+  India_NITRD_DADB:
+    val_tb_auroc: 0.87543
+    logit_quantiles_tb_pos:
+      n: 17
+      p10: 0.9221
+      p50: 4.5625
+      p90: 6.7
+    logit_quantiles_tb_neg_sick_hard: null
+    logit_quantiles_tb_neg_healthy:
+      n: 17
+      p10: -3.5344
+      p50: -2.2344
+      p90: 3.2094
+    threshold_transfer:
+      threshold: 0.036
+      sensitivity: 1.0
+      specificity: 0.4118
+      n_pos: 17
+      n_neg: 17
+  TBX11K:
+    val_tb_auroc: 0.98607
+    logit_quantiles_tb_pos:
+      n: 70
+      p10: -1.4633
+      p50: 3.6016
+      p90: 6.6312
+    logit_quantiles_tb_neg_sick_hard:
+      n: 466
+      p10: -5.9219
+      p50: -4.5625
+      p90: -2.7266
+    logit_quantiles_tb_neg_healthy:
+      n: 292
+      p10: -5.0906
+      p50: -4.25
+      p90: -3.4391
+    threshold_transfer:
+      threshold: 0.036
+      sensitivity: 0.9429
+      specificity: 0.938
+      n_pos: 70
+      n_neg: 758
+  VinDr_CXR:
+    val_tb_auroc: 0.98314
+    logit_quantiles_tb_pos:
+      n: 76
+      p10: -1.125
+      p50: 2.2812
+      p90: 5.5312
+    logit_quantiles_tb_neg_sick_hard:
+      n: 576
+      p10: -5.6719
+      p50: -4.1562
+      p90: -1.7969
+    logit_quantiles_tb_neg_healthy:
+      n: 1399
+      p10: -5.2188
+      p50: -4.2812
+      p90: -3.375
+    threshold_transfer:
+      threshold: 0.036
+      sensitivity: 0.9737
+      specificity: 0.9327
+      n_pos: 76
+      n_neg: 1975

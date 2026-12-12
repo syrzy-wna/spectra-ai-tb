@@ -2,6 +2,22 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.6.1-shadow-rc1] — 2026-12-12 (RAD-DINO Merged Bundle, Tier-1 `0.9500` AUROC & Silent Shadow Engine)
+
+> **Colab Pro L4 Training (`MyDrive/SPECTRA_LHI_v2_6_artifacts/RELEASE_V2_6_1_SHADOW_BUNDLE/`):** `microsoft/rad-dino` (`ViT-B/14` + All-Linear LoRA `r=16`, `alpha=32`, merged into zero-PEFT `best_v2_6_merged.pt` `348.104 MB`), Epoch 4 best (`val_macro_auroc = 0.9398`, `val_tb = 0.9848`, `val_tb_tbx11k = 0.98607`, `val_tb_vindr = 0.98314`, `val_tb_india = 0.87543`, `val_pneumo = 0.9778`, `val_spn = 0.8646`).  
+> **Governance Verdict:** **`CONDITIONAL_GO_PILOT_WITH_MO_REVIEW`** (`11/13` strict checks passed) — Deployed ONLY behind feature-flagged **Silent Shadow Mode** (`SHADOW_V26_ENABLED=false` by default). Live `v2.1.1-prod` on Cloud Run remains untouched.
+
+### Added / Changed (`v2.6.1`)
+- **Verified `RELEASE_V2_6_1_SHADOW_BUNDLE` & Backported `calibrate_v2_6.py`:** Downloaded and SHA256-verified all 10 release files against `RELEASE_MANIFEST_v2.6.1.json`, stored lightweight metadata/reports in `artifacts_v2_6_1/`, synced `config/thresholds_v2.6.yaml` (`TB_ACT_INFILTRATE = 3.6%`, `banner_threshold_pneumo = 89.9%` with val normal FP `0.479%`), enforced `min_temp = 1.0` in `fit_temperature_1d`, and backported `select_tb_triage_threshold_v2_6` (`val_sens >= 0.96` with `val_spec >= 0.80` -> `0.95 -> 0.93 -> 0.90` fallback). Restored **11 active calibrated heads** (`ECE10 < 0.05`), notably `CRIT_PNEUMOTHORAX` (`0.01741`) and `CA_SPN_NODULE` (`0.03889`).
+- **Locked Zero-Refit Tier-1 External Validation (`n=800`, 1,000 Bootstrap CIs):**
+  - **Combined (`n=800`):** PTB AUROC **`0.9500`** (`0.9323–0.9659`), AUPRC `0.9653`, Sens **`0.8909`** (`0.8604–0.9188`), Spec **`0.9163`** (`0.8891–0.9433`), PPV **`0.9117`**, NPV **`0.8964`**, Anti-Saturation **`4.75%` (`244` bins, `PASS <= 5%`)**, Normal PTX Banner FP **`0.00%` (`0/406`)**, `0/50,724` leakage (`39,878` clean).
+  - **Montgomery (`n=138`):** PTB AUROC **`0.9226`** (`0.8677–0.9679`), Sens `0.7931`, Spec `0.8875`, PPV `0.8364`, NPV `0.8554`, ECE10 `0.15817`.
+  - **Shenzhen (`n=662`):** PTB AUROC **`0.9548`** (`0.9370–0.9723`), Sens `0.9077`, Spec `0.9233`, PPV `0.9242`, NPV `0.9066`, ECE10 `0.15100`.
+  - **2 Remaining Strict-Gate Flags:** (1) `ECE10 = 0.15224` (`>= 0.08`) caused by val-to-Tier-1 prevalence shift (`~5.6%` -> `49.25%`; drops to `0.02773` under scalar prior shift); (2) `4/800` (`0.50%`) natural `88.0%/99.0%` rounding occurrences with zero clamps.
+- **Production-Safe Silent Shadow Mode (`shadow_v2_6_engine.py`, `server.py`) & Site-Calibration Toolkit (`evaluate_local_blind_audit_v2_6.py`, `deploy_shadow_v2_6_1.md`):** Added feature-flagged (`SHADOW_V26_ENABLED=false`), SHA256-verified, non-blocking bounded-queue (`max_workers=1`, `maxsize=4`, `timeout=15s`) Zero-PII shadow evaluation behind `/analyze-image` alongside offline blind-audit and `>= 100`-scan site-calibration scripts.
+
+---
+
 ## [v2.5.0-rc1] — 2026-12-11 (Round 3: Colab Pro `v2.5` Multi-Hospital Validation & Locked Tier-1 Gate)
 
 > **Colab Pro Training (`MyDrive/SPECTRA_v2_5/`):** Epoch 8 best (`composite_score = 0.89582`, `val_macro_auroc = 0.8816`, `val_tb = 0.9726`, `val_tb_tbx11k = 0.96329`, `val_tb_vindr = 0.97354`, `val_tb_india = 0.91003`, `val_pneumo = 0.9369`, `val_spn = 0.7922`; early-stopped at Epoch 16).  

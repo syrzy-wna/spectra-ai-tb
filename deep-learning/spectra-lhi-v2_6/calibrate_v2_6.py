@@ -52,10 +52,10 @@ from spectra_lhi_v2_2.calibrate_and_export_v2_2 import (  # noqa: E402
 def fit_temperature_1d(
     logits: np.ndarray,
     y: np.ndarray,
-    min_temp: float = 0.25,
+    min_temp: float = 1.0,
     max_temp: float = 10.0,
 ) -> float:
-    """Fit scalar temperature `T > 0` minimizing validation NLL (`p = sigmoid(z / T)`)."""
+    """Fit scalar temperature `T >= 1.0` minimizing validation NLL (`p = sigmoid(z / T)`)."""
     z = np.asarray(logits, dtype=np.float64)
     yt = np.asarray(y, dtype=np.float64)
 
@@ -64,10 +64,72 @@ def fit_temperature_1d(
         p = np.clip(_sigmoid(z / t), 1e-7, 1.0 - 1e-7)
         return float(-np.mean(yt * np.log(p) + (1.0 - yt) * np.log(1.0 - p)))
 
-    lo_l = float(np.log(min_temp))
-    hi_l = float(np.log(max_temp))
-    res = minimize(_obj, x0=np.array([0.0]), bounds=[(lo_l, hi_l)], method="L-BFGS-B")
-    return float(np.exp(float(res.x[0])))
+    eff_min = max(1.0, float(min_temp))
+    eff_max = max(eff_min + 1e-6, float(max_temp))
+    lo_l = float(np.log(eff_min))
+    hi_l = float(np.log(eff_max))
+    res = minimize(_obj, x0=np.array([lo_l]), bounds=[(lo_l, hi_l)], method="L-BFGS-B")
+    return max(1.0, float(np.exp(float(res.x[0]))))
+
+
+def select_tb_triage_threshold_v2_6(
+    probs_v: np.ndarray,
+    y_v: np.ndarray,
+    target_sens_tiers: Tuple[float, ...] = (0.96, 0.95, 0.93),
+    min_spec: float = 0.80,
+    fallback_sens: float = 0.90,
+) -> Dict[str, Any]:
+    """Select internal-val TB threshold: highest `th` with `sens >= 0.96` and `spec >= 0.80` (graceful fallback)."""
+    probs = np.asarray(probs_v, dtype=np.float64)
+    y = (np.asarray(y_v, dtype=np.int64) == 1)
+    n_pos = int(np.sum(y))
+    n_neg = int(np.sum(~y))
+    if n_pos == 0 or n_neg == 0:
+        return {
+            "threshold": 0.5,
+            "threshold_pct": 50.0,
+            "sensitivity": None,
+            "specificity": None,
+            "youden_j": None,
+            "rule": "default_unannotated",
+        }
+
+    candidates = np.round(np.linspace(0.999, 0.001, 999), 3)
+    metrics: List[Tuple[float, float, float]] = []
+    for th in candidates:
+        pred = probs >= float(th)
+        sens = float(np.sum(pred & y)) / float(n_pos)
+        spec = float(np.sum((~pred) & (~y))) / float(n_neg)
+        metrics.append((float(th), sens, spec))
+
+    chosen: Optional[Tuple[float, float, float, str]] = None
+    for s_target in target_sens_tiers:
+        for th, sens, spec in metrics:
+            if sens >= float(s_target) - 1e-9 and spec >= float(min_spec) - 1e-9:
+                chosen = (th, sens, spec, f"sens_ge_{s_target:.2f}")
+                break
+        if chosen is not None:
+            break
+
+    if chosen is None:
+        for th, sens, spec in metrics:
+            if sens >= float(fallback_sens) - 1e-9:
+                chosen = (th, sens, spec, f"sens_ge_{fallback_sens:.2f}_fallback")
+                break
+
+    if chosen is None:
+        th, sens, spec = metrics[-1]
+        chosen = (th, sens, spec, "sens_ge_fallback_min")
+
+    th_f, sens_f, spec_f, rule_str = chosen
+    return {
+        "threshold": round(float(th_f), 3),
+        "threshold_pct": round(float(th_f) * 100.0, 1),
+        "sensitivity": round(float(sens_f), 4),
+        "specificity": round(float(spec_f), 4),
+        "youden_j": round(float(sens_f + spec_f - 1.0), 4),
+        "rule": rule_str,
+    }
 
 
 def calibrate_v2_6_validation(
@@ -298,6 +360,28 @@ def run_calibration_and_lock_v2_6(
         max_pneumo_normal_fp=max_pneumo_normal_fp,
         min_pneumo_banner_floor=min_pneumo_banner_floor,
     )
+
+    tb_idx = PATHOLOGY_LABELS.index("TB_ACT_INFILTRATE")
+    tb_col = targets[:, tb_idx]
+    tb_valid = (tb_col == LABEL_NEGATIVE) | (tb_col == LABEL_POSITIVE)
+    if np.any(tb_valid) and len(np.unique(tb_col[tb_valid])) >= 2:
+        tb_locked = select_tb_triage_threshold_v2_6(
+            cal_res["calibrated_probs"][tb_valid, tb_idx],
+            (tb_col[tb_valid] == LABEL_POSITIVE).astype(np.int64),
+        )
+        yaml_payload = yaml.safe_load(Path(thresholds_yaml_path).read_text(encoding="utf-8")) or {}
+        sel_pol = yaml_payload.setdefault("selection_policy", {})
+        sel_pol["ptb_and_pneumothorax_clinical"] = (
+            "TB internal val sens_ge_0.96 (max spec >= 0.80); PTX internal val sens >= 0.96"
+        )
+        cls_map = yaml_payload.setdefault("classes", {})
+        cls_map["TB_ACT_INFILTRATE"] = tb_locked
+        Path(thresholds_yaml_path).write_text(
+            yaml.safe_dump(yaml_payload, sort_keys=False),
+            encoding="utf-8",
+        )
+        th_res.setdefault("classes", {})["TB_ACT_INFILTRATE"] = tb_locked
+
     # Persist copy inside artifact_dir too
     artifact_yaml = Path(artifact_dir) / "thresholds_v2.6.yaml"
     if artifact_yaml.resolve() != Path(thresholds_yaml_path).resolve():

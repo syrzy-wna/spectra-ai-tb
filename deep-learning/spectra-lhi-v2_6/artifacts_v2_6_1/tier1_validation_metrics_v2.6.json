@@ -1,0 +1,733 @@
+{
+  "schema_version": "spectra-v2.6-tier1-validation",
+  "version_label": "v2.6",
+  "evaluated_at_utc": "2026-12-12T11:03:52.254121+00:00",
+  "zero_test_set_refitting": true,
+  "ckpt_path": "/content/drive/MyDrive/SPECTRA_LHI_v2_6_artifacts/best_v2_6.pt",
+  "calibrator_npz": "/content/drive/MyDrive/SPECTRA_LHI_v2_6_artifacts/calibrator_v2_6.npz",
+  "thresholds_yaml": "/content/drive/MyDrive/SPECTRA_LHI_v2_6_artifacts/thresholds_v2.6.yaml",
+  "calibrated_classes": [
+    "TB_ACT_INFILTRATE",
+    "TB_ACT_CONSOLIDATION",
+    "TB_INACT_FIBROSIS",
+    "CA_SPN_NODULE",
+    "CA_MASS",
+    "AIR_HYPERINFLATION",
+    "ILD_RETICULAR",
+    "CRIT_PNEUMOTHORAX",
+    "PLEURA_EFFUSION_RIGHT",
+    "PLEURA_EFFUSION_LEFT",
+    "CARDIO_CARDIOMEGALY"
+  ],
+  "suppressed_classes": [
+    "TB_ACT_CAVITATION",
+    "TB_ACT_MILIARY",
+    "TB_ACT_HILAR_ADENOPATHY",
+    "TB_INACT_CALCIFICATION",
+    "CA_MEDIASTINAL_WIDENING",
+    "AIR_BRONCHIECTASIS"
+  ],
+  "dedup_verification_report": {
+    "version": "v2.5",
+    "tier1_vault_images": 800,
+    "holdout_vault_images": 0,
+    "candidates_scanned": 50724,
+    "clean_retained": 39878,
+    "blocked_by_filename_rule": 0,
+    "blocked_by_sha256": 0,
+    "blocked_by_phash64": 3788,
+    "blocked_by_dhash64": 4891,
+    "blocked_by_phash64_dhash256": 0,
+    "blocked_by_dhash256": 0,
+    "blocked_unreadable": 0,
+    "internal_duplicates_removed": 2167,
+    "leaked_into_manifest": 0,
+    "passed": true,
+    "thresholds": {
+      "phash_hard": 6,
+      "phash_corroborated": 6,
+      "dhash64_hard": 6,
+      "dhash64_corroborated_phash_thr": 8,
+      "dhash": 12
+    },
+    "sample_blocked": [
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0004_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0473_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 5,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0400_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 4,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0048_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0159_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 5,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0434_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 2,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0358_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0004_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 5,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0261_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 3,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0026_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 6,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0373_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0137_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 4,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0039_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 2,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0024_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 4,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0331_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 6,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0290_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0248_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 6,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0024_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0027_0.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 3,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0384_1.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0474_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 6,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0001_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0041_0.png"
+      },
+      {
+        "reason": "perceptual_phash64",
+        "distance": 6,
+        "threshold": 6,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0392_1.png"
+      },
+      {
+        "reason": "perceptual_dhash64",
+        "distance": 3,
+        "phash_distance": 8,
+        "threshold": 6,
+        "corroborated_phash_threshold": 8,
+        "matched_tier": "tier1_shenzhen_montgomery",
+        "matched_file": "/content/tier1_vault_readonly/shenzhen/images/images/CHNCXR_0044_0.png"
+      }
+    ],
+    "manifest_sanity_v2_5": {
+      "version": "v2.5",
+      "supervised_tb_hospitals": [
+        "India_NITRD_DADB",
+        "TBX11K",
+        "VinDr_CXR"
+      ],
+      "source_tb_summary": {
+        "India_NITRD_DADB": {
+          "total_pos": 114,
+          "total_neg_hard": 0,
+          "total_neg_healthy": 115,
+          "total_masked": 0,
+          "train": {
+            "neg_healthy": 81,
+            "pos": 80
+          },
+          "val": {
+            "neg_healthy": 17,
+            "pos": 17
+          },
+          "internal_test": {
+            "neg_healthy": 17,
+            "pos": 17
+          },
+          "val_pos_share": 0.1491
+        },
+        "NIH_ChestXray14_Relabeled": {
+          "total_pos": 0,
+          "total_neg_hard": 0,
+          "total_neg_healthy": 0,
+          "total_masked": 9231,
+          "train": {
+            "masked": 6528
+          },
+          "val": {
+            "masked": 1185
+          },
+          "internal_test": {
+            "masked": 1518
+          },
+          "val_pos_share": 0.0
+        },
+        "SIIM_ACR_Pneumothorax": {
+          "total_pos": 0,
+          "total_neg_hard": 0,
+          "total_neg_healthy": 0,
+          "total_masked": 10878,
+          "train": {
+            "masked": 7614
+          },
+          "val": {
+            "masked": 1632
+          },
+          "internal_test": {
+            "masked": 1632
+          },
+          "val_pos_share": 0.0
+        },
+        "TBX11K": {
+          "total_pos": 468,
+          "total_neg_hard": 3106,
+          "total_neg_healthy": 1950,
+          "total_masked": 122,
+          "train": {
+            "neg_healthy": 1366,
+            "neg_hard": 2174,
+            "masked": 86,
+            "pos": 328
+          },
+          "val": {
+            "neg_healthy": 292,
+            "neg_hard": 466,
+            "pos": 70,
+            "masked": 18
+          },
+          "internal_test": {
+            "neg_healthy": 292,
+            "neg_hard": 466,
+            "pos": 70,
+            "masked": 18
+          },
+          "val_pos_share": 0.1496
+        },
+        "VinDr_CXR": {
+          "total_pos": 506,
+          "total_neg_hard": 3843,
+          "total_neg_healthy": 9328,
+          "total_masked": 217,
+          "train": {
+            "neg_healthy": 6530,
+            "pos": 354,
+            "neg_hard": 2691,
+            "masked": 149
+          },
+          "val": {
+            "pos": 76,
+            "neg_healthy": 1399,
+            "neg_hard": 576,
+            "masked": 34
+          },
+          "internal_test": {
+            "neg_healthy": 1399,
+            "neg_hard": 576,
+            "pos": 76,
+            "masked": 34
+          },
+          "val_pos_share": 0.1502
+        }
+      },
+      "tbx_sick_non_tb": 3106,
+      "tbx_hs_positive_violations": 0,
+      "strict_non_tb_source_infiltrate_violations": 0,
+      "rahman_tb_count": 0,
+      "active_class_train_positives": {
+        "TB_ACT_INFILTRATE": 762,
+        "TB_ACT_CONSOLIDATION": 1136,
+        "TB_INACT_FIBROSIS": 1495,
+        "CA_SPN_NODULE": 1377,
+        "CA_MASS": 772,
+        "AIR_HYPERINFLATION": 336,
+        "ILD_RETICULAR": 376,
+        "CRIT_PNEUMOTHORAX": 1798,
+        "PLEURA_EFFUSION_RIGHT": 482,
+        "PLEURA_EFFUSION_LEFT": 369,
+        "CARDIO_CARDIOMEGALY": 2138
+      },
+      "active_class_val_positives": {
+        "TB_ACT_INFILTRATE": 163,
+        "TB_ACT_CONSOLIDATION": 252,
+        "TB_INACT_FIBROSIS": 306,
+        "CA_SPN_NODULE": 287,
+        "CA_MASS": 161,
+        "AIR_HYPERINFLATION": 71,
+        "ILD_RETICULAR": 78,
+        "CRIT_PNEUMOTHORAX": 390,
+        "PLEURA_EFFUSION_RIGHT": 113,
+        "PLEURA_EFFUSION_LEFT": 89,
+        "CARDIO_CARDIOMEGALY": 424
+      },
+      "leaked_into_manifest": 0,
+      "passed": true
+    }
+  },
+  "cohorts": {
+    "Montgomery": {
+      "cohort": "Montgomery",
+      "source_url_or_dir": "local_cache:/content/tier1_vault_readonly/montgomery",
+      "n_total": 138,
+      "n_tb_pos": 58,
+      "n_tb_neg": 80,
+      "ptb_metrics": {
+        "auroc": 0.9226,
+        "auprc": 0.9299,
+        "ece10": 0.15817,
+        "brier_score": 0.14044,
+        "threshold": 0.036,
+        "threshold_pct": 3.6,
+        "tp": 46,
+        "fp": 9,
+        "tn": 71,
+        "fn": 12,
+        "sensitivity": 0.7931,
+        "specificity": 0.8875,
+        "ppv": 0.8364,
+        "npv": 0.8554,
+        "f1": 0.8142,
+        "accuracy": 0.8478,
+        "sens_at_90spec": 0.7931,
+        "sens_at_95spec": 0.7759,
+        "spec_at_90sens": 0.6625,
+        "bootstrap_95ci": {
+          "n_boot": 1000,
+          "auroc": [
+            0.8677,
+            0.9679
+          ],
+          "sensitivity": [
+            0.6897,
+            0.8966
+          ],
+          "specificity": [
+            0.8125,
+            0.95
+          ],
+          "ppv": [
+            0.75,
+            0.9216
+          ],
+          "npv": [
+            0.7931,
+            0.9189
+          ],
+          "ece10": [
+            0.11711,
+            0.20334
+          ]
+        }
+      },
+      "saturation_check": {
+        "n": 138,
+        "unique_1dp_scores": 71,
+        "most_common_1dp_score_pct": 0.6,
+        "max_identical_1dp_count": 8,
+        "max_identical_1dp_pct": 5.8,
+        "passes_le_5pct_saturation_guard": false,
+        "ceiling_88_99_count": 2,
+        "ceiling_88_99_pct": 1.45
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 89.9,
+        "locked_clinical_threshold_pct": 5.7,
+        "all_non_ptx_cohort": {
+          "n": 138,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 7,
+          "clinical_fp_rate_pct": 5.07
+        },
+        "normal_only": {
+          "n": 80,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 0,
+          "clinical_fp_rate_pct": 0.0
+        },
+        "tb_positive_only": {
+          "n": 58,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 7,
+          "clinical_fp_rate_pct": 12.07
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0,
+      "elapsed_sec": 157.24
+    },
+    "Shenzhen": {
+      "cohort": "Shenzhen",
+      "source_url_or_dir": "local_cache:/content/tier1_vault_readonly/shenzhen",
+      "n_total": 662,
+      "n_tb_pos": 336,
+      "n_tb_neg": 326,
+      "ptb_metrics": {
+        "auroc": 0.9548,
+        "auprc": 0.9705,
+        "ece10": 0.151,
+        "brier_score": 0.12597,
+        "threshold": 0.036,
+        "threshold_pct": 3.6,
+        "tp": 305,
+        "fp": 25,
+        "tn": 301,
+        "fn": 31,
+        "sensitivity": 0.9077,
+        "specificity": 0.9233,
+        "ppv": 0.9242,
+        "npv": 0.9066,
+        "f1": 0.9159,
+        "accuracy": 0.9154,
+        "sens_at_90spec": 0.9256,
+        "sens_at_95spec": 0.8988,
+        "spec_at_90sens": 0.9387,
+        "bootstrap_95ci": {
+          "n_boot": 1000,
+          "auroc": [
+            0.937,
+            0.9723
+          ],
+          "sensitivity": [
+            0.878,
+            0.9375
+          ],
+          "specificity": [
+            0.8957,
+            0.9509
+          ],
+          "ppv": [
+            0.8988,
+            0.9502
+          ],
+          "npv": [
+            0.8805,
+            0.9358
+          ],
+          "ece10": [
+            0.12974,
+            0.1725
+          ]
+        }
+      },
+      "saturation_check": {
+        "n": 662,
+        "unique_1dp_scores": 221,
+        "most_common_1dp_score_pct": 0.5,
+        "max_identical_1dp_count": 31,
+        "max_identical_1dp_pct": 4.68,
+        "passes_le_5pct_saturation_guard": true,
+        "ceiling_88_99_count": 2,
+        "ceiling_88_99_pct": 0.3
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 89.9,
+        "locked_clinical_threshold_pct": 5.7,
+        "all_non_ptx_cohort": {
+          "n": 662,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 21,
+          "clinical_fp_rate_pct": 3.17
+        },
+        "normal_only": {
+          "n": 326,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 0,
+          "clinical_fp_rate_pct": 0.0
+        },
+        "tb_positive_only": {
+          "n": 336,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 21,
+          "clinical_fp_rate_pct": 6.25
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0,
+      "elapsed_sec": 368.28
+    },
+    "Combined_Tier1_800": {
+      "cohort": "Combined_Tier1_800",
+      "n_total": 800,
+      "n_tb_pos": 394,
+      "n_tb_neg": 406,
+      "ptb_metrics": {
+        "auroc": 0.95,
+        "auprc": 0.9653,
+        "ece10": 0.15224,
+        "brier_score": 0.12847,
+        "threshold": 0.036,
+        "threshold_pct": 3.6,
+        "tp": 351,
+        "fp": 34,
+        "tn": 372,
+        "fn": 43,
+        "sensitivity": 0.8909,
+        "specificity": 0.9163,
+        "ppv": 0.9117,
+        "npv": 0.8964,
+        "f1": 0.9012,
+        "accuracy": 0.9038,
+        "sens_at_90spec": 0.9036,
+        "sens_at_95spec": 0.8832,
+        "spec_at_90sens": 0.9015,
+        "bootstrap_95ci": {
+          "n_boot": 1000,
+          "auroc": [
+            0.9323,
+            0.9659
+          ],
+          "sensitivity": [
+            0.8604,
+            0.9188
+          ],
+          "specificity": [
+            0.8891,
+            0.9433
+          ],
+          "ppv": [
+            0.8853,
+            0.9377
+          ],
+          "npv": [
+            0.8707,
+            0.9214
+          ],
+          "ece10": [
+            0.13288,
+            0.17221
+          ]
+        }
+      },
+      "saturation_check": {
+        "n": 800,
+        "unique_1dp_scores": 244,
+        "most_common_1dp_score_pct": 0.5,
+        "max_identical_1dp_count": 38,
+        "max_identical_1dp_pct": 4.75,
+        "passes_le_5pct_saturation_guard": true,
+        "ceiling_88_99_count": 4,
+        "ceiling_88_99_pct": 0.5
+      },
+      "pneumothorax_false_positive_banner": {
+        "locked_banner_threshold_pct": 89.9,
+        "locked_clinical_threshold_pct": 5.7,
+        "all_non_ptx_cohort": {
+          "n": 800,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 28,
+          "clinical_fp_rate_pct": 3.5
+        },
+        "normal_only": {
+          "n": 406,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 0,
+          "clinical_fp_rate_pct": 0.0
+        },
+        "tb_positive_only": {
+          "n": 394,
+          "banner_fp_count_at_locked_pct": 0,
+          "banner_fp_rate_pct": 0.0,
+          "clinical_fp_count_at_locked_pct": 28,
+          "clinical_fp_rate_pct": 7.11
+        }
+      },
+      "suppressed_uncalibrated_max_prob": 0.0
+    }
+  },
+  "go_no_go_gate_strict_13pt": {
+    "verdict": "CONDITIONAL_GO_PILOT_WITH_MO_REVIEW (Strong PTB AUROC/Anti-Saturation/Suppression; Check Calibration/Specificity Tradeoff)",
+    "all_checks_passed": false,
+    "mandatory_core_passed": true,
+    "checks": {
+      "zero_tier1_leakage": true,
+      "combined_tier1_ptb_auroc_ge_0_88": true,
+      "combined_tier1_ptb_sens_ge_0_85": true,
+      "combined_tier1_ptb_spec_ge_0_75": true,
+      "combined_tier1_ptb_ppv_ge_0_75": true,
+      "combined_tier1_ptb_ece10_lt_0_08": false,
+      "anti_saturation_max_identical_le_5pct": true,
+      "zero_88_99_ceiling_clamps": false,
+      "normal_ptx_banner_fp_rate_le_15pct": true,
+      "val_ptx_auroc_ge_0_90": true,
+      "val_spn_auroc_ge_0_75": true,
+      "all_6_uncalibrated_heads_suppressed": true,
+      "beats_v2_1_1_blind_audit_ppv_0_20": true
+    },
+    "v2_1_1_reference": {
+      "val_macro_auroc": null,
+      "val_ece10_platt": null,
+      "shenzhen_leakage_contaminated_val_n": null,
+      "montgomery_leakage_contaminated_val_n": null,
+      "external_ood_ieee8023_auroc": null,
+      "blind_audit_clinical_notes": "PTB PPV=0.20 (false-positive inflation), missed Miliary TB, Pneumothorax 0/3, SPN 0/2, score saturation at 88.0/99.0"
+    },
+    "colab_best_val_macro_auroc": 0.9398
+  },
+  "split_gate_diagnostic": {
+    "discrimination_gate_auroc_ge_0_88": true,
+    "discrimination_auroc": 0.95,
+    "posthoc_scalar_temp_diagnostic": {
+      "note": "READ-ONLY diagnostic only (never used for locked gate grading)",
+      "posthoc_scalar_T": 0.7975,
+      "posthoc_bias_delta": 2.8773,
+      "ece10_after_scalar_temp": 0.02773,
+      "at_locked_thr": {
+        "threshold": 0.036,
+        "threshold_pct": 3.6,
+        "tp": 389,
+        "fp": 339,
+        "tn": 67,
+        "fn": 5,
+        "sensitivity": 0.9873,
+        "specificity": 0.165,
+        "ppv": 0.5343,
+        "npv": 0.9306,
+        "f1": 0.6934,
+        "accuracy": 0.57
+      }
+    }
+  }
+}

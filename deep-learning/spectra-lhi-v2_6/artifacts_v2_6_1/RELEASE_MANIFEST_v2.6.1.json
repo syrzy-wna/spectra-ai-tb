@@ -1,0 +1,45 @@
+{
+  "version": "SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 LoRA Merged)",
+  "packaged_at_utc": "2026-12-12T12:00:50.107609+00:00",
+  "verdict": "CONDITIONAL_GO_PILOT_WITH_MO_REVIEW (Strong PTB AUROC/Anti-Saturation/Suppression; Check Calibration/Specificity Tradeoff)",
+  "passed_checks": "11/13",
+  "combined_tier1_auroc": null,
+  "files": {
+    "best_v2_6_merged.pt": {
+      "size_mb": 348.104,
+      "sha256": "649ad18ca6f9c725f64eca6516d0cd7c814424acd447dd89ff77a58bdd8f07ee"
+    },
+    "calibrator_v2_6.npz": {
+      "size_mb": 0.002,
+      "sha256": "aec783e744821c4f7c2b018efd718fc20bdee61c01cd282bc6f24db8358048cf"
+    },
+    "thresholds_v2.6.yaml": {
+      "size_mb": 0.005,
+      "sha256": "176c156c397a94bc1cb356c1b5b4912e5ee03b263b9e634efcba8cb9596ca98b"
+    },
+    "calibration_report_v2.6.csv": {
+      "size_mb": 0.002,
+      "sha256": "d2c6e2e3e651d088d741d4225316b1f5c4e1a7f9f5ced92df0657adbffb8aac7"
+    },
+    "cross_hospital_tb_diagnostics_v2.6.json": {
+      "size_mb": 0.001,
+      "sha256": "f0b83c36e3a110a0ff8e1d1307604815b71afd993a85da26ac706ac93a4e39b2"
+    },
+    "experiment_log_v2_6.json": {
+      "size_mb": 0.005,
+      "sha256": "95ad52b4de3f3ff3a7fa6f87bcdeeae99bd7269a5add39dce909a19e1c8a11a8"
+    },
+    "dedup_verification_report_v2.5.json": {
+      "size_mb": 0.011,
+      "sha256": "a57f46d4fe3dbeb81c0fe6b046c52d5034895ec74334d4834faec3e3cabc641a"
+    },
+    "tier1_validation_metrics_v2.6.json": {
+      "size_mb": 0.022,
+      "sha256": "c9adaffb5cb1e3edcaa8b553288c350dff7514332181066342da10e3a16beca7"
+    },
+    "tier1_validation_report_v2.6.md": {
+      "size_mb": 0.001,
+      "sha256": "1cf820881e35234f7398ad4521494660f042a53996aa3f1fc641340197646ac8"
+    }
+  }
+}

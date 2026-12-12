@@ -48,6 +48,11 @@ except ImportError:
     email_key = None
     normalize_email = None
 
+try:
+    from shadow_v2_6_engine import submit_shadow_v26_eval
+except Exception:
+    submit_shadow_v26_eval = None
+
 # Sokongan fail DICOM
 import pydicom
 from pydicom.pixel_data_handlers.util import apply_voi_lut
@@ -1910,6 +1915,26 @@ def analyze_image():
                     "ref_id": report_ref_id,
                     "model_version": model_version_used,
                 }))
+            except Exception:
+                pass
+
+        if submit_shadow_v26_eval is not None:
+            try:
+                _v211_ptx_flag = any(
+                    "PNEUMOTHORAX" in str(b.get("rule_id", "")).upper()
+                    or "pneumothorax" in str(b.get("text_en", "")).lower()
+                    for b in (safety_banners or [])
+                    if isinstance(b, dict)
+                )
+                submit_shadow_v26_eval(
+                    gray_u8=cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY) if rgb.ndim == 3 else rgb,
+                    ref_id=report_ref_id,
+                    screening_type=patient_category,
+                    age_years=age_years,
+                    gender=patient_gender,
+                    v211_tb_prob=float(tb_cal_pct) / 100.0 if v2_res is not None else float(pct) / 100.0,
+                    v211_ptx_banner=bool(_v211_ptx_flag),
+                )
             except Exception:
                 pass
 

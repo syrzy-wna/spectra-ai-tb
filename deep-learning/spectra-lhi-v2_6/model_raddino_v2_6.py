@@ -322,7 +322,29 @@ def load_merged_inference_checkpoint(
         attn_dim=int(payload.get("attn_dim", 256)),
         dropout=float(payload.get("head_dropout", 0.2)),
     )
-    net.load_state_dict(payload["state_dict"], strict=True)
+    sd = dict(payload["state_dict"])
+    target_keys = set(net.state_dict().keys())
+    if set(sd.keys()) != target_keys:
+        pairs = (
+            (".attention.q_proj.", ".attention.attention.query."),
+            (".attention.k_proj.", ".attention.attention.key."),
+            (".attention.v_proj.", ".attention.attention.value."),
+            (".attention.o_proj.", ".attention.output.dense."),
+        )
+        remapped: Dict[str, torch.Tensor] = {}
+        for k, v in sd.items():
+            nk = k
+            if nk not in target_keys:
+                for a, b in pairs:
+                    if a in nk and nk.replace(a, b) in target_keys:
+                        nk = nk.replace(a, b)
+                        break
+                    if b in nk and nk.replace(b, a) in target_keys:
+                        nk = nk.replace(b, a)
+                        break
+            remapped[nk] = v
+        sd = remapped
+    net.load_state_dict(sd, strict=True)
     return net.to(map_location).eval()
 
 

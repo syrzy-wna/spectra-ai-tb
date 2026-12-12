@@ -1,0 +1,203 @@
+{
+  "config": {
+    "version": "v2.6",
+    "backbone_id": "microsoft/rad-dino",
+    "image_size": 518,
+    "lora_r": 16,
+    "lora_alpha": 32,
+    "lora_dropout": 0.05,
+    "lora_target_modules": [
+      "query",
+      "key",
+      "value",
+      "dense",
+      "fc1",
+      "fc2"
+    ],
+    "head_dropout": 0.2,
+    "preprocess": {
+      "apply_lung_roi_crop": true,
+      "roi_margin_frac": 0.03,
+      "roi_min_keep_frac": 0.65,
+      "apply_pct_clip_1_99": true,
+      "auto_fix_inverted_polarity": false,
+      "allow_horizontal_flip": false
+    },
+    "loss_type": "bce",
+    "label_smoothing": 0.02,
+    "logit_penalty_weight": 0.001,
+    "logit_penalty_margin": 3.0,
+    "epochs": 8,
+    "batch_size": 32,
+    "grad_accum_steps": 1,
+    "lr_lora": 0.0001,
+    "lr_head": 0.0005,
+    "weight_decay": 0.01,
+    "warmup_ratio": 0.1,
+    "tb_source_weights": {
+      "TBX11K": 0.7523657665457051,
+      "VinDr_CXR": 0.7242096664518407,
+      "India_NITRD_DADB": 1.5234245670024547
+    },
+    "parameter_summary": {
+      "backbone_total_params": 88055040,
+      "backbone_trainable_lora_params": 1474560,
+      "head_trainable_params": 423186,
+      "total_trainable_params": 1897746,
+      "total_params": 88478226,
+      "lora_targets_configured": [
+        "query",
+        "key",
+        "value",
+        "dense",
+        "fc1",
+        "fc2"
+      ],
+      "lora_modules_count": 24
+    },
+    "git_hash": "unknown",
+    "manifest_jsonl": "/content/ssd_shards_v2_6/dataset_manifest_ssd_v2.2.jsonl"
+  },
+  "best_val_macro_auroc": 0.9398,
+  "best_composite_score": 0.91305,
+  "last_epoch": 8,
+  "early_stopped": true,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.44174,
+      "val_macro_auroc": 0.9367,
+      "val_tb_auroc": 0.9843,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.88235,
+        "TBX11K": 0.98136,
+        "VinDr_CXR": 0.98509
+      },
+      "worst_hosp_tb_auroc": 0.88235,
+      "val_pneumo_auroc": 0.9752,
+      "val_spn_auroc": 0.8567,
+      "composite_score": 0.91209,
+      "img_per_sec": 13.9,
+      "elapsed_s": 2008.33
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.28189,
+      "val_macro_auroc": 0.9385,
+      "val_tb_auroc": 0.985,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.87197,
+        "TBX11K": 0.98701,
+        "VinDr_CXR": 0.98247
+      },
+      "worst_hosp_tb_auroc": 0.87197,
+      "val_pneumo_auroc": 0.9764,
+      "val_spn_auroc": 0.857,
+      "composite_score": 0.90982,
+      "img_per_sec": 18.9,
+      "elapsed_s": 1480.02
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.25955,
+      "val_macro_auroc": 0.9398,
+      "val_tb_auroc": 0.9882,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.88062,
+        "TBX11K": 0.98666,
+        "VinDr_CXR": 0.98833
+      },
+      "worst_hosp_tb_auroc": 0.88062,
+      "val_pneumo_auroc": 0.9776,
+      "val_spn_auroc": 0.8559,
+      "composite_score": 0.91283,
+      "img_per_sec": 19.0,
+      "elapsed_s": 1473.72
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.23736,
+      "val_macro_auroc": 0.9398,
+      "val_tb_auroc": 0.9848,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.87543,
+        "TBX11K": 0.98607,
+        "VinDr_CXR": 0.98314
+      },
+      "worst_hosp_tb_auroc": 0.87543,
+      "val_pneumo_auroc": 0.9778,
+      "val_spn_auroc": 0.8646,
+      "composite_score": 0.91305,
+      "img_per_sec": 19.0,
+      "elapsed_s": 1474.48
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.21021,
+      "val_macro_auroc": 0.9367,
+      "val_tb_auroc": 0.9834,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.86159,
+        "TBX11K": 0.98885,
+        "VinDr_CXR": 0.97957
+      },
+      "worst_hosp_tb_auroc": 0.86159,
+      "val_pneumo_auroc": 0.9772,
+      "val_spn_auroc": 0.8554,
+      "composite_score": 0.90601,
+      "img_per_sec": 19.0,
+      "elapsed_s": 1474.27
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.18381,
+      "val_macro_auroc": 0.9339,
+      "val_tb_auroc": 0.9843,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.87543,
+        "TBX11K": 0.98818,
+        "VinDr_CXR": 0.98054
+      },
+      "worst_hosp_tb_auroc": 0.87543,
+      "val_pneumo_auroc": 0.9775,
+      "val_spn_auroc": 0.8452,
+      "composite_score": 0.90734,
+      "img_per_sec": 13.9,
+      "elapsed_s": 2018.07
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.18472,
+      "val_macro_auroc": 0.9339,
+      "val_tb_auroc": 0.9847,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.87716,
+        "TBX11K": 0.98692,
+        "VinDr_CXR": 0.98156
+      },
+      "worst_hosp_tb_auroc": 0.87716,
+      "val_pneumo_auroc": 0.9779,
+      "val_spn_auroc": 0.8437,
+      "composite_score": 0.90764,
+      "img_per_sec": 13.9,
+      "elapsed_s": 2011.89
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.16185,
+      "val_macro_auroc": 0.9334,
+      "val_tb_auroc": 0.9849,
+      "val_tb_auroc_by_source": {
+        "India_NITRD_DADB": 0.87889,
+        "TBX11K": 0.9875,
+        "VinDr_CXR": 0.9814
+      },
+      "worst_hosp_tb_auroc": 0.87889,
+      "val_pneumo_auroc": 0.9775,
+      "val_spn_auroc": 0.845,
+      "composite_score": 0.90819,
+      "img_per_sec": 18.8,
+      "elapsed_s": 1485.99
+    }
+  ]
+}
