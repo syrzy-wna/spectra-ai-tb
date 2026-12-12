@@ -112,11 +112,11 @@
           type="button"
           class="sp-version-pill"
           (click)="openVersionHistoryModal()"
-          [attr.aria-label]="t('Buka sejarah versi & apa yang baharu', 'Open version history & changelog')"
-          [title]="t('Lihat apa yang baharu & sejarah versi SPECTRA-LHI', 'View SPECTRA-LHI changelog & version history')"
+          aria-label="Open SPECTRA-LHI Version History"
+          title="View SPECTRA-LHI Version History"
         >
           <ion-icon name="sparkles-outline"></ion-icon>
-          <span>{{ currentAppVersion }} · {{ t('Sejarah Versi', 'Changelog') }}</span>
+          <span>{{ currentAppVersion }} · Version History</span>
         </button>
 
         <button
@@ -1265,7 +1265,7 @@
     <span class="sp-footer__org">{{ t('SPECTRA AI-TB · Saringan Bersepadu LHI Malaysia 2025–2030 · Unit Tibi & Kusta, PKD Kuala Nerus (KKM)', 'SPECTRA AI-TB · Integrated LHI Malaysia 2025–2030 · TB & Leprosy Control Unit, Kuala Nerus DHO (MOH)') }}</span>
     <div class="sp-footer__dev">
       <button type="button" class="sp-footer__ver-btn" (click)="openVersionHistoryModal()">
-        {{ currentAppVersion }} · {{ t('Apa Yang Baharu', "What's New") }}
+        {{ currentAppVersion }} · What's New
       </button>
       <span class="sp-footer__quote">"Chance favors the prepared mind." — Louis Pasteur (1854) | SPECTRA AI TB LHI</span>
       <span class="sp-footer__contact">For any technical issues, please contact dev: <a href="https://g.dev/syrzy" target="_blank" rel="noopener noreferrer">g.dev/syrzy</a></span>

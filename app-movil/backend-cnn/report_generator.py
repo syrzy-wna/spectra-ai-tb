@@ -437,6 +437,7 @@ def evaluate_clinical_safety_rules(
         eff_score,
     )
 
+    _is_v2_6_eval = _is_v2_6_context(sv2)
     banners: List[Dict[str, str]] = []
     triggered_rules: List[str] = []
 
@@ -513,26 +514,42 @@ def evaluate_clinical_safety_rules(
         )
 
     # JS-1: Peta haba >= 65% walaupun semua skor kelas < 50%
-    if max_cam_val >= 65.0 and max_all_classes < 50.0 and score < 50.0:
+    # Untuk v2.6.1 (RAD-DINO), elak amaran palsu pada kes berisiko rendah apabila semua kelas terkalibrasi < 35%
+    _js1_min_class = 35.0 if _is_v2_6_eval else 0.0
+    if max_cam_val >= 65.0 and max_all_classes < 50.0 and score < 50.0 and max_all_classes >= _js1_min_class:
+        _sal_ms = "Peta Perhatian Ruang RAD-DINO" if _is_v2_6_eval else "peta haba AI"
+        _sal_en = "RAD-DINO Spatial Attention" if _is_v2_6_eval else "AI Grad-CAM"
         _add_banner(
             "JS-1",
             "SAFETY_REVIEW",
             "AMARAN SEMAKAN KESELAMATAN (Peta Haba Tinggi)",
             "CLINICAL SAFETY ALERT (High Spatial Saliency)",
-            f"Zon peta haba AI menunjukkan aktiviti tinggi ({max_cam_val:.1f}% >= 65%) walaupun semua skor kelas < 50%. Semakan wajib oleh Pegawai Perubatan (MO).",
-            f"AI Grad-CAM saliency reached {max_cam_val:.1f}% (>= 65%) while all class scores remained < 50%. Mandatory Medical Officer (MO) review required.",
+            f"Zon {_sal_ms} menunjukkan aktiviti tinggi ({max_cam_val:.1f}% >= 65%) walaupun semua skor kelas < 50%. Semakan wajib oleh Pegawai Perubatan (MO).",
+            f"{_sal_en} saliency reached {max_cam_val:.1f}% (>= 65%) while all class scores remained < 50%. Mandatory Medical Officer (MO) review required.",
         )
 
-    # JS-2: PTB 20%-49% dengan corak miliar/retikular atau penemuan sekunder >= 40%
-    js2_sec = max(miliary_pct, ild_pct, hilar_pct, med_pct, fib_score, con_score, cav_score, nod_score, mass_pct, eff_score)
+    # JS-2: PTB 20%-49% dengan penemuan sekunder >= 40% (papar nama penemuan tertinggi sebenar)
+    _js2_candidates = [
+        (eff_score, "Efusi Pleura", "Pleural Effusion"),
+        (con_score, "Konsolidasi", "Consolidation"),
+        (fib_score, "Fibrosis / Parut Lama", "Fibrosis / Scarring"),
+        (nod_score, "Nodul SPN", "SPN / Nodule"),
+        (mass_pct, "Massa Toraks", "Thoracic Mass"),
+        (ild_pct, "Corak Retikular / ILD", "Reticular / ILD"),
+        (miliary_pct, "Corak Miliar", "Miliary Pattern"),
+        (hilar_pct, "Adenopati Hilar", "Hilar Adenopathy"),
+        (med_pct, "Pelebaran Mediastinum", "Mediastinal Widening"),
+        (cav_score, "Kavitas", "Cavitation"),
+    ]
+    js2_sec, _js2_lbl_ms, _js2_lbl_en = max(_js2_candidates, key=lambda x: x[0])
     if ((20.0 <= tb_cal_pct < 50.0) or (20.0 <= score < 50.0)) and js2_sec >= 40.0:
         _add_banner(
             "JS-2",
             "SAFETY_REVIEW",
             "AMARAN SEMAKAN KESELAMATAN (PTB Sederhana + Corak Sekunder Tinggi)",
             "CLINICAL SAFETY ALERT (Borderline PTB + High Secondary Signal)",
-            f"Skor PTB dalam julat sempadan ({tb_cal_pct:.1f}%) disertai penemuan sekunder ketara ({js2_sec:.1f}% >= 40%: corak retikular/miliar/hilar). Semakan wajib Pegawai Perubatan (MO).",
-            f"Borderline PTB probability ({tb_cal_pct:.1f}%) paired with prominent secondary finding ({js2_sec:.1f}% >= 40%: reticular/miliary/hilar pattern). Mandatory MO review required.",
+            f"Skor PTB dalam julat sempadan ({tb_cal_pct:.1f}%) disertai penemuan sekunder ketara ({_js2_lbl_ms}: {js2_sec:.1f}% >= 40%). Semakan wajib Pegawai Perubatan (MO).",
+            f"Borderline PTB probability ({tb_cal_pct:.1f}%) paired with prominent secondary finding ({_js2_lbl_en}: {js2_sec:.1f}% >= 40%). Mandatory MO review required.",
         )
 
     # JS-3: Sebarang skor kelas bukan-TB >= 40% yang bercanggah dengan tajuk Risiko Rendah
@@ -581,16 +598,20 @@ def evaluate_clinical_safety_rules(
         "mass_anatomical_compartment": mass_compartment,
         "effusion_consistency_max_side": round(max_side_eff, 1),
         "suppressed_uncalibrated_classes": sorted(suppressed),
-        "experimental_warnings": {
-            "CRIT_PNEUMOTHORAX": {
-                "ms": EXPERIMENTAL_WARNING_MS,
-                "en": EXPERIMENTAL_WARNING_EN,
-            },
-            "CA_SPN_NODULE": {
-                "ms": EXPERIMENTAL_WARNING_MS,
-                "en": EXPERIMENTAL_WARNING_EN,
-            },
-        },
+        "experimental_warnings": (
+            {}
+            if _is_v2_6_eval
+            else {
+                "CRIT_PNEUMOTHORAX": {
+                    "ms": EXPERIMENTAL_WARNING_MS,
+                    "en": EXPERIMENTAL_WARNING_EN,
+                },
+                "CA_SPN_NODULE": {
+                    "ms": EXPERIMENTAL_WARNING_MS,
+                    "en": EXPERIMENTAL_WARNING_EN,
+                },
+            }
+        ),
         "cdss_disclaimer": {
             "ms": CDSS_DISCLAIMER_MS,
             "en": CDSS_DISCLAIMER_EN,
@@ -1025,6 +1046,9 @@ def generate_tb_report(
         )
     )
 
+    _is_v2_6_rep = _is_v2_6_context(_sv2, model_version=model_version)
+    _is_raddino_ctr_na = str(_sv2.get("ctr_reason") or "").strip().lower() == "not_applicable_raddino"
+
     if ctr_num is not None and ctr_valid_flag:
         ctr_display_ms = f"{ctr_num:.2f}"
         ctr_display_en = f"{ctr_num:.2f}"
@@ -1046,6 +1070,14 @@ def generate_tb_report(
                 ctr_status_en = "Normal (<= 0.50)"
             ctr_color = "#15803d"
             ctr_bg = "#f0fdf4"
+    elif _is_raddino_ctr_na:
+        ctr_display_ms = "Tidak Dikira"
+        ctr_display_en = "Not Computed"
+        ctr_pct_str = "RAD-DINO"
+        ctr_status_ms = "Tidak Dikira (Mod RAD-DINO — Semakan Visual MO)"
+        ctr_status_en = "Not Computed (RAD-DINO Mode — Visual MO Check)"
+        ctr_color = "#475569"
+        ctr_bg = "#f8fafc"
     else:
         ctr_display_ms = "Tidak Dapat Diukur"
         ctr_display_en = "Not Measurable"
@@ -1064,7 +1096,9 @@ def generate_tb_report(
     model_version_clean = str(model_version or "SPECTRA-LHI v2.1.1 (ConvNeXt-Tiny 512px)").strip()
     model_version_esc = _html.escape(model_version_clean)
     _mv_low = model_version_clean.lower()
-    if "v2.2" in _mv_low or "v2_2" in _mv_low:
+    if _is_v2_6_rep or "v2.6" in _mv_low or "v2_6" in _mv_low or "raddino" in _mv_low:
+        model_short_tag = "SPECTRA-LHI v2.6.1"
+    elif "v2.2" in _mv_low or "v2_2" in _mv_low:
         model_short_tag = "SPECTRA-LHI v2.2"
     elif "v2.1.1" in _mv_low:
         model_short_tag = "SPECTRA-LHI v2.1.1"
@@ -1102,6 +1136,16 @@ def generate_tb_report(
             en_txt = (
                 f"<strong>Cardiothoracic Biometrics (Automated CTR):</strong> Cardiothoracic Ratio is within normal age-adjusted range at "
                 f"<strong>CTR = {ctr_display_en} ({ctr_pct_str}, <span class=\"math-op\">&le;</span> {ctr_limit:.2f})</strong>.{ped_note_en}{ap_note_en}"
+            )
+            return f"                    <li>{_bi(ms_txt, en_txt)}</li>"
+        if _is_raddino_ctr_na:
+            ms_txt = (
+                "<strong>Saiz Jantung (Nisbah CTR):</strong> <strong>Tidak Dikira (Mod RAD-DINO &mdash; Semakan Visual MO)</strong> "
+                "&mdash; ukuran biometrik CTR automatik tidak dijana bagi enjin RAD-DINO; semakan visual siluet jantung oleh Pegawai Perubatan (MO) disyorkan."
+            )
+            en_txt = (
+                "<strong>Cardiothoracic Assessment (CTR):</strong> <strong>Not Computed (RAD-DINO Mode &mdash; Visual MO Check)</strong> "
+                "&mdash; automated CTR biometry is excluded on RAD-DINO; visual Medical Officer check of the cardiac silhouette is advised."
             )
             return f"                    <li>{_bi(ms_txt, en_txt)}</li>"
         ms_txt = (
@@ -1178,8 +1222,10 @@ def generate_tb_report(
         if (_nod_score >= 25.0) or (_nod_score >= 22.0 and (age_years is None or age_years >= 40.0 or _has_smoke_occ)):
             nod_action_ms = "sila rujuk Pakar Pediatrik untuk korelasi klinikal dan pengimejan yang bersesuaian mengikut umur." if is_pediatric else "sila pertimbangkan keperluan imbasan Low-Dose CT (LDCT)."
             nod_action_en = "refer to a Paediatrician for clinical correlation and age-appropriate imaging." if is_pediatric else "evaluate clinical indication for Low-Dose CT (LDCT)."
-            ms_txt = f"Terdapat tanda <strong>Bintik / Nodul Paru-paru (<em>SPN / Nodules</em>: {_nod_score:.1f}%) [{EXPERIMENTAL_WARNING_MS}]</strong> &mdash; {nod_action_ms}"
-            en_txt = f"Focal nodular opacity (<strong>Pulmonary Nodules / SPN: {_nod_score:.1f}%</strong>) [<strong>{EXPERIMENTAL_WARNING_EN}</strong>] &mdash; {nod_action_en}"
+            _nod_warn_ms = "" if _is_v2_6_rep else f" [{EXPERIMENTAL_WARNING_MS}]"
+            _nod_warn_en = "" if _is_v2_6_rep else f" [<strong>{EXPERIMENTAL_WARNING_EN}</strong>]"
+            ms_txt = f"Terdapat tanda <strong>Bintik / Nodul Paru-paru (<em>SPN / Nodules</em>: {_nod_score:.1f}%)</strong>{_nod_warn_ms} &mdash; {nod_action_ms}"
+            en_txt = f"Focal nodular opacity (<strong>Pulmonary Nodules / SPN: {_nod_score:.1f}%</strong>){_nod_warn_en} &mdash; {nod_action_en}"
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
         if _perihilar_mass_flag:
             mass_disp_pct = _mass_pct if _mass_pct >= 20.0 else max(_mass_pct, _calc_pct)
@@ -1243,13 +1289,15 @@ def generate_tb_report(
             en_txt = f"Reticular-linear architectural distortion suggestive of <strong>Fibrotic Scarring ({_fib_score:.1f}%)</strong> (consider chronic post-infective sequelae vs active fibrocavitary disease)."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
         if _pneumo_pct >= active_pneumo_thr_rep:
+            _ptx_warn_ms = "" if _is_v2_6_rep else f" ({EXPERIMENTAL_WARNING_MS})"
+            _ptx_warn_en = "" if _is_v2_6_rep else f" ({EXPERIMENTAL_WARNING_EN})"
             ms_txt = (
                 f"<strong>AMARAN KECEMASAN [BS-1] (Disyaki Pneumotoraks: {_pneumo_pct:.1f}%):</strong> "
-                f"Semak pesakit dan garisan pleura dengan segera. ({EXPERIMENTAL_WARNING_MS})"
+                f"Semak pesakit dan garisan pleura dengan segera.{_ptx_warn_ms}"
             )
             en_txt = (
                 f"<strong>EMERGENCY ALERT [BS-1] (Suspected Pneumothorax: {_pneumo_pct:.1f}%):</strong> "
-                f"Inspect visceral pleural margin and lung apices immediately. ({EXPERIMENTAL_WARNING_EN})"
+                f"Inspect visceral pleural margin and lung apices immediately.{_ptx_warn_en}"
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
         if hyper_flag:
@@ -1501,16 +1549,20 @@ def generate_tb_report(
             klas_en = "INDETERMINATE / NON-TB RADIOGRAPHIC CHANGE DETECTED — MO REVIEW REQUIRED"
             color = "#f39c12"
 
+        _attn_ref_ms = "Peta Perhatian Ruang RAD-DINO" if _is_v2_6_rep else "peta haba Grad-CAM"
+        _attn_focus_ms = "kawasan bertanda Peta Perhatian Ruang RAD-DINO" if _is_v2_6_rep else "kawasan bertanda Grad-CAM"
+        _attn_ref_en = "RAD-DINO Spatial Attention map" if _is_v2_6_rep else "active Grad-CAM localisation"
+        _attn_focus_en = "highlighted RAD-DINO Spatial Attention" if _is_v2_6_rep else "highlighted Grad-CAM"
         _rule_tag_str = ", ".join(_triggered_rules) if _triggered_rules else "SAFETY-NET"
         desc_ms = (
             f"Skor PTB aktif ialah rendah ({score:.1f}%), namun enjin keselamatan klinikal [{_rule_tag_str}] mengesan petunjuk yang memerlukan tindakan "
             f"({', '.join(_trig_ms)}). "
-            "Sila semak peta haba Grad-CAM dan lakukan penilaian lanjut Pegawai Perubatan (MO)."
+            f"Sila semak {_attn_ref_ms} dan lakukan penilaian lanjut Pegawai Perubatan (MO)."
         )
         desc_en = (
             f"Although active PTB score is low ({score:.1f}%), the clinical safety rule engine [{_rule_tag_str}] flagged significant features "
             f"({', '.join(_trig_en)}). "
-            "Inspect the active Grad-CAM localisation and perform Medical Officer (MO) clinical correlation."
+            f"Inspect the {_attn_ref_en} and perform Medical Officer (MO) clinical correlation."
         )
         findings_li = _build_dynamic_findings(is_high=False)
         if _asym_flag and max(_eff_r_pct, _eff_l_pct) < 20.0:
@@ -1520,20 +1572,20 @@ def generate_tb_report(
             findings_li = f"{_asym_li}\n{findings_li}"
         imp_ms = (
             "Perubahan radiologi bukan-TB atau amaran keselamatan klinikal dikesan oleh AI walaupun skor kebarangkalian PTB aktif rendah.<br>"
-            "Semakan terperinci Pegawai Perubatan ke atas kawasan bertanda Grad-CAM dan radiograf asal disyorkan bagi menilai parut/fibrosis, nodul/ketulan hilar, pelebaran mediastinum, corak ILD, efusi atau pembesaran jantung."
+            f"Semakan terperinci Pegawai Perubatan ke atas {_attn_focus_ms} dan radiograf asal disyorkan bagi menilai parut/fibrosis, nodul/ketulan hilar, pelebaran mediastinum, corak ILD, efusi atau pembesaran jantung."
         )
         imp_en = (
             "Significant non-TB abnormality or safety-net discrepancy flagged despite a low active PTB score.<br>"
-            "Direct Medical Officer review of the native CXR and highlighted Grad-CAM regions is mandatory prior to clinical sign-off."
+            f"Direct Medical Officer review of the native CXR and {_attn_focus_en} regions is mandatory prior to clinical sign-off."
         )
         followup_target_ms = "rujukan Pakar Pediatrik / pengimejan sesuai umur" if is_pediatric else "imbasan Low-Dose CT (LDCT), ekokardiografi/ECG (jika kardiomegali), Spirometri (Tier 1), atau ulangan X-Ray Dada"
         followup_target_en = "paediatric specialist review / age-appropriate imaging" if is_pediatric else "Low-Dose CT (LDCT), ECG/echocardiography (if cardiomegaly), Tier 1 Spirometry, or interval follow-up CXR"
         cad_ms = (
-            f'<p style="margin: 0 0 6px; color: #d35400;"><strong>Semakan Keselamatan MO (Wajib):</strong> Teliti imej X-Ray asal serta kawasan bertanda Grad-CAM dan padankan dengan sejarah penyakit terdahulu atau faktor risiko (batuk <span class="math-op">&gt;=</span> 2 minggu).</p>'
+            f'<p style="margin: 0 0 6px; color: #d35400;"><strong>Semakan Keselamatan MO (Wajib):</strong> Teliti imej X-Ray asal serta {_attn_focus_ms} dan padankan dengan sejarah penyakit terdahulu atau faktor risiko (batuk <span class="math-op">&gt;=</span> 2 minggu).</p>'
             f'<p style="margin: 0; color: #d35400;"><strong>Pertimbangan LHI:</strong> Pertimbangkan {followup_target_ms} dan ujian mikrobiologi (AFB / GeneXpert) jika terdapat gejala klinikal aktif.</p>'
         )
         cad_en = (
-            f'<p style="margin: 0 0 6px; color: #d35400;"><strong>Mandatory MO Review:</strong> Inspect the native CXR and highlighted Grad-CAM focus, and correlate with prior history and symptoms (cough <span class="math-op">&gt;=</span> 2 weeks).</p>'
+            f'<p style="margin: 0 0 6px; color: #d35400;"><strong>Mandatory MO Review:</strong> Inspect the native CXR and {_attn_focus_en} focus, and correlate with prior history and symptoms (cough <span class="math-op">&gt;=</span> 2 weeks).</p>'
             f'<p style="margin: 0; color: #d35400;"><strong>LHI Management:</strong> Consider {followup_target_en}, and microbiological exclusion (AFB / GeneXpert) if clinically warranted.</p>'
         )
         nota_ms = (
@@ -2197,16 +2249,26 @@ def generate_tb_report(
     for _wc in (list(WITHHELD_CLASSES) + sorted(_suppressed_rep)):
         if _wc not in _effective_withheld:
             _effective_withheld.append(_wc)
-    _page1_cdss_box = (
-        '<div class="cdss-page1-box" data-testid="page1-cdss-disclaimer">'
-        f'<div><strong>{_bi("EKSPERIMEN (Pneumotoraks &amp; Nodul SPN):", "EXPERIMENTAL (Pneumothorax &amp; SPN):")}</strong> '
-        f'{_bi(EXPERIMENTAL_WARNING_MS, EXPERIMENTAL_WARNING_EN)} '
-        f'| <strong>{_bi("Kelas Tidak Aktif / Dikecualikan:", "Withheld / Inactive Classes:")}</strong> {", ".join(_effective_withheld)} '
-        f'({_bi("Ketiadaan bendera bukan bermakna normal", "Absence of flag does NOT indicate normal")}).</div>'
-        f'<div class="cdss-page1-box__disc">&#9888;&#65039; <strong>{_bi("PENAFIAN CDSS:", "CDSS DISCLAIMER:")}</strong> '
-        f'{_bi(CDSS_DISCLAIMER_MS, CDSS_DISCLAIMER_EN)}</div>'
-        '</div>'
-    )
+    if _is_v2_6_rep:
+        _page1_cdss_box = (
+            '<div class="cdss-page1-box" data-testid="page1-cdss-disclaimer">'
+            f'<div><strong>{_bi("Kelas Tidak Aktif / Dikecualikan:", "Withheld / Inactive Classes:")}</strong> {", ".join(_effective_withheld)} '
+            f'({_bi("Ketiadaan bendera bukan bermakna normal", "Absence of flag does NOT indicate normal")}).</div>'
+            f'<div class="cdss-page1-box__disc">&#9888;&#65039; <strong>{_bi("PENAFIAN CDSS:", "CDSS DISCLAIMER:")}</strong> '
+            f'{_bi(CDSS_DISCLAIMER_MS, CDSS_DISCLAIMER_EN)}</div>'
+            '</div>'
+        )
+    else:
+        _page1_cdss_box = (
+            '<div class="cdss-page1-box" data-testid="page1-cdss-disclaimer">'
+            f'<div><strong>{_bi("EKSPERIMEN (Pneumotoraks &amp; Nodul SPN):", "EXPERIMENTAL (Pneumothorax &amp; SPN):")}</strong> '
+            f'{_bi(EXPERIMENTAL_WARNING_MS, EXPERIMENTAL_WARNING_EN)} '
+            f'| <strong>{_bi("Kelas Tidak Aktif / Dikecualikan:", "Withheld / Inactive Classes:")}</strong> {", ".join(_effective_withheld)} '
+            f'({_bi("Ketiadaan bendera bukan bermakna normal", "Absence of flag does NOT indicate normal")}).</div>'
+            f'<div class="cdss-page1-box__disc">&#9888;&#65039; <strong>{_bi("PENAFIAN CDSS:", "CDSS DISCLAIMER:")}</strong> '
+            f'{_bi(CDSS_DISCLAIMER_MS, CDSS_DISCLAIMER_EN)}</div>'
+            '</div>'
+        )
     if _supported_pct:
         # Papar kelas tersembunyi v2.1 (Mediastinum, Hilar, ILD) secara dinamik apabila >= 25% tanpa melebihi 8 cip
         _hidden_candidates = [
@@ -2236,7 +2298,7 @@ def generate_tb_report(
                 _mp_cls = "mp-chip--high" if _v >= 45.0 else ("mp-chip--mod" if _v >= 20.0 else "mp-chip--low")
                 _exp_tag = (
                     f' <span class="exp-badge">{_bi("EKSPERIMEN", "EXPERIMENTAL")}</span>'
-                    if _code in EXPERIMENTAL_CLASSES
+                    if ((not _is_v2_6_rep) and _code in EXPERIMENTAL_CLASSES)
                     else ""
                 )
                 _mp_items.append(
@@ -2262,6 +2324,9 @@ def generate_tb_report(
     effusion_val      = _fmt("effusion")
     nodules_val       = _fmt("nodules")
 
+    _cal_sbar_lbl_ms = "Skor TB Dikalibrasi (Suhu)" if _is_v2_6_rep else "Skor TB Dikalibrasi Platt"
+    _cal_sbar_lbl_en = "Calibrated TB (Temp)" if _is_v2_6_rep else "Platt Calibrated TB"
+
     sbar_plain_ms = (
         f"NOTA RUJUKAN KLINIKAL CXR (FORMAT SBAR KKM) — {ref_id}\n"
         f"Enjin AI: {model_version_clean}\n"
@@ -2275,7 +2340,7 @@ def generate_tb_report(
         f"Faktor Risiko: {rf_str_ms}\n"
         f"Gejala Klinikal: {sym_str_ms}\n\n"
         f"[A] ASSESSMENT (Skor X-Ray & Saiz Jantung):\n"
-        f"- {sbar_score_label_ms}: {score_str} (Skor TB Dikalibrasi Platt: {platt_display})\n"
+        f"- {sbar_score_label_ms}: {score_str} ({_cal_sbar_lbl_ms}: {platt_display})\n"
         f"- Anggaran Positif Sebenar TB (PPV TB): {ppv_display} (Prevalens Tempatan {prev_display} @ {bayes_profile_ms})\n"
         f"- Nisbah Saiz Jantung (CTR): {ctr_display_ms} ({ctr_status_ms})\n"
         f"- 5 Tanda Utama: Kavitas {cavitation_val}, Konsolidasi {consolidation_val}, Fibrosis {fibrosis_val}, Efusi Pleura {effusion_val}, Nodul {nodules_val}\n"
@@ -2297,7 +2362,7 @@ def generate_tb_report(
         f"Shared Risk Factors: {rf_str_en}\n"
         f"Presenting Symptoms: {sym_str_en}\n\n"
         f"[A] ASSESSMENT (Radiological Scores & Thoracic Biometrics):\n"
-        f"- {sbar_score_label_en}: {score_str} (Platt Calibrated TB: {platt_display})\n"
+        f"- {sbar_score_label_en}: {score_str} ({_cal_sbar_lbl_en}: {platt_display})\n"
         f"- Bayesian Post-Test TB PPV: {ppv_display} (Prior {prev_display} @ {bayes_profile_en})\n"
         f"- Cardiothoracic Ratio (CTR): {ctr_display_en} ({ctr_status_en})\n"
         f"- 5 Core Indicators: Cavitation {cavitation_val}, Consolidation {consolidation_val}, Fibrosis {fibrosis_val}, Effusion {effusion_val}, Nodules {nodules_val}\n"
@@ -3410,7 +3475,7 @@ def generate_tb_report(
                     <div class="bio-box__sub">{_bi(f"Prevalens {prev_display} | {bayes_profile_ms}", f"Prior {prev_display} | {bayes_profile_en}")}</div>
                 </div>
                 <div class="bio-box">
-                    <span class="bio-box__label">{_bi("SKOR TB DIKALIBRASI (PLATT)", "PLATT CALIBRATED TB")}</span>
+                    <span class="bio-box__label">{_bi("SKOR TB DIKALIBRASI (SUHU)" if _is_v2_6_rep else "SKOR TB DIKALIBRASI (PLATT)", "CALIBRATED TB (TEMP)" if _is_v2_6_rep else "PLATT CALIBRATED TB")}</span>
                     <div class="bio-box__val">{platt_display}</div>
                     <div class="bio-box__sub">{model_version_esc}</div>
                 </div>
@@ -3421,7 +3486,7 @@ def generate_tb_report(
                 <div class="box"><h6>{_bi("TOMPOKAN (CONSOLIDATION)", "CONSOLIDATION")}</h6><p>{consolidation_val}</p></div>
                 <div class="box"><h6>{_bi("PARUT PARU (FIBROSIS)", "FIBROTIC SCARRING")}</h6><p>{fibrosis_val}</p></div>
                 <div class="box"><h6>{_bi("CECAIR PLEURA (EFFUSION)", "PLEURAL EFFUSION")}</h6><p>{effusion_val}</p></div>
-                <div class="box"><h6>{_bi("BINTIK / NODUL (SPN)", "SPN / NODULES")} <span class="exp-badge">{_bi("EKSPERIMEN", "EXP")}</span></h6><p>{nodules_val}</p></div>
+                <div class="box"><h6>{_bi("BINTIK / NODUL (SPN)", "SPN / NODULES")}{"" if _is_v2_6_rep else f' <span class="exp-badge">{_bi("EKSPERIMEN", "EXP")}</span>'}</h6><p>{nodules_val}</p></div>
             </div>
             {multi_pathology_block}
         </div>

@@ -1619,6 +1619,11 @@ def analyze_image():
 
         safety_warning_ms = " | ".join(f"[{b['rule_id']}] {b['text_ms']}" for b in safety_banners)
         safety_warning_en = " | ".join(f"[{b['rule_id']}] {b['text_en']}" for b in safety_banners)
+        _is_v26_active_warn = bool(v2_res is not None and (bool(v2_res.get("is_v2_6")) or str(v2_res.get("model_version", "")).startswith("v2_6")))
+        _max_cal_pct_warn = max(
+            (float(v) for v in ((v2_res or {}).get("supported_classes_pct") or {}).values() if v is not None),
+            default=0.0,
+        )
         if not safety_warning_ms:
             if pct <= 30.0 and max_sub_val >= 35.0:
                 safety_warning_ms = (
@@ -1629,13 +1634,15 @@ def analyze_image():
                     f"Discrepancy between overall TB probability ({pct:.1f}%) and elevated radiological sub-scores "
                     f"(Effusion: {eff_val:.1f}%, Consolidation: {con_val:.1f}%). Direct Medical Officer review required."
                 )
-            elif pct <= 30.0 and max_cam_val >= 50.0:
+            elif pct <= 30.0 and max_cam_val >= 50.0 and ((not _is_v26_active_warn) or _max_cal_pct_warn >= 35.0):
+                _sal_w_ms = "Peta Perhatian Ruang RAD-DINO" if _is_v26_active_warn else "Peta haba AI (Grad-CAM)"
+                _sal_w_en = "RAD-DINO Spatial Attention" if _is_v26_active_warn else "Grad-CAM"
                 safety_warning_ms = (
-                    f"Peta haba AI (Grad-CAM) mengesan kawasan mencurigakan tinggi ({max_cam_val:.1f}%) walaupun skor TB "
+                    f"{_sal_w_ms} mengesan kawasan mencurigakan tinggi ({max_cam_val:.1f}%) walaupun skor TB "
                     f"keseluruhan rendah ({pct:.1f}%). Sila semak radiograf asal secara manual oleh Pegawai Perubatan (MO)."
                 )
                 safety_warning_en = (
-                    f"High spatial saliency activity ({max_cam_val:.1f}% on Grad-CAM) despite a low overall TB probability "
+                    f"High spatial saliency activity ({max_cam_val:.1f}% on {_sal_w_en}) despite a low overall TB probability "
                     f"({pct:.1f}%). Manual Medical Officer review of the native radiograph is required."
                 )
         has_safety_warning = bool(safety_warning_ms) or has_rule_banner

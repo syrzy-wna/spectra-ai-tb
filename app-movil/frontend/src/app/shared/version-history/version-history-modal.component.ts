@@ -1,10 +1,8 @@
-import { Component, HostListener, OnDestroy, OnInit } from '@angular/core';
+import { Component, HostListener } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { Subscription } from 'rxjs';
 import { IonIcon, ModalController } from '@ionic/angular/standalone';
 import { addIcons } from 'ionicons';
-import { closeOutline, sparklesOutline, shieldCheckmarkOutline, rocketOutline } from 'ionicons/icons';
-import { AppLang, LanguageService } from '../../services/language.service';
+import { closeOutline, sparklesOutline, shieldCheckmarkOutline } from 'ionicons/icons';
 import {
   CURRENT_APP_VERSION,
   VERSION_HISTORY_ENTRIES,
@@ -31,22 +29,15 @@ import {
             <ion-icon name="sparkles-outline"></ion-icon>
             <span>SPECTRA AI-TB · {{ currentVersion }}</span>
           </div>
-          <h2 id="sp-vh-title">
-            {{ t('Apa Yang Baharu & Sejarah Versi', "What's New & Version History") }}
-          </h2>
+          <h2 id="sp-vh-title">What's New in SPECTRA-LHI</h2>
           <p class="sp-vh-subtitle">
-            {{
-              t(
-                'Evolusi penuh sistem sokongan saringan radiografi dada KKM / PKD Kuala Nerus dari v1.x hingga v2.6.1.',
-                'Complete evolution of the MOH / PKD Kuala Nerus CXR screening CDSS from v1.x to v2.6.1.'
-              )
-            }}
+            Release history of the MOH / PKD Kuala Nerus chest X-ray screening tool from v1.x to v2.6.1.
           </p>
         </div>
         <button
           type="button"
           class="sp-vh-close-btn"
-          [attr.aria-label]="t('Tutup sejarah versi', 'Close version history')"
+          aria-label="Close version history"
           (click)="dismiss()"
         >
           <ion-icon name="close-outline"></ion-icon>
@@ -67,26 +58,16 @@ import {
                 class="sp-vh-badge"
                 [class.sp-vh-badge--latest]="entry.isLatest"
               >
-                {{ currentLang === 'en' ? entry.badgeEn : entry.badgeMs }}
+                {{ entry.badge }}
               </span>
             </div>
             <span class="sp-vh-date">{{ entry.date }}</span>
           </div>
 
-          <h3 class="sp-vh-card__title">
-            {{ currentLang === 'en' ? entry.titleEn : entry.titleMs }}
-          </h3>
+          <h3 class="sp-vh-card__title">{{ entry.title }}</h3>
 
           <ul class="sp-vh-list">
-            <li
-              *ngFor="
-                let bullet of currentLang === 'en'
-                  ? entry.highlightsEn
-                  : entry.highlightsMs
-              "
-            >
-              {{ bullet }}
-            </li>
+            <li *ngFor="let bullet of entry.highlights">{{ bullet }}</li>
           </ul>
         </article>
       </div>
@@ -96,16 +77,11 @@ import {
         <div class="sp-vh-footer__note">
           <ion-icon name="shield-checkmark-outline"></ion-icon>
           <span>
-            {{
-              t(
-                'CDSS sokongan saringan · Keputusan klinikal kekal tanggungjawab Pegawai Perubatan (MO).',
-                'Clinical screening CDSS · Final clinical decisions remain with the reviewing Medical Officer.'
-              )
-            }}
+            Screening CDSS only — final clinical decisions remain with the reviewing Medical Officer (MO).
           </span>
         </div>
         <button type="button" class="sp-vh-cta-btn" (click)="dismiss()">
-          {{ t('Faham & Teruskan', 'Got It & Continue') }}
+          Got It &amp; Continue
         </button>
       </footer>
     </div>
@@ -344,37 +320,17 @@ import {
     `,
   ],
 })
-export class VersionHistoryModalComponent implements OnInit, OnDestroy {
+export class VersionHistoryModalComponent {
   readonly currentVersion = CURRENT_APP_VERSION;
   readonly entries: VersionReleaseEntry[] = VERSION_HISTORY_ENTRIES;
-  currentLang: AppLang = 'ms';
-  private langSub?: Subscription;
 
-  constructor(
-    private modalController: ModalController,
-    private langSvc: LanguageService
-  ) {
-    addIcons({ closeOutline, sparklesOutline, shieldCheckmarkOutline, rocketOutline });
-  }
-
-  ngOnInit(): void {
-    this.currentLang = this.langSvc.getLang();
-    this.langSub = this.langSvc.lang$.subscribe((lang) => {
-      this.currentLang = lang;
-    });
-  }
-
-  ngOnDestroy(): void {
-    this.langSub?.unsubscribe();
+  constructor(private modalController: ModalController) {
+    addIcons({ closeOutline, sparklesOutline, shieldCheckmarkOutline });
   }
 
   @HostListener('document:keydown.escape')
   onEscapeKey(): void {
     void this.dismiss();
-  }
-
-  t(ms: string, en: string): string {
-    return this.currentLang === 'en' ? en : ms;
   }
 
   async dismiss(): Promise<void> {

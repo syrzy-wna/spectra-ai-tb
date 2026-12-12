@@ -237,12 +237,108 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
         self.assertIn("VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version'", data_ts)
         versions = re.findall(r"version:\s*'([^']+)'", data_ts)
         self.assertEqual(versions, ["v2.6.1", "v2.5", "v2.4", "v2.3", "v2.2", "v2.1.1", "v2.1", "v2.0", "v1.x"])
+        # Version History UI must be plain KKM Clinical English only
+        for forbidden_bm in ("Apa Yang Baharu", "Sejarah Versi", "Faham & Teruskan", "LanguageService"):
+            self.assertNotIn(forbidden_bm, data_ts)
+            self.assertNotIn(forbidden_bm, modal_ts)
+        self.assertIn("badge: 'LATEST'", data_ts)
 
-        for req in ('role="dialog"', 'aria-modal="true"', "document:keydown.escape", "Faham & Teruskan", "Got It & Continue"):
+        for req in ('role="dialog"', 'aria-modal="true"', "document:keydown.escape", "What's New in SPECTRA-LHI", "Got It &amp; Continue"):
             self.assertIn(req, modal_ts)
 
         self.assertIn("maybeAutoOpenVersionHistory", home_ts)
         self.assertIn("openVersionHistoryModal", home_html)
+        self.assertIn("v2.6.1 · Version History", home_html.replace("{{ currentAppVersion }}", "v2.6.1"))
+        self.assertIn("v2.6.1 · What's New", home_html.replace("{{ currentAppVersion }}", "v2.6.1"))
+
+    def test_05_v2_6_1_pdf_report_ctr_js1_js2_and_no_experimental(self) -> None:
+        import hashlib
+        import report_generator as rg
+
+        h_root = hashlib.sha256((REPO_ROOT / "app-movil" / "report_generator.py").read_bytes()).hexdigest()
+        h_back = hashlib.sha256((BACKEND_CNN / "report_generator.py").read_bytes()).hexdigest()
+        self.assertEqual(h_root, h_back)
+
+        # 1. Clean low-risk scan with high saliency (82%): JS-1 MUST NOT fire when all classes < 35%, CTR not obscured
+        low_risk_sv2 = {
+            "model_version": "v2_6_1",
+            "schema_version": "spectra-v2.6.1",
+            "engine_id": "spectra-lhi-v2.6.1",
+            "ctr": None,
+            "ctr_valid": False,
+            "ctr_reason": "not_applicable_raddino",
+            "neural_tb_pct": 1.2,
+            "right_effusion_pct": 1.0,
+            "left_effusion_pct": 0.5,
+            "supported_classes_pct": {
+                "TB_ACT_INFILTRATE": 1.2,
+                "TB_ACT_CONSOLIDATION": 2.1,
+                "TB_INACT_FIBROSIS": 4.0,
+                "CA_SPN_NODULE": 3.5,
+                "CA_MASS": 1.8,
+                "CARDIO_CARDIOMEGALY": 5.0,
+                "CRIT_PNEUMOTHORAX": 0.9,
+                "AIR_HYPERINFLATION": 2.0,
+                "PLEURA_EFFUSION_RIGHT": 1.0,
+                "PLEURA_EFFUSION_LEFT": 0.5,
+            },
+        }
+        ev_low = rg.evaluate_clinical_safety_rules(
+            tb_prediction_percentage=1.2,
+            detail_scores={"consolidation": 2.1, "effusion": 1.0, "right_effusion": 1.0, "left_effusion": 0.5, "fibrosis": 4.0, "nodules": 3.5},
+            spectra_v2=low_risk_sv2,
+            detected_zones=[{"zone": "Paru-paru Kanan (Zon Atas)", "confidence": 82.0}],
+        )
+        self.assertNotIn("JS-1", ev_low["triggered_rules"])
+        self.assertNotIn("JS-4", ev_low["triggered_rules"])
+        self.assertEqual(ev_low["experimental_warnings"], {})
+
+        # 2. Borderline/moderately elevated (42% Consolidation, 82% saliency, 25% PTB): JS-1 uses RAD-DINO Spatial Attention & JS-2 names Pleural Effusion/Consolidation
+        mod_sv2 = dict(low_risk_sv2)
+        mod_sv2["neural_tb_pct"] = 25.0
+        mod_sv2["right_effusion_pct"] = 44.0
+        mod_sv2["supported_classes_pct"] = {
+            **low_risk_sv2["supported_classes_pct"],
+            "TB_ACT_INFILTRATE": 25.0,
+            "PLEURA_EFFUSION_RIGHT": 44.0,
+            "CRIT_PNEUMOTHORAX": 2.0,
+            "CA_SPN_NODULE": 24.0,
+        }
+        ds_mod = {"consolidation": 20.0, "effusion": 44.0, "right_effusion": 44.0, "left_effusion": 0.5, "fibrosis": 4.0, "nodules": 24.0}
+        ev_mod = rg.evaluate_clinical_safety_rules(
+            tb_prediction_percentage=25.0,
+            detail_scores=ds_mod,
+            spectra_v2=mod_sv2,
+            detected_zones=[{"zone": "Paru-paru Kanan (Zon Bawah)", "confidence": 82.0}],
+        )
+        self.assertIn("JS-1", ev_mod["triggered_rules"])
+        self.assertIn("JS-2", ev_mod["triggered_rules"])
+        b_js1 = next(b for b in ev_mod["safety_banners"] if b["rule_id"] == "JS-1")
+        b_js2 = next(b for b in ev_mod["safety_banners"] if b["rule_id"] == "JS-2")
+        self.assertIn("RAD-DINO Spatial Attention", b_js1["text_en"])
+        self.assertNotIn("Grad-CAM", b_js1["text_en"])
+        self.assertIn("Pleural Effusion", b_js2["text_en"])
+        self.assertNotIn("reticular/miliary/hilar pattern", b_js2["text_en"])
+
+        html = rg.generate_tb_report(
+            patient_name="V261-TEST",
+            tb_prediction_percentage=25.0,
+            detail_scores=ds_mod,
+            spectra_v2=mod_sv2,
+            model_version="SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 518px)",
+            ctr_value=None,
+            detected_zones=[{"zone": "Paru-paru Kanan (Zon Bawah)", "confidence": 82.0}],
+            safety_eval=ev_mod,
+            lang="en",
+        )
+        self.assertIn("SPECTRA-LHI v2.6.1", html)
+        self.assertIn("CALIBRATED TB (TEMP)", html)
+        self.assertIn("Not Computed (RAD-DINO Mode", html)
+        self.assertNotIn("Cardiac Silhouette Obscured", html)
+        self.assertNotIn("obscured by hemithorax opacity", html)
+        self.assertNotIn("sensitivity unproven", html)
+        self.assertNotIn("PLATT CALIBRATED TB", html)
+        self.assertNotIn("Grad-CAM", html)
 
 
 if __name__ == "__main__":
