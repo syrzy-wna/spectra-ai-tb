@@ -49,6 +49,19 @@ except ImportError:
     normalize_email = None
 
 try:
+    from raddino_v2_6_engine import (
+        RadDinoV26Engine,
+        bucket_age as _raddino_bucket_age,
+        emit_v26_eval_telemetry,
+        normalize_gender_token as _raddino_norm_gender,
+    )
+except Exception:
+    RadDinoV26Engine = None
+    _raddino_bucket_age = None
+    emit_v26_eval_telemetry = None
+    _raddino_norm_gender = None
+
+try:
     from shadow_v2_6_engine import submit_shadow_v26_eval
 except Exception:
     submit_shadow_v26_eval = None
@@ -67,29 +80,41 @@ app = Flask(__name__)
 CORS(app)
 
 # =========================
-#  Model TFLite — cuba ai_edge_litert dahulu (serasi Python 3.12+),
-#                 kemudian tensorflow sebagai alternatif
+#  Konfigurasi Enjin CXR Utama (`CXR_ENGINE_VERSION=v2.6.1` lalai)
 # =========================
-try:
-    from ai_edge_litert.interpreter import Interpreter as LiteInterpreter
-    MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "model.tflite")
-    interpreter = LiteInterpreter(model_path=MODEL_PATH)
-    interpreter.allocate_tensors()
-    MODEL_AVAILABLE = True
-    print("[OK] Model TFLite berjaya dimuatkan melalui ai_edge_litert")
-except Exception as _e1:
+CXR_ENGINE_VERSION = os.getenv("CXR_ENGINE_VERSION", "v2.6.1").strip().lower()
+_IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {"v2.6.1", "v2_6_1", "v2.6", "v2_6", "raddino", "v26"}
+
+interpreter = None
+MODEL_AVAILABLE = False
+SPECTRA_V2_ENGINE = None
+
+
+def _load_tflite_fallback() -> bool:
+    global interpreter, MODEL_AVAILABLE
     try:
-        import tensorflow as tf
+        from ai_edge_litert.interpreter import Interpreter as LiteInterpreter
         MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "model.tflite")
-        interpreter = tf.lite.Interpreter(model_path=MODEL_PATH)
+        interpreter = LiteInterpreter(model_path=MODEL_PATH)
         interpreter.allocate_tensors()
         MODEL_AVAILABLE = True
-        print("[OK] Model TFLite berjaya dimuatkan melalui tensorflow.lite")
-    except Exception as _e2:
-        MODEL_AVAILABLE = False
-        print("[KRITIKAL] Model TFLite gagal dimuatkan -- inferens klinikal disekat (HTTP 503).")
-        print(f"   ai_edge_litert: {_e1}")
-        print(f"   tensorflow: {_e2}")
+        print("[OK] Model TFLite berjaya dimuatkan melalui ai_edge_litert")
+        return True
+    except Exception as _e1:
+        try:
+            import tensorflow as tf
+            MODEL_PATH = os.path.join(os.path.dirname(__file__), "model", "model.tflite")
+            interpreter = tf.lite.Interpreter(model_path=MODEL_PATH)
+            interpreter.allocate_tensors()
+            MODEL_AVAILABLE = True
+            print("[OK] Model TFLite berjaya dimuatkan melalui tensorflow.lite")
+            return True
+        except Exception as _e2:
+            MODEL_AVAILABLE = False
+            print("[KRITIKAL] Model TFLite gagal dimuatkan -- inferens klinikal disekat (HTTP 503).")
+            print(f"   ai_edge_litert: {_e1}")
+            print(f"   tensorflow: {_e2}")
+            return False
 
 
 class ModelUnavailableError(RuntimeError):
@@ -97,11 +122,25 @@ class ModelUnavailableError(RuntimeError):
     pass
 
 
-SPECTRA_V2_ENGINE = None
-if os.getenv("SPECTRA_USE_TFLITE", "0") != "1":
+if os.getenv("SPECTRA_USE_TFLITE", "0") == "1":
+    _load_tflite_fallback()
+elif _IS_V2_6_REQUESTED and RadDinoV26Engine is not None:
+    try:
+        SPECTRA_V2_ENGINE = RadDinoV26Engine()
+        MODEL_AVAILABLE = True
+        print(
+            f"[OK] Enjin tunggal utama {SPECTRA_V2_ENGINE.model_display_name} dimuatkan "
+            f"(sha={SPECTRA_V2_ENGINE.model_sha256_short}, {SPECTRA_V2_ENGINE.input_size}px di {SPECTRA_V2_ENGINE.device}; v2.1.1/TFLite dilangkau)"
+        )
+    except Exception as _v26_err:
+        print(f"[AMARAN] Enjin SPECTRA-LHI v2.6.1 gagal dimuatkan ({_v26_err})")
+        if os.getenv("SPECTRA_DISABLE_TFLITE_FALLBACK", "0") != "1":
+            _load_tflite_fallback()
+else:
+    _load_tflite_fallback()
     try:
         from spectra_lhi_v2_runtime import SpectraV2Engine
-        SPECTRA_V2_ENGINE = SpectraV2Engine()
+        SPECTRA_V2_ENGINE = SpectraV2Engine(model_version=CXR_ENGINE_VERSION if not _IS_V2_6_REQUESTED else None)
         MODEL_AVAILABLE = True
         print(
             f"[OK] Enjin {SPECTRA_V2_ENGINE.model_display_name} dimuatkan "
@@ -1660,6 +1699,12 @@ def analyze_image():
                 if lang == "en"
                 else "Risiko PTB Aktif Rendah — Tanda Hiperinflasi Paru-paru Dikesan (Nilai COPD/Asma)"
             )
+        elif v2_res is not None and bool(v2_res.get("is_v2_6") or str(v2_res.get("model_version", "")).startswith("v2_6")) and bool(v2_res.get("tb_flag")):
+            diagnosis = (
+                "Positive Screening Triage — Above Locked 3.6% Threshold (MO Review Required)"
+                if lang == "en"
+                else "Positif Saringan v2.6.1 — Melebihi Ambang Terkunci 3.6% (Semakan MO Diperlukan)"
+            )
         else:
             diagnosis = (
                 "Low Probability of Active Pulmonary TB (Within AI Scope)"
@@ -1823,16 +1868,16 @@ def analyze_image():
                 "non_tb_safety_reasons": non_tb_safety_reasons,
                 "triggered_rules": triggered_rules,
                 "safety_banners": safety_banners,
-                "right_effusion_pct": float(v2_res.get("right_effusion_pct", 0.0)),
-                "left_effusion_pct": float(v2_res.get("left_effusion_pct", 0.0)),
+                "right_effusion_pct": float(v2_res.get("right_effusion_pct") or 0.0),
+                "left_effusion_pct": float(v2_res.get("left_effusion_pct") or 0.0),
                 "hemithorax_asymmetry_detected": bool(v2_res.get("hemithorax_asymmetry_detected", False)),
-                "hemithorax_asymmetry_pct": float(v2_res.get("hemithorax_asymmetry_pct", 0.0)),
+                "hemithorax_asymmetry_pct": float(v2_res.get("hemithorax_asymmetry_pct") or 0.0),
                 "mass_anatomical_compartment": mass_compartment,
                 "hyperinflation_flag": hyper_flag,
                 "hyperinflation_pct": hyper_pct,
                 "cardiomegaly_flag": cardio_flag,
                 "cardiomegaly_pct": cardio_pct,
-                "miliary_pct": float(v2_res.get("miliary_pct", 0.0)),
+                "miliary_pct": None if v2_res.get("miliary_pct") is None else float(v2_res.get("miliary_pct")),
                 "v2_effusion_side": v2_res.get("v2_effusion_side", "None"),
                 "seg_coverage": v2_res["seg_coverage"],
                 "qa_portable_ap_low_insp_pct": v2_res["portable_ap_low_insp_pct"],
@@ -1877,6 +1922,7 @@ def analyze_image():
             except EffusionConsistencyError as ece:
                 return jsonify({"error": str(ece), "code": "EFFUSION_CONTRADICTION_BLOCKED"}), 422
 
+        _is_v26_active = bool(v2_res is not None and str(v2_res.get("model_version", "")).startswith("v2_6"))
         resp_payload = {
             "schema_version": SPECTRA_V2_ENGINE.schema_version if v2_res is not None else "spectra-v1.1-fasa0",
             "lang": lang,
@@ -1894,10 +1940,14 @@ def analyze_image():
             "lhi_triage": lhi_triage,
             "triggered_rules": triggered_rules,
             "safety_banners": safety_banners,
-            "experimental_warnings": {
-                "CRIT_PNEUMOTHORAX": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
-                "CA_SPN_NODULE": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
-            },
+            "experimental_warnings": (
+                {}
+                if _is_v26_active
+                else {
+                    "CRIT_PNEUMOTHORAX": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
+                    "CA_SPN_NODULE": {"ms": EXPERIMENTAL_WARNING_MS, "en": EXPERIMENTAL_WARNING_EN},
+                }
+            ),
             "cdss_disclaimer": CDSS_DISCLAIMER_EN if lang == "en" else CDSS_DISCLAIMER_MS,
             "report": report_text
         }
@@ -1918,7 +1968,37 @@ def analyze_image():
             except Exception:
                 pass
 
-        if submit_shadow_v26_eval is not None:
+        if _is_v26_active and emit_v26_eval_telemetry is not None:
+            try:
+                from datetime import datetime, timezone
+
+                v26_sup = (v2_res or {}).get("safe_probs") or {}
+                emit_v26_eval_telemetry(
+                    {
+                        "event": "spectra_v26_eval",
+                        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                        "ref_id": report_ref_id,
+                        "screening_type": str(patient_category or "unknown")[:48],
+                        "age_bucket": _raddino_bucket_age(age_years) if _raddino_bucket_age else "unknown",
+                        "gender": _raddino_norm_gender(patient_gender) if _raddino_norm_gender else "unknown",
+                        "tb_logit": (v2_res or {}).get("tb_logit"),
+                        "tb_prob": round(float(tb_cal_pct) / 100.0, 6),
+                        "tb_flag": bool((v2_res or {}).get("tb_flag", False)),
+                        "ptx_prob": round(float(v26_sup.get("CRIT_PNEUMOTHORAX", 0.0)), 6),
+                        "ptx_banner": bool(
+                            (v2_res or {}).get("ptx_banner")
+                            or any("PNEUMOTHORAX" in str(b.get("rule_id", "")).upper() or "pneumothorax" in str(b.get("text_en", "")).lower() for b in (safety_banners or []) if isinstance(b, dict))
+                        ),
+                        "spn_prob": round(float(v26_sup.get("CA_SPN_NODULE", 0.0)), 6),
+                        "outer12_attn_share": (v2_res or {}).get("outer12_attn_share"),
+                        "latency_ms": (v2_res or {}).get("latency_ms"),
+                        "model_version": "v2.6.1",
+                        "model_sha256_short": (v2_res or {}).get("model_sha256_short", "unknown"),
+                    }
+                )
+            except Exception:
+                pass
+        elif submit_shadow_v26_eval is not None:
             try:
                 _v211_ptx_flag = any(
                     "PNEUMOTHORAX" in str(b.get("rule_id", "")).upper()

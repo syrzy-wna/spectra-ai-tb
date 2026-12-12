@@ -289,13 +289,16 @@ def run_site_calibration(
             if not line:
                 continue
             rec = json.loads(line)
-            if rec.get("event") and rec.get("event") != "spectra_v26_shadow_eval":
+            ev = rec.get("event")
+            if ev and ev not in ("spectra_v26_shadow_eval", "spectra_v26_eval"):
                 continue
             ref = str(rec.get("ref_id") or "").strip()
             if ref not in labels_by_ref:
                 continue
-            logits_list.append(float(rec["v261_tb_logit"]))
-            pre_probs.append(float(rec["v261_tb_prob"]))
+            raw_logit = rec.get("v261_tb_logit") if "v261_tb_logit" in rec else rec.get("tb_logit")
+            raw_prob = rec.get("v261_tb_prob") if "v261_tb_prob" in rec else rec.get("tb_prob")
+            logits_list.append(float(raw_logit))
+            pre_probs.append(float(raw_prob))
             y_list.append(labels_by_ref[ref])
             matched_refs.append(ref)
 

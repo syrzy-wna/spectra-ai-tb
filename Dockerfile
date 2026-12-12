@@ -25,6 +25,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     TORCH_HOME=/app/.cache/torch \
     HF_HOME=/app/.cache/huggingface \
     SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface \
+    CXR_ENGINE_VERSION=v2.6.1 \
+    SPECTRA_V26_GCS_URI=gs://spectrapkdkn-dev-archive/models/spectra-lhi-v2.6.1 \
     SPECTRA_MODEL_VERSION=v2_1
 
 WORKDIR /app
@@ -52,22 +54,16 @@ RUN mkdir -p /app/.cache/clip && \
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1
 
-# 1. Salin modul runtime SPECTRA-LHI v2 / v2.1 & artifak produksi yang diperlukan
+# 1. Salin modul ontologi asas, konfigurasi v2.6.1 & manifes SHA256 (bobot dimuat turun dari GCS semasa mula)
 COPY deep-learning/spectra-lhi-v2/__init__.py \
      deep-learning/spectra-lhi-v2/ontology_v2.py \
      deep-learning/spectra-lhi-v2/dicom_windowing_and_cr_restore.py \
      /app/deep-learning/spectra-lhi-v2/
 
-COPY deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/spectra_lhi_v2_1.ts \
-     deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/calibrator_v2_1.npz \
-     deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/training_report_v2_1.json \
-     deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/gate_report_v2_1.json \
-     /app/deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/
-
-COPY deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/spectra_lhi_v2.ts \
-     deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/calibrator_v2.npz \
-     deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/training_report_v2.json \
-     /app/deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/
+COPY config/thresholds_v2.6.yaml /app/config/thresholds_v2.6.yaml
+COPY deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/RELEASE_MANIFEST_v2.6.1.json \
+     deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/calibration_report_v2.6.csv \
+     /app/deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/
 
 # 2. Salin ketiga-tiga backend, report_generator.py, dan pintu masuk WSGI Cloud Run
 COPY app-movil/report_generator.py /app/app-movil/report_generator.py

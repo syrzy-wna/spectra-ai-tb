@@ -91,6 +91,11 @@ import { AuthService, AuthUser, PendingReportAction } from '../services/auth.ser
 import { PendingAnalysisService } from '../services/pending-analysis.service';
 import { AuthModalComponent } from '../shared/auth-modal/auth-modal.component';
 import { AdminPanelModalComponent } from '../shared/admin-panel-modal/admin-panel-modal.component';
+import { VersionHistoryModalComponent } from '../shared/version-history/version-history-modal.component';
+import {
+  CURRENT_APP_VERSION,
+  VERSION_SEEN_STORAGE_KEY,
+} from '../shared/version-history/version-history.data';
 
 @Component({
   selector: 'app-home',
@@ -171,6 +176,9 @@ export class HomePage implements OnInit, OnDestroy {
   isReportLocked = false;
   pendingReportToken: string | null = null;
   isAuthModalOpen = false;
+  readonly currentAppVersion = CURRENT_APP_VERSION;
+  isVersionModalOpen = false;
+  private splashDismissedListener?: () => void;
 
   // Keputusan Diagnosis & Telemetri SPECTRA-LHI v2
   showResults = false;
@@ -341,11 +349,17 @@ export class HomePage implements OnInit, OnDestroy {
       }
       this.pendingAnalysis.markAutoResumeDisabled();
     }
+
+    this.scheduleFirstVisitVersionPopup();
   }
 
   ngOnDestroy(): void {
     this.langSub?.unsubscribe();
     this.userSub?.unsubscribe();
+    if (this.splashDismissedListener) {
+      window.removeEventListener('spectra:splash-dismissed', this.splashDismissedListener);
+      this.splashDismissedListener = undefined;
+    }
   }
 
   t(ms: string, en: string): string {
@@ -1197,8 +1211,8 @@ export class HomePage implements OnInit, OnDestroy {
           this.analysisLang = res.lang || this.currentLang;
           this.tbProbability = Math.max(0.1, +Number(res.probability || 0).toFixed(1));
           this.diagnosisLabel = res.diagnosis || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.1.1';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.1.1 (ConvNeXt-Tiny 512px)';
+          this.schemaVersion = res.schema_version || 'spectra-v2.6.1';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 518px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -2003,6 +2017,10 @@ Jawapan anda mestilah:
             ILD_RETICULAR: 'Corak Retikular / ILD',
           };
 
+    const isV26 =
+      (this.schemaVersion || '').toLowerCase().includes('v2.6') ||
+      (this.modelVersion || '').toLowerCase().includes('v2.6');
+
     return Object.entries(supported)
       .map(([code, pct]) => {
         const val = typeof pct === 'number' ? pct : 0;
@@ -2013,7 +2031,7 @@ Jawapan anda mestilah:
           label: labelMap[code] || code.replace(/_/g, ' '),
           pct: +val.toFixed(1),
           statusClass,
-          isExperimental: code === 'CRIT_PNEUMOTHORAX' || code === 'CA_SPN_NODULE',
+          isExperimental: !isV26 && (code === 'CRIT_PNEUMOTHORAX' || code === 'CA_SPN_NODULE'),
         };
       })
       .sort((a, b) => b.pct - a.pct);
@@ -2268,6 +2286,71 @@ Jawapan anda mestilah:
       cssClass: 'sp-admin-modal',
     });
     await modal.present();
+  }
+
+  private hasSeenCurrentVersion(): boolean {
+    try {
+      return localStorage.getItem(VERSION_SEEN_STORAGE_KEY) === CURRENT_APP_VERSION;
+    } catch {
+      return true;
+    }
+  }
+
+  private markCurrentVersionSeen(): void {
+    try {
+      localStorage.setItem(VERSION_SEEN_STORAGE_KEY, CURRENT_APP_VERSION);
+    } catch {
+      // Ignore storage restrictions in private browsing mode
+    }
+  }
+
+  private scheduleFirstVisitVersionPopup(): void {
+    if (this.hasSeenCurrentVersion()) return;
+    const tryPresent = () => {
+      setTimeout(() => {
+        void this.maybeAutoOpenVersionHistory();
+      }, 250);
+    };
+    if (sessionStorage.getItem('spectra_splash_seen') === '1') {
+      tryPresent();
+      return;
+    }
+    this.splashDismissedListener = () => {
+      if (this.splashDismissedListener) {
+        window.removeEventListener('spectra:splash-dismissed', this.splashDismissedListener);
+        this.splashDismissedListener = undefined;
+      }
+      tryPresent();
+    };
+    window.addEventListener('spectra:splash-dismissed', this.splashDismissedListener);
+  }
+
+  private async maybeAutoOpenVersionHistory(): Promise<void> {
+    if (this.hasSeenCurrentVersion() || this.isAuthModalOpen || this.isVersionModalOpen) return;
+    const topModal = await this.modalController.getTop();
+    if (topModal) return;
+    await this.openVersionHistoryModal(true);
+  }
+
+  async openVersionHistoryModal(markSeenOnDismiss = true): Promise<void> {
+    if (this.isVersionModalOpen) return;
+    this.isVersionModalOpen = true;
+    try {
+      const modal = await this.modalController.create({
+        component: VersionHistoryModalComponent,
+        cssClass: 'sp-version-modal',
+        backdropDismiss: true,
+      });
+      await modal.present();
+      await modal.onDidDismiss();
+      if (markSeenOnDismiss) {
+        this.markCurrentVersionSeen();
+      }
+    } catch (err) {
+      console.error('Gagal membuka modal sejarah versi:', err);
+    } finally {
+      this.isVersionModalOpen = false;
+    }
   }
 
   async openUpdateProfilePrompt(): Promise<void> {

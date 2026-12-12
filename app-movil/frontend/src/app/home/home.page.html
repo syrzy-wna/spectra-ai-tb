@@ -110,6 +110,17 @@
 
         <button
           type="button"
+          class="sp-version-pill"
+          (click)="openVersionHistoryModal()"
+          [attr.aria-label]="t('Buka sejarah versi & apa yang baharu', 'Open version history & changelog')"
+          [title]="t('Lihat apa yang baharu & sejarah versi SPECTRA-LHI', 'View SPECTRA-LHI changelog & version history')"
+        >
+          <ion-icon name="sparkles-outline"></ion-icon>
+          <span>{{ currentAppVersion }} · {{ t('Sejarah Versi', 'Changelog') }}</span>
+        </button>
+
+        <button
+          type="button"
           class="sp-dev-btn"
           *ngIf="currentUser?.is_admin"
           (click)="openAdminPanel()"
@@ -1204,18 +1215,24 @@
                   </div>
                 </div>
                 <ng-template #noSegTpl>
-                  <p class="sp-tel-empty">{{ t('Data segmentasi U-Net terperinci tidak disertakan bagi mod model asas.', 'Detailed U-Net segmentation telemetry is unavailable in legacy TFLite mode.') }}</p>
+                  <p class="sp-tel-empty">
+                    {{
+                      (schemaVersion || '').includes('v2.6')
+                        ? t('Enjin RAD-DINO ViT-B/14 (518px) menumpu pada peta perhatian spatial paru-paru; sempadan paru-paru dipaparkan tanpa metrik CTR.', 'RAD-DINO ViT-B/14 (518px) focuses on lung-parenchyma attention maps; CTR biometry is excluded on this architecture.')
+                        : t('Data segmentasi U-Net terperinci tidak disertakan bagi mod model asas.', 'Detailed U-Net segmentation telemetry is unavailable in legacy TFLite mode.')
+                    }}
+                  </p>
                 </ng-template>
                 <p class="sp-tel-qa" *ngIf="spectraV2?.qa_portable_ap_low_insp_pct != null">
                   {{ t('Kebarangkalian imej X-Ray AP mudah alih / kurang tarik nafas:', 'Estimated portable AP / suboptimal inspiration probability:') }} <strong>{{ spectraV2!.qa_portable_ap_low_insp_pct!.toFixed(1) }}%</strong>
                 </p>
               </div>
 
-              <!-- Grid 8 Kelas SPECTRA-LHI v2 Terkalibrasi -->
+              <!-- Grid Kelas Patologi SPECTRA-LHI Terkalibrasi -->
               <div class="sp-tel-card" *ngIf="getSupportedPathologyList().length > 0">
                 <div class="sp-tel-card__head">
-                  <h4>{{ t('Saringan 8 Keadaan Paru-paru & Dada', '8-Class Thoracic Pathology Matrix') }}</h4>
-                  <span class="sp-tel-badge">{{ t('Disokong ≥ 15 Kes Latihan', '≥ 15 Positive Support') }}</span>
+                  <h4>{{ t('Saringan Kelas Patologi Paru-paru & Dada', 'Calibrated Thoracic Pathology Matrix') }}</h4>
+                  <span class="sp-tel-badge">{{ (schemaVersion || '').includes('v2.6') ? t('11 Kelas Tertentukur ECE < 0.05', '11 Heads Calibrated ECE < 0.05') : t('Disokong ≥ 15 Kes Latihan', '≥ 15 Positive Support') }}</span>
                 </div>
                 <div class="sp-lhi8-grid">
                   <div class="sp-lhi8-chip" *ngFor="let item of getSupportedPathologyList()" [ngClass]="item.statusClass">
@@ -1223,7 +1240,7 @@
                     <strong class="sp-lhi8-chip__pct">{{ item.pct.toFixed(1) }}%</strong>
                   </div>
                 </div>
-                <p class="sp-tel-footnote" style="color:#92400e;margin-top:6px;">
+                <p class="sp-tel-footnote" style="color:#92400e;margin-top:6px;" *ngIf="!(schemaVersion || '').includes('v2.6') && !(modelVersion || '').includes('v2.6')">
                   <strong>{{ t('Amaran Kelas Eksperimen (Pneumotoraks & Nodul SPN):', 'Experimental Classes Warning (Pneumothorax & SPN):') }}</strong>
                   {{ currentLang === 'en' ? experimentalWarningEn : experimentalWarningMs }}
                 </p>
@@ -1247,6 +1264,9 @@
   <div class="sp-footer__inner">
     <span class="sp-footer__org">{{ t('SPECTRA AI-TB · Saringan Bersepadu LHI Malaysia 2025–2030 · Unit Tibi & Kusta, PKD Kuala Nerus (KKM)', 'SPECTRA AI-TB · Integrated LHI Malaysia 2025–2030 · TB & Leprosy Control Unit, Kuala Nerus DHO (MOH)') }}</span>
     <div class="sp-footer__dev">
+      <button type="button" class="sp-footer__ver-btn" (click)="openVersionHistoryModal()">
+        {{ currentAppVersion }} · {{ t('Apa Yang Baharu', "What's New") }}
+      </button>
       <span class="sp-footer__quote">"Chance favors the prepared mind." — Louis Pasteur (1854) | SPECTRA AI TB LHI</span>
       <span class="sp-footer__contact">For any technical issues, please contact dev: <a href="https://g.dev/syrzy" target="_blank" rel="noopener noreferrer">g.dev/syrzy</a></span>
     </div>

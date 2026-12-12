@@ -32,6 +32,7 @@ export class AppComponent implements OnInit {
     const alreadySeen = sessionStorage.getItem('spectra_splash_seen') === '1';
     if (alreadySeen) {
       this.showSplash = false;
+      window.dispatchEvent(new CustomEvent('spectra:splash-dismissed'));
       return;
     }
     setTimeout(() => {
@@ -49,6 +50,7 @@ export class AppComponent implements OnInit {
     this.isFadingOut = true;
     setTimeout(() => {
       this.showSplash = false;
+      window.dispatchEvent(new CustomEvent('spectra:splash-dismissed'));
     }, 350);
   }
 

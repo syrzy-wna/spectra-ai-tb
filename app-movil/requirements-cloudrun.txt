@@ -16,10 +16,13 @@ Pillow>=10.0.0
 pydicom>=2.4.0
 opencv-python-headless>=4.8.0
 
-# Backend 1: CNN (SPECTRA-LHI v2 TorchScript + DenseNet121 TFLite Fallback)
+# Backend 1: CNN (SPECTRA-LHI v2.6.1 RAD-DINO Primary + TFLite Emergency Fallback)
 ai-edge-litert>=1.0.0
 torch>=2.1.0
 torchvision>=0.16.0
+transformers>=4.40.0
+PyYAML>=6.0
+scipy>=1.11.0
 
 # Backend 2: Pengesahan X-Ray (OpenAI CLIP ViT-B/32)
 ftfy>=6.1.1

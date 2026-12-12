@@ -115,7 +115,19 @@ def _is_v2_2_context(spectra_v2: Optional[Dict[str, Any]], model_version: str = 
         str(sv2.get("schema_version") or ""),
         str(sv2.get("engine_id") or ""),
     ]
-    return any(("v2.2" in t.lower() or "v2_2" in t.lower()) for t in tokens if t)
+    return any(("v2.2" in t.lower() or "v2_2" in t.lower() or "v2.6" in t.lower() or "v2_6" in t.lower() or "raddino" in t.lower()) for t in tokens if t)
+
+
+def _is_v2_6_context(spectra_v2: Optional[Dict[str, Any]], model_version: str = "") -> bool:
+    sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
+    tokens = [
+        str(model_version or ""),
+        str(sv2.get("model_version") or ""),
+        str(sv2.get("schema_version") or ""),
+        str(sv2.get("engine_id") or ""),
+        str(sv2.get("ctr_reason") or ""),
+    ]
+    return any(("v2.6" in t.lower() or "v2_6" in t.lower() or "raddino" in t.lower()) for t in tokens if t)
 
 
 def _resolve_suppressed_classes(
@@ -463,11 +475,12 @@ def evaluate_clinical_safety_rules(
                 "Output contradiction detected: Effusion >= 50% paired with all 8 class scores < 5%. Standard report blocked; mandatory MO review required.",
             )
 
-    # BS-1: Pneumotoraks >= active_pneumo_thr (6.4% terkunci v2.2 / 20% interim v2.1.1)
+    # BS-1: Pneumotoraks >= active_pneumo_thr (89.9% terkunci v2.6.1 / 6.4% v2.2 / 20% interim v2.1.1)
     if pneumo_pct >= active_pneumo_thr:
+        is_v2_6_payload = _is_v2_6_context(sv2)
         _thr_lbl = f"{active_pneumo_thr:.1f}%" if is_v2_2_payload else f"{active_pneumo_thr:.0f}%"
-        _thr_note_ms = "ambang terkunci v2.2" if is_v2_2_payload else "ambang interim"
-        _thr_note_en = "locked v2.2 threshold" if is_v2_2_payload else "interim threshold"
+        _thr_note_ms = "ambang terkunci v2.6.1" if is_v2_6_payload else ("ambang terkunci v2.2" if is_v2_2_payload else "ambang interim")
+        _thr_note_en = "locked v2.6.1 threshold" if is_v2_6_payload else ("locked v2.2 threshold" if is_v2_2_payload else "interim threshold")
         _add_banner(
             "BS-1",
             "EMERGENCY",
@@ -534,7 +547,9 @@ def evaluate_clinical_safety_rules(
         )
 
     # JS-4: CTR tidak dapat diukur atau luar julat normal pada imej yang lulus QC
-    if (not has_qa_suboptimal) and (not ctr_valid_flag or ctr_num is None or ctr_num > ctr_limit or ctr_num < 0.25):
+    # Langkau JS-4 secara terkawal apabila enjin RAD-DINO v2.6.1 (`ctr_reason=not_applicable_raddino`) tiada segmen CTR
+    skip_ctr_raddino = str(sv2.get("ctr_reason") or "").strip().lower() == "not_applicable_raddino"
+    if (not skip_ctr_raddino) and (not has_qa_suboptimal) and (not ctr_valid_flag or ctr_num is None or ctr_num > ctr_limit or ctr_num < 0.25):
         ctr_note_ms = "tidak dapat diukur" if (ctr_num is None or not ctr_valid_flag) else f"luar julat normal ({ctr_num:.2f})"
         ctr_note_en = "not measurable" if (ctr_num is None or not ctr_valid_flag) else f"out of reference range ({ctr_num:.2f})"
         _add_banner(
