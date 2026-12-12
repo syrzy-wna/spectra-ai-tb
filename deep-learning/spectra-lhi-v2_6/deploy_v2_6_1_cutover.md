@@ -51,7 +51,7 @@ Ensure your local checkout / Cloud Shell is on branch `v2.6-raddino`, build the 
 export PROJECT_ID="gen-lang-client-0742709224"
 export REGION="asia-southeast1"
 export SERVICE="spectrapkdkn"
-export IMAGE="asia-southeast1-docker.pkg.dev/${PROJECT_ID}/spectra-repo/spectrapkdkn:v2.6.1"
+export IMAGE="asia-southeast1-docker.pkg.dev/${PROJECT_ID}/spectrapkdkn-repo/spectrapkdkn:v2.6.1"
 
 gcloud builds submit --tag "${IMAGE}" --project="${PROJECT_ID}" .
 

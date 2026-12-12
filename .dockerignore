@@ -3,15 +3,20 @@
 **/.gitignore
 **/__pycache__
 **/*.pyc
-**/.venv
+**/.venv*/
 **/venv
+**/hf_cache/
+**/tier1_cache*/
 **/node_modules
 
 app-movil/frontend/www
 app-movil/frontend/.angular
 app-movil/backend-chat/.env
 app-movil/backend-chat/logs
+app-movil/.local_auth_data
+app-movil/backend-cnn/**/*.ts
 
+data/
 dataset/
 nlp/
 reports_rm/
@@ -21,8 +26,16 @@ deep-learning/spectra-lhi-v2/raw_datasets/
 deep-learning/spectra-lhi-v2/data_curated/
 deep-learning/spectra-lhi-v2/v2_1/data_curated_v2_1/
 deep-learning/spectra-lhi-v2/colab_bundle/
-deep-learning/spectra-lhi-v2/artifacts_v2/
-deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/best_v2.pt
-deep-learning/spectra-lhi-v2/artifacts_v2_384_convnext_tiny/*.onnx*
-deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/best_v2_1.pt
-deep-learning/spectra-lhi-v2/artifacts_v2_1_512_convnext_tiny/*.onnx*
+deep-learning/spectra-lhi-v2/artifacts_v2*/
+deep-learning/spectra-lhi-v2_2/
+deep-learning/spectra-lhi-v2_6/artifacts_v2_6/
+deep-learning/spectra-lhi-v2_6/local_release_v2_6_1/
+deep-learning/**/*.ts
+
+**/*.h5
+**/*.pt
+**/*.pth
+**/*.npz
+**/*.safetensors
+**/*.onnx*
+**/*.zip
