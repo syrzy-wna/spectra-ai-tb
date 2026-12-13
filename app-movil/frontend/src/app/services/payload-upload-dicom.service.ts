@@ -22,20 +22,31 @@ export class UploadService {
    * - DICOM => membaca tatasusunan mentah sebagai ArrayBuffer dan menukarnya kepada base64
    * - Imej => membaca sebagai DataURL dan mengekstrak kandungan base64
    */
-  buildPayload(file: File): Promise<{ image: string; previewDataUrl?: string; isDicom: boolean }> {
-    if (isDicomFile(file)) {
-      return readAsArrayBuffer(file).then(ab => ({
+  async buildPayload(file: File): Promise<{ image: string; previewDataUrl?: string; isDicom: boolean }> {
+    let treatAsDicom = isDicomFile(file);
+    if (!treatAsDicom && !(file.type || '').startsWith('image/') && file.size >= 132) {
+      try {
+        const hdr = new Uint8Array(await file.slice(128, 132).arrayBuffer());
+        if (hdr[0] === 0x44 && hdr[1] === 0x49 && hdr[2] === 0x43 && hdr[3] === 0x4d) {
+          treatAsDicom = true;
+        }
+      } catch {
+        // Ignore slice inspection failures
+      }
+    }
+    if (treatAsDicom) {
+      const ab = await readAsArrayBuffer(file);
+      return {
         image: arrayBufferToBase64(ab),
         isDicom: true,
         previewDataUrl: undefined,
-      }));
+      };
     } else if ((file.type || '').startsWith('image/')) {
-      return readAsDataURL(file).then(dataUrl => {
-        const base64 = dataUrl.split(',')[1] || '';
-        return { image: base64, isDicom: false, previewDataUrl: dataUrl };
-      });
+      const dataUrl = await readAsDataURL(file);
+      const base64 = dataUrl.split(',')[1] || '';
+      return { image: base64, isDicom: false, previewDataUrl: dataUrl };
     } else {
-      return Promise.reject(new Error('Format tidak disokong. Sila muat naik fail imej atau DICOM (.dcm).'));
+      throw new Error('Format tidak disokong. Sila muat naik fail imej (PNG/JPG/WEBP) atau DICOM (.dcm / DICM).');
     }
   }
 

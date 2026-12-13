@@ -1,11 +1,15 @@
 import base64
+from collections import OrderedDict
 import datetime
 import html as _html
+from html.parser import HTMLParser
 import io
+import json
 import logging
 import os
 import re
 import threading
+import time
 import uuid
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
@@ -162,6 +166,38 @@ def _is_v2_6_context(spectra_v2: Optional[Dict[str, Any]], model_version: str = 
     return any(("v2.6" in t.lower() or "v2_6" in t.lower() or "raddino" in t.lower()) for t in tokens if t)
 
 
+def get_v2_6_uncalibrated_classes(config_path: Optional[str] = None) -> List[str]:
+    """Return ordered list of pathology classes withheld / uncalibrated in config/thresholds_v2.6.yaml."""
+    cfg = _TH_CFG_V2_6 if config_path is None else load_thresholds_config_v2_6(config_path)
+    cfg_classes = (cfg.get("classes") or {}) if isinstance(cfg, dict) else {}
+    suppressed: List[str] = []
+    for lbl, c_info in cfg_classes.items():
+        if not isinstance(c_info, dict) or c_info.get("sensitivity") is None or c_info.get("rule") == "default_unannotated":
+            suppressed.append(str(lbl))
+    if not suppressed:
+        return [
+            "TB_ACT_CAVITATION",
+            "TB_ACT_MILIARY",
+            "TB_ACT_HILAR_ADENOPATHY",
+            "TB_INACT_CALCIFICATION",
+            "CA_MEDIASTINAL_WIDENING",
+            "AIR_BRONCHIECTASIS",
+        ]
+    return suppressed
+
+
+def _first_num(*vals: Any, default: float = 0.0) -> float:
+    """Return float(v) for the first non-None numeric argument (preserving valid 0.0 values)."""
+    for v in vals:
+        if v is None:
+            continue
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            continue
+    return float(default)
+
+
 def _resolve_suppressed_classes(
     spectra_v2: Optional[Dict[str, Any]],
     model_version: str = "",
@@ -169,6 +205,10 @@ def _resolve_suppressed_classes(
     sv2 = spectra_v2 if isinstance(spectra_v2, dict) else {}
     if "suppressed_uncalibrated_classes" in sv2 and sv2.get("suppressed_uncalibrated_classes") is not None:
         return {str(c) for c in (sv2.get("suppressed_uncalibrated_classes") or []) if str(c).strip()}
+    if "untrained_classes_excluded" in sv2 and sv2.get("untrained_classes_excluded") is not None:
+        return {str(c) for c in (sv2.get("untrained_classes_excluded") or []) if str(c).strip()}
+    if _is_v2_6_context(sv2, model_version=model_version):
+        return set(get_v2_6_uncalibrated_classes())
     if _is_v2_2_context(sv2, model_version=model_version):
         return set(get_v2_2_uncalibrated_classes())
     return set()
@@ -194,6 +234,7 @@ ANATOMICAL_COMPARTMENT_PARENCHYMAL = "PARENCHYMAL"
 
 _LOGO_CACHE: Dict[str, str] = {}
 _REF_LOCK = threading.Lock()
+_PYMUPDF_LOCK = threading.Lock()
 _ISSUED_REF_IDS: set[str] = set()
 _REF_COUNTER = 0
 
@@ -259,26 +300,49 @@ class ReportStoreAdapter:
 
 
 class InMemoryFileReportStore(ReportStoreAdapter):
-    """Stor memori + cache fail setempat sementara (penggantian Firestore/Cloud SQL dijadualkan pada Pusingan 3)."""
+    """Stor memori terhad (LRU + TTL) untuk laporan rasmi mengikut No. Rujukan."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_records: Optional[int] = None, ttl_seconds: Optional[int] = None) -> None:
         self._lock = threading.Lock()
-        self._records: Dict[str, Dict[str, Any]] = {}
+        self._records: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        self._max_records = max(10, int(max_records or os.getenv("SPECTRA_REPORT_STORE_MAX", "100") or 100))
+        self._ttl_seconds = max(60, int(ttl_seconds or os.getenv("SPECTRA_REPORT_STORE_TTL_SECONDS", "7200") or 7200))
+
+    def _evict_expired_locked(self, now_ts: float) -> None:
+        expired_keys = [
+            k for k, v in self._records.items()
+            if (now_ts - float(v.get("_saved_at", now_ts))) > float(self._ttl_seconds)
+        ]
+        for k in expired_keys:
+            self._records.pop(k, None)
 
     def save(self, ref_id: str, record: Dict[str, Any]) -> None:
         key = str(ref_id or "").strip().upper()
         if not key:
             return
+        now_ts = time.time()
         with self._lock:
-            self._records[key] = dict(record)
+            self._evict_expired_locked(now_ts)
+            rec = dict(record)
+            rec["_saved_at"] = now_ts
+            if key in self._records:
+                self._records.pop(key, None)
+            self._records[key] = rec
+            while len(self._records) > self._max_records:
+                self._records.popitem(last=False)
 
     def get(self, ref_id: str) -> Optional[Dict[str, Any]]:
         key = str(ref_id or "").strip().upper()
         if not key:
             return None
+        now_ts = time.time()
         with self._lock:
+            self._evict_expired_locked(now_ts)
             rec = self._records.get(key)
-            return dict(rec) if rec is not None else None
+            if rec is None:
+                return None
+            self._records.move_to_end(key)
+            return dict(rec)
 
 
 REPORT_STORE: ReportStoreAdapter = InMemoryFileReportStore()
@@ -395,7 +459,13 @@ def evaluate_clinical_safety_rules(
     eff_l = float(eff_l_raw) if eff_l_raw is not None else None
     max_side_eff = max(float(eff_r or 0.0), float(eff_l or 0.0)) if (eff_r is not None or eff_l is not None) else eff_score
 
-    tb_cal_pct = float(sv2.get("neural_tb_pct") if sv2.get("neural_tb_pct") is not None else (infiltrate_pct or score))
+    _neural_prob_pct = (
+        float(sv2.get("neural_tb_prob")) * 100.0
+        if sv2.get("neural_tb_prob") is not None
+        else None
+    )
+    _inf_fallback = infiltrate_pct if ("TB_ACT_INFILTRATE" in sup) else None
+    tb_cal_pct = _first_num(sv2.get("neural_tb_pct"), _neural_prob_pct, _inf_fallback, score)
 
     seg_cov = sv2.get("seg_coverage") if isinstance(sv2.get("seg_coverage"), dict) else {}
     r_cov = float(seg_cov.get("right_lung", 0.0) or 0.0)
@@ -413,6 +483,7 @@ def evaluate_clinical_safety_rules(
         asym_flag
         or med_pct >= 35.0
         or bool(sv2.get("structural_tension_indicator"))
+        or bool(sv2.get("unilateral_whiteout_detected"))
     )
 
     age_years = _parse_age_years(str(patient_age))
@@ -536,7 +607,7 @@ def evaluate_clinical_safety_rules(
         )
 
     # BS-2b (WAJIB untuk pola RM-16): Asimetri/kolaps hemitoraks ketara dengan skor efusi & pneumotoraks rendah
-    if asym_flag and max_side_eff < active_pneumo_thr and pneumo_pct < active_pneumo_thr:
+    if asym_flag and max_side_eff < 20.0 and pneumo_pct < 20.0:
         _add_banner(
             "BS-2b",
             "EMERGENCY",
@@ -547,9 +618,9 @@ def evaluate_clinical_safety_rules(
         )
 
     # JS-1: Peta haba >= 65% walaupun semua skor kelas < 50%
-    # Untuk v2.6.1 (RAD-DINO), elak amaran palsu pada kes berisiko rendah apabila semua kelas terkalibrasi < 35%
+    # Untuk v2.6+ (RAD-DINO), elak amaran palsu apabila semua kelas < 35% atau apabila BS-1 sudah aktif
     _js1_min_class = 35.0 if _is_v2_6_eval else 0.0
-    if max_cam_val >= 65.0 and max_all_classes < 50.0 and score < 50.0 and max_all_classes >= _js1_min_class:
+    if max_cam_val >= 65.0 and max_all_classes < 50.0 and score < 50.0 and max_all_classes >= _js1_min_class and (not ("BS-1" in triggered_rules)):
         _sal_ms = "Peta Perhatian Ruang RAD-DINO" if _is_v2_6_eval else "peta haba AI"
         _sal_en = "RAD-DINO Spatial Attention" if _is_v2_6_eval else "AI Grad-CAM"
         _add_banner(
@@ -575,7 +646,8 @@ def evaluate_clinical_safety_rules(
         (cav_score, "Kavitas", "Cavitation"),
     ]
     js2_sec, _js2_lbl_ms, _js2_lbl_en = max(_js2_candidates, key=lambda x: x[0])
-    if ((20.0 <= tb_cal_pct < 50.0) or (20.0 <= score < 50.0)) and js2_sec >= 40.0:
+    _js2_tb_in_range = (20.0 <= tb_cal_pct < 50.0) if _is_v2_6_eval else ((20.0 <= tb_cal_pct < 50.0) or (20.0 <= score < 50.0))
+    if _js2_tb_in_range and js2_sec >= 40.0:
         _add_banner(
             "JS-2",
             "SAFETY_REVIEW",
@@ -591,16 +663,21 @@ def evaluate_clinical_safety_rules(
     _is_med_js3 = _infer_mass_compartment(_sv2_mass_tmp, detected_zones) == ANATOMICAL_COMPARTMENT_MEDIASTINAL_HILAR
     if _is_v2_6_eval:
         _fib_consolidated = max(fib_score, ild_pct)
-        _non_tb_named_v26 = [
-            (pneumo_pct, "Pneumotoraks", "Pneumothorax"),
+        _non_tb_named_v26 = []
+        if pneumo_pct < active_pneumo_thr:
+            _non_tb_named_v26.append((pneumo_pct, "Pneumotoraks", "Pneumothorax"))
+        _non_tb_named_v26.extend([
             (mass_pct, "Massa Mediastinum / Hilar" if _is_med_js3 else "Massa Toraks", "Mediastinal / Hilar Mass" if _is_med_js3 else "Thoracic Mass"),
             (_fib_consolidated, "Fibrosis / Parut Retikular", "Fibrosis / Reticular Scarring"),
             (eff_score, "Efusi Pleura", "Pleural Effusion"),
-            (con_score, "Konsolidasi Paru-paru", "Consolidation"),
+        ])
+        if tb_cal_pct < 50.0:
+            _non_tb_named_v26.append((con_score, "Konsolidasi Paru-paru", "Consolidation"))
+        _non_tb_named_v26.extend([
             (nod_score, "Nodul Paru-paru (SPN)", "Pulmonary Nodule (SPN)"),
             (cardio_pct, "Kardiomegali", "Cardiomegaly"),
             (hyper_pct, "Hiperinflasi Paru-paru", "Pulmonary Hyperinflation"),
-        ]
+        ])
         _max_ntb_v26, _top_ntb_ms, _top_ntb_en = max(_non_tb_named_v26, key=lambda x: x[0])
         if _max_ntb_v26 >= 40.0:
             _add_banner(
@@ -833,6 +910,128 @@ def resolve_v2_6_headline(
     }
 
 
+_VOID_HTML_TAGS = {
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+}
+
+_PDF_EMOJI_MAP = (
+    ("🖨️", ""),
+    ("🖨", ""),
+    ("📥", ""),
+    ("📤", ""),
+    ("📋", ""),
+    ("🏛️", "[KKM]"),
+    ("🏛", "[KKM]"),
+    ("🚨", "[EMERGENCY]"),
+    ("⚠️", "[!]"),
+    ("⚠", "[!]"),
+)
+
+
+def _sanitize_pdf_text_tokens(text: str) -> str:
+    out = str(text or "")
+    out = out.replace("&#128680;", "[EMERGENCY]").replace("&#9888;&#65039;", "[!]").replace("&#9888;", "[!]")
+    for k, rep in _PDF_EMOJI_MAP:
+        out = out.replace(k, rep)
+    # Strip any remaining non-BMP 4-byte emoji codepoints that corrupt MuPDF Story glyphs
+    out = "".join(ch for ch in out if ord(ch) <= 0xFFFF)
+    return out
+
+
+class _ReportHtmlStripper(HTMLParser):
+    """Stack-safe HTML stripper removing scripts, styles, toolbars, display:none nodes, and opposite-language spans."""
+
+    def __init__(self, drop_cls: str, drop_styles: bool = False) -> None:
+        super().__init__(convert_charrefs=False)
+        self.drop_cls = drop_cls
+        self.drop_styles = drop_styles
+        self._stack: List[Tuple[str, bool]] = []
+        self._skip_depth = 0
+        self._out: List[str] = []
+
+    def _should_drop_attr(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> bool:
+        t = tag.lower()
+        if t in ("script", "textarea", "svg"):
+            return True
+        if self.drop_styles and t == "style":
+            return True
+        attr_map = {str(k).lower(): str(v or "") for k, v in attrs}
+        cls_tokens = set(attr_map.get("class", "").lower().split())
+        if "no-print" in cls_tokens or self.drop_cls in cls_tokens:
+            return True
+        style_low = re.sub(r"\s+", "", attr_map.get("style", "").lower())
+        if "display:none" in style_low:
+            return True
+        return False
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        t = tag.lower()
+        is_void = t in _VOID_HTML_TAGS
+        should_drop = self._skip_depth > 0 or self._should_drop_attr(t, attrs)
+        if should_drop:
+            if not is_void:
+                self._stack.append((t, True))
+                self._skip_depth += 1
+            return
+        attr_txt = ""
+        for k, v in attrs:
+            if v is None:
+                attr_txt += f" {k}"
+            else:
+                attr_txt += f' {k}="{_html.escape(str(v), quote=True)}"'
+        self._out.append(f"<{t}{attr_txt}>")
+        if not is_void:
+            self._stack.append((t, False))
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self._skip_depth > 0 or self._should_drop_attr(tag, attrs):
+            return
+        attr_txt = ""
+        for k, v in attrs:
+            if v is None:
+                attr_txt += f" {k}"
+            else:
+                attr_txt += f' {k}="{_html.escape(str(v), quote=True)}"'
+        self._out.append(f"<{tag.lower()}{attr_txt}/>")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if not self._stack:
+            return
+        pop_idx = None
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                pop_idx = idx
+                break
+        if pop_idx is None:
+            return
+        while len(self._stack) > pop_idx:
+            popped_tag, was_dropped = self._stack.pop()
+            if was_dropped:
+                self._skip_depth = max(0, self._skip_depth - 1)
+            elif popped_tag not in _VOID_HTML_TAGS:
+                self._out.append(f"</{popped_tag}>")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0:
+            self._out.append(data)
+
+    def handle_entityref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._out.append(f"&{name};")
+
+    def handle_charref(self, name: str) -> None:
+        if self._skip_depth == 0:
+            self._out.append(f"&#{name};")
+
+    def handle_decl(self, decl: str) -> None:
+        if self._skip_depth == 0:
+            self._out.append(f"<!{decl}>")
+
+    def get_html(self) -> str:
+        return "".join(self._out)
+
+
 def _strip_report_lang_html(report_html: str, lang: str = "en", ref_id: str = "") -> str:
     """Prepare bilingual SPECTRA HTML report for deterministic static PDF Story rendering."""
     raw = str(report_html or "").strip()
@@ -841,18 +1040,394 @@ def _strip_report_lang_html(report_html: str, lang: str = "en", ref_id: str = ""
         return f"<html><body><h2>SPECTRA AI-TB Official Report — {ref_lbl}</h2><p>Report content unavailable.</p></body></html>"
 
     lang_code = _norm_lang(lang)
-    # Remove scripts, no-print toolbars/toggles, and hidden opposite-language spans for crisp static PDF output
-    cleaned = re.sub(r"<script\b[^>]*>.*?</script>", "", raw, flags=re.IGNORECASE | re.DOTALL)
-    cleaned = re.sub(r"<textarea\b[^>]*>.*?</textarea>", "", cleaned, flags=re.IGNORECASE | re.DOTALL)
-    cleaned = re.sub(r'<div[^>]*class="[^"]*\bno-print\b[^"]*"[^>]*>.*?</div>', "", cleaned, flags=re.IGNORECASE | re.DOTALL)
     drop_cls = "i18n-ms" if lang_code == "en" else "i18n-en"
-    cleaned = re.sub(
-        rf'<(span|div)\b[^>]*class="[^"]*\b{drop_cls}\b[^"]*"[^>]*>.*?</\1>',
-        "",
-        cleaned,
-        flags=re.IGNORECASE | re.DOTALL,
+    parser = _ReportHtmlStripper(drop_cls=drop_cls, drop_styles=False)
+    try:
+        parser.feed(raw)
+        parser.close()
+        cleaned = parser.get_html()
+    except Exception:
+        cleaned = raw
+    return _sanitize_pdf_text_tokens(cleaned)
+
+
+def _build_pdf_pages_html(lang_code: str, pdf_fields: Dict[str, Any]) -> Tuple[str, str]:
+    """Build crisp Page 1 and Page 2 A4 table HTML specifically calibrated for PyMuPDF Story rendering."""
+    is_en = _norm_lang(lang_code) == "en"
+    f = pdf_fields
+    ref_esc = _html.escape(str(f.get("ref_id") or "REF-00000000"))
+    doc_esc = _html.escape(str(f.get("document_id") or ""))
+    date_esc = _html.escape(str(f.get("current_date") or ""))
+    mv_esc = _html.escape(str(f.get("model_version_clean") or "SPECTRA-LHI"))
+    mshort_esc = _html.escape(str(f.get("model_short_tag") or "SPECTRA-LHI"))
+
+    p_name = _html.escape(str(f.get("patient_name_en") if is_en else f.get("patient_name_ms") or "Not Provided"))
+    p_cat = _html.escape(str(f.get("cat_en") if is_en else f.get("cat_ms") or "-"))
+    p_ag = _html.escape(str(f.get("age_gender_en") if is_en else f.get("age_gender_ms") or "-"))
+    lhi_set = _html.escape(str(f.get("lhi_set_en") if is_en else f.get("lhi_set_ms") or "-"))
+    spiro_txt = _html.escape(str(f.get("spiro_en") if is_en else f.get("spiro_ms") or "-"))
+    rf_txt = _html.escape(str(f.get("rf_str_en") if is_en else f.get("rf_str_ms") or "-"))
+    sym_txt = _html.escape(str(f.get("sym_str_en") if is_en else f.get("sym_str_ms") or "-"))
+
+    headline = _html.escape(str(f.get("klas_en") if is_en else f.get("klas_ms") or ""))
+    color = str(f.get("color") or "#005BAC")
+    score_lbl = _html.escape(str(f.get("primary_score_label_en") if is_en else f.get("primary_score_label_ms") or "TB TRIAGE SCORE"))
+    score_disp = _html.escape(str(f.get("score_disp") or f.get("score_str") or "0.0%"))
+    desc_html = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("desc_en") if is_en else f.get("desc_ms") or ""), lang=lang_code))
+
+    ctr_disp = _html.escape(str(f.get("ctr_display_en") if is_en else f.get("ctr_display_ms") or "Not Computed"))
+    ctr_pct_str = _html.escape(str(f.get("ctr_pct_str") or "-"))
+    ctr_sub = _sanitize_pdf_text_tokens(str(f.get("ctr_status_en") if is_en else f.get("ctr_status_ms") or ""))
+    ctr_col = str(f.get("ctr_color") or "#475569")
+    ctr_bg = str(f.get("ctr_bg") or "#f8fafc")
+
+    ppv_disp = _html.escape(str(f.get("ppv_display") or "0.0%"))
+    prev_disp = _html.escape(str(f.get("prev_display") or "8.0%"))
+    bayes_prof = _html.escape(str(f.get("bayes_profile_en") if is_en else f.get("bayes_profile_ms") or ""))
+    platt_lbl = _html.escape(str(f.get("cal_sbar_lbl_en") if is_en else f.get("cal_sbar_lbl_ms") or "CALIBRATED TB (PLATT)"))
+    platt_disp = _html.escape(str(f.get("platt_display") or "0.0%"))
+
+    core_items = [
+        ("CAVITATION" if is_en else "KAVITAS", f.get("cavitation_val", "-")),
+        ("CONSOLIDATION" if is_en else "KONSOLIDASI", f.get("consolidation_val", "-")),
+        ("FIBROSIS" if is_en else "FIBROSIS", f.get("fibrosis_val", "-")),
+        ("EFFUSION" if is_en else "EFUSI PLEURA", f.get("effusion_val", "-")),
+        ("SPN / NODULES" if is_en else "NODUL SPN", f.get("nodules_val", "-")),
+    ]
+    core_cells = "".join(
+        f'<td style="background-color:#f8fafc; border:1px solid #cbd5e1; padding:3px; text-align:center;">'
+        f'<div style="font-size:6pt; font-weight:bold; color:#475569;">{_html.escape(lbl)}</div>'
+        f'<div style="font-size:8pt; font-weight:bold; color:#0f172a;">{_html.escape(str(val))}</div>'
+        f'</td>'
+        for lbl, val in core_items
     )
-    return cleaned
+
+    mp_rows = list(f.get("mp_rows") or [])
+    mp_table_html = ""
+    if mp_rows:
+        row1, row2 = mp_rows[:4], mp_rows[4:8]
+
+        def _mp_td(item: Dict[str, Any]) -> str:
+            lbl = _html.escape(str(item.get("lbl_en") if is_en else item.get("lbl_ms") or ""))
+            val = float(item.get("val") or 0.0)
+            if val >= 45.0:
+                bg, bd, fg = "#fef2f2", "#fca5a5", "#991b1b"
+            elif val >= 20.0:
+                bg, bd, fg = "#fffbeb", "#fcd34d", "#92400e"
+            else:
+                bg, bd, fg = "#f8fafc", "#cbd5e1", "#334155"
+            return (
+                f'<td style="background-color:{bg}; border:1px solid {bd}; padding:3px 4px; font-size:6.8pt; color:{fg};">'
+                f'<span style="font-weight:bold;">{lbl}:</span> <strong>{val:.1f}%</strong></td>'
+            )
+
+        tr1 = "<tr>" + "".join(_mp_td(x) for x in row1) + "</tr>" if row1 else ""
+        tr2 = "<tr>" + "".join(_mp_td(x) for x in row2) + "</tr>" if row2 else ""
+        mp_title = f"{mshort_esc} | {'8 CALIBRATED THORACIC PATHOLOGY CLASSES' if is_en else 'SARINGAN 8 KEADAAN PARU-PARU & DADA (DIKALIBRASI)'}"
+        mp_table_html = (
+            f'<div style="font-size:6.8pt; font-weight:bold; color:#005BAC; margin:5px 0 2px 0;">{mp_title}</div>'
+            f'<table width="100%" cellspacing="2" cellpadding="2" style="width:100%; border-collapse:separate;">{tr1}{tr2}</table>'
+        )
+
+    withheld_str = _html.escape(", ".join(f.get("effective_withheld") or []))
+    pilot_scope = (
+        "<strong>Official Pilot Scope:</strong> PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory). "
+        f"<strong>Withheld:</strong> {withheld_str} (Absence of flag does NOT indicate normal)."
+        if is_en
+        else "<strong>Skop Pilot Rasmi:</strong> Triage PTB + Pneumotoraks Kecemasan (100% Semakan MO Wajib; kelas sekunder penasihat sahaja). "
+        f"<strong>Kelas Tidak Aktif:</strong> {withheld_str} (Ketiadaan bendera bukan bermakna normal)."
+    )
+
+    logo_kkm = str(f.get("logo_kkm_src") or "")
+    logo_pkdkn = str(f.get("logo_pkdkn_src") or "")
+    logo_spectra = str(f.get("logo_spectra_src") or "")
+
+    def _img_tag_if_data(src: str, width_pt: int, height_pt: int) -> str:
+        s = src.strip()
+        if s.startswith("data:image/"):
+            return f'<img src="{_html.escape(s, quote=True)}" width="{width_pt}" height="{height_pt}" />'
+        return ""
+
+    logos_html = " ".join(x for x in (
+        _img_tag_if_data(logo_kkm, 30, 30),
+        _img_tag_if_data(logo_pkdkn, 42, 30),
+        _img_tag_if_data(logo_spectra, 30, 30),
+    ) if x)
+
+    cxr_src = str(f.get("clean_b64") or "").strip()
+    if cxr_src.startswith("data:image/"):
+        cxr_img_tag = f'<img src="{_html.escape(cxr_src, quote=True)}" width="182" height="218" style="background-color:#0d1b2a; border:1px solid #cbd5e1;" />'
+    else:
+        cxr_img_tag = '<table width="182" height="190" style="background-color:#f1f5f9; border:1px solid #cbd5e1;"><tr><td align="center" valign="middle" style="color:#64748b; font-size:8pt;">[CHEST X-RAY]</td></tr></table>'
+    cad_cap = _sanitize_pdf_text_tokens(str(f.get("cad_cap_en") if is_en else f.get("cad_cap_ms") or ""))
+
+    findings_raw = _strip_report_lang_html(f"<ul>{f.get('findings_li', '')}</ul>", lang=lang_code)
+    val_status = _html.escape(str(f.get("val_en") if is_en else f.get("val_ms") or ""))
+    imp_html = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("imp_en") if is_en else f.get("imp_ms") or ""), lang=lang_code))
+    cad_html = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("cad_en") if is_en else f.get("cad_ms") or ""), lang=lang_code))
+    nota_html = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("nota_en") if is_en else f.get("nota_ms") or ""), lang=lang_code))
+    qw_html = _strip_report_lang_html(str(f.get("quality_alert_html") or ""), lang=lang_code)
+
+    banner_items = []
+    for _b in (f.get("safety_banners") or []):
+        _rid = _html.escape(str(_b.get("rule_id") or ""))
+        _is_emg = _b.get("severity") == "EMERGENCY"
+        _bg = "#fef2f2" if _is_emg else "#fffbeb"
+        _bd = "#dc2626" if _is_emg else "#d97706"
+        _fg = "#991b1b" if _is_emg else "#92400e"
+        _tag = "[EMERGENCY]" if _is_emg else "[ALERT]"
+        _bt = _html.escape(str(_b.get("title_en") if is_en else _b.get("title_ms") or ""))
+        _bx = _html.escape(str(_b.get("text_en") if is_en else _b.get("text_ms") or ""))
+        banner_items.append(
+            f'<div style="margin-top:3px; padding:4px 6px; background-color:{_bg}; border:1px solid {_bd}; color:{_fg}; font-size:7pt;">'
+            f'<strong>{_tag} [{_rid}] {_bt}:</strong> {_bx}</div>'
+        )
+    if (f.get("safety_warning_en") or f.get("safety_warning")) and not (f.get("safety_banners")):
+        _sw_txt = _html.escape(str(f.get("safety_warning_en") if is_en else f.get("safety_warning") or ""))
+        banner_items.append(
+            f'<div style="margin-top:3px; padding:4px 6px; background-color:#fef2f2; border:1px solid #dc2626; color:#991b1b; font-size:7pt;">'
+            f'<strong>[ALERT] [FS-1] {"Clinical Safety Alert" if is_en else "Amaran Keselamatan"}:</strong> {_sw_txt}</div>'
+        )
+    safety_html = "".join(banner_items)
+
+    lhi1 = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("lhi_stage1_en") if is_en else f.get("lhi_stage1_ms") or ""), lang=lang_code))
+    lhi2 = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("lhi_stage2_en") if is_en else f.get("lhi_stage2_ms") or ""), lang=lang_code))
+    lhi3 = _sanitize_pdf_text_tokens(_strip_report_lang_html(str(f.get("lhi_stage3_en") if is_en else f.get("lhi_stage3_ms") or ""), lang=lang_code))
+    is_ped = bool(f.get("is_pediatric"))
+    disc_txt = _html.escape(CDSS_DISCLAIMER_EN if is_en else CDSS_DISCLAIMER_MS)
+
+    mo_opts = [
+        ("Concur with AI Triage" if is_en else "Setuju dengan Saringan AI"),
+        ("MO Clinical Amendment" if is_en else "Pindaan Klinikal MO"),
+        ("Order GeneXpert / Sputum AFB x3" if is_en else "Ujian GeneXpert / Kahak AFB x3"),
+        ("Refer Physician / Respiratory Specialist" if is_en else "Rujuk Pakar Perubatan / Respiratori"),
+        (("Refer Pediatric Specialist" if is_ped else "Order Tier 1 Spirometry / LDCT") if is_en else ("Rujuk Pakar Pediatrik" if is_ped else "Ujian Spirometri / Imbasan LDCT")),
+        ("No Active TB Evidence - Follow-up" if is_en else "Tiada Tanda TB Aktif - Pantau Gejala"),
+    ]
+    mo_grid = (
+        '<table width="100%" cellspacing="0" cellpadding="2" style="width:100%; font-size:7pt; color:#0f172a;">'
+        + f'<tr><td width="50%">[ ] {mo_opts[0]}</td><td width="50%">[ ] {mo_opts[1]}</td></tr>'
+        + f'<tr><td>[ ] {mo_opts[2]}</td><td>[ ] {mo_opts[3]}</td></tr>'
+        + f'<tr><td>[ ] {mo_opts[4]}</td><td>[ ] {mo_opts[5]}</td></tr>'
+        + '</table>'
+    )
+
+    lhi_profile_row = ""
+    if f.get("has_custom_lhi_profile"):
+        lhi_profile_row = f"""
+        <table width="100%" cellspacing="0" cellpadding="4" style="width:100%; margin-top:4px; border:1px solid #cbd5e1; background-color:#f8fafc; font-size:7pt; border-collapse:collapse;">
+          <tr>
+            <td width="25%" style="border:1px solid #e2e8f0;"><strong>{"LHI SETTING" if is_en else "LOKASI LHI"}</strong><br>{lhi_set}</td>
+            <td width="25%" style="border:1px solid #e2e8f0;"><strong>{"SPIROMETRY" if is_en else "SPIROMETRI"}</strong><br>{spiro_txt}</td>
+            <td width="25%" style="border:1px solid #e2e8f0;"><strong>{"RISK FACTORS" if is_en else "FAKTOR RISIKO"}</strong><br>{rf_txt}</td>
+            <td width="25%" style="border:1px solid #e2e8f0;"><strong>{"SYMPTOMS" if is_en else "GEJALA"}</strong><br>{sym_txt}</td>
+          </tr>
+        </table>"""
+
+    common_css = """
+    <style>
+      * { box-sizing: border-box; }
+      body { font-family: Arial, Helvetica, sans-serif; color: #1e293b; font-size: 7.8pt; line-height: 1.25; margin: 0; padding: 0; }
+      table { width: 100%; }
+      ul { margin: 2px 0 2px 13px; padding: 0; }
+      li { margin-bottom: 2px; }
+      p { margin: 0 0 3px 0; }
+    </style>"""
+
+    page1_html = f"""<!DOCTYPE html>
+<html lang="{lang_code}">
+<head><meta charset="UTF-8" />{common_css}</head>
+<body>
+  <table width="100%" cellspacing="0" cellpadding="2" style="width:100%; border-bottom:2px solid #005BAC; margin-bottom:4px;">
+    <tr>
+      <td width="28%" valign="middle">{logos_html}</td>
+      <td width="72%" align="right" valign="middle">
+        <div style="font-size:6.8pt; font-weight:bold; color:#475569;">{"MINISTRY OF HEALTH MALAYSIA | WHA78.5" if is_en else "KEMENTERIAN KESIHATAN MALAYSIA | WHA78.5"}</div>
+        <div style="font-size:11.5pt; font-weight:bold; color:#005BAC;">{"CHEST RADIOGRAPH (CXR) AI TRIAGE REPORT" if is_en else "LAPORAN SARINGAN X-RAY DADA (CXR) AI"}</div>
+        <div style="font-size:7.2pt; font-weight:bold; color:#0f766e;">{"LUNG HEALTH INITIATIVE & TB SCREENING (2025-2030) | UNIT TIBI/KUSTA PKD KUALA NERUS" if is_en else "SARINGAN KESIHATAN PARU-PARU & TB (LHI 2025-2030) | UNIT TIBI/KUSTA PKD KUALA NERUS"}</div>
+      </td>
+    </tr>
+  </table>
+
+  <div style="background-color:#f0f7ff; border-left:3px solid #005BAC; padding:3px 6px; font-size:6.8pt; font-weight:bold; color:#005BAC; margin-bottom:4px;">
+    "{MOTTO_PKDKN}" | MOH/K/EPI/88.26(BP)-e | {mv_esc}
+  </div>
+
+  <table width="100%" cellspacing="0" cellpadding="4" style="width:100%; border:1px solid #cbd5e1; background-color:#f8fafc; font-size:7.2pt; border-collapse:collapse;">
+    <tr>
+      <td width="24%" style="border:1px solid #e2e8f0;"><strong>{"PATIENT NAME" if is_en else "NAMA PESAKIT"}</strong><br>{p_name}</td>
+      <td width="22%" style="border:1px solid #e2e8f0;"><strong>{"INDICATION" if is_en else "KATEGORI"}</strong><br>{p_cat}</td>
+      <td width="18%" style="border:1px solid #e2e8f0;"><strong>{"AGE / SEX" if is_en else "UMUR / JANTINA"}</strong><br>{p_ag}</td>
+      <td width="20%" style="border:1px solid #e2e8f0;"><strong>{"DATE / TIME" if is_en else "TARIKH / MASA"}</strong><br>{date_esc}</td>
+      <td width="16%" style="border:1px solid #e2e8f0;"><strong>{"REF. NO." if is_en else "NO. RUJUKAN"}</strong><br><span style="color:#005BAC; font-weight:bold;">{ref_esc}</span></td>
+    </tr>
+  </table>
+  {lhi_profile_row}
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="width:100%; margin-top:5px;">
+    <tr>
+      <td width="35%" valign="top" style="padding-right:7px;">
+        {cxr_img_tag}
+        <div style="font-size:6.6pt; color:#475569; margin-top:3px; line-height:1.22;">{cad_cap}</div>
+      </td>
+      <td width="65%" valign="top">
+        <table width="100%" cellspacing="0" cellpadding="5" style="width:100%; background-color:#f8fafc; border:1.5px solid {color}; border-collapse:collapse;">
+          <tr>
+            <td width="73%" valign="middle">
+              <div style="font-size:6.5pt; font-weight:bold; color:#475569;">{"AI TRIAGE CATEGORY" if is_en else "KLASIFIKASI SARINGAN AI"}</div>
+              <div style="font-size:9.2pt; font-weight:bold; color:{color};">{headline}</div>
+            </td>
+            <td width="27%" align="right" valign="middle" style="border-left:1px solid #cbd5e1;">
+              <div style="font-size:6pt; font-weight:bold; color:#475569;">{score_lbl}</div>
+              <div style="font-size:14pt; font-weight:bold; color:{color};">{score_disp}</div>
+            </td>
+          </tr>
+        </table>
+
+        <div style="font-size:7.3pt; color:#334155; background-color:#f8fafc; border:1px solid #e2e8f0; padding:4px 5px; margin-top:4px;">
+          {desc_html}
+        </div>
+
+        <table width="100%" cellspacing="2" cellpadding="3" style="width:100%; margin-top:4px; border-collapse:separate;">
+          <tr>
+            <td width="34%" style="background-color:{ctr_bg}; border:1px solid #cbd5e1;" valign="top">
+              <div style="font-size:6pt; font-weight:bold; color:#475569;">{"CTR BIOMETRY" if is_en else "NISBAH JANTUNG (CTR)"}</div>
+              <div style="font-size:8pt; font-weight:bold; color:{ctr_col};">{ctr_disp} ({ctr_pct_str})</div>
+              <div style="font-size:6pt; color:#64748b;">{ctr_sub}</div>
+            </td>
+            <td width="33%" style="background-color:#f8fafc; border:1px solid #cbd5e1;" valign="top">
+              <div style="font-size:6pt; font-weight:bold; color:#475569;">{"BAYES POST-TEST PPV" if is_en else "ANGGARAN PPV TB"}</div>
+              <div style="font-size:8pt; font-weight:bold; color:#005BAC;">{ppv_disp}</div>
+              <div style="font-size:6pt; color:#64748b;">{"Prior" if is_en else "Prevalens"} {prev_disp} | {bayes_prof}</div>
+            </td>
+            <td width="33%" style="background-color:#f8fafc; border:1px solid #cbd5e1;" valign="top">
+              <div style="font-size:6pt; font-weight:bold; color:#475569;">{platt_lbl}</div>
+              <div style="font-size:8pt; font-weight:bold; color:#0f172a;">{platt_disp}</div>
+              <div style="font-size:6pt; color:#64748b;">{mshort_esc}</div>
+            </td>
+          </tr>
+        </table>
+
+        <table width="100%" cellspacing="2" cellpadding="2" style="width:100%; margin-top:4px; border-collapse:separate;">
+          <tr>{core_cells}</tr>
+        </table>
+
+        {mp_table_html}
+
+        <div style="margin-top:4px; padding:4px 5px; background-color:#eff6ff; border:1px solid #bfdbfe; font-size:6.5pt; color:#1e3a8a;">
+          {pilot_scope}<br>
+          <strong>[!] {"CDSS DISCLAIMER" if is_en else "PENAFIAN CDSS"}:</strong> {disc_txt}
+        </div>
+      </td>
+    </tr>
+  </table>
+
+  <div style="margin-top:6px; border-top:1.5px solid #005BAC; padding-top:4px;">
+    <div style="font-size:7.8pt; font-weight:bold; color:#005BAC; margin-bottom:2px;">{"CLINICAL IMPRESSION & IMAGE QA" if is_en else "RUMUSAN KLINIKAL & KUALITI IMEJ"}</div>
+    <div style="font-size:7.3pt;"><strong>{"CXR Image Quality" if is_en else "Status Kualiti CXR"}:</strong> <em>{val_status}</em>. {imp_html}</div>
+    {qw_html}
+    {safety_html}
+  </div>
+</body>
+</html>"""
+
+    page2_html = f"""<!DOCTYPE html>
+<html lang="{lang_code}">
+<head><meta charset="UTF-8" />{common_css}</head>
+<body>
+  <table width="100%" cellspacing="0" cellpadding="4" style="width:100%; border-bottom:2px solid #005BAC; background-color:#f8fafc; margin-bottom:6px; font-size:7.3pt;">
+    <tr>
+      <td width="55%" style="font-weight:bold; color:#005BAC;">SPECTRA AI-TB · {mshort_esc} · {"CONTINUATION PAGE 2/2" if is_en else "SAMBUNGAN HALAMAN 2/2"}</td>
+      <td width="45%" align="right"><strong>{p_name}</strong> | <strong>{ref_esc}</strong> | {date_esc}</td>
+    </tr>
+  </table>
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="width:100%;">
+    <tr>
+      <td width="52%" valign="top" style="padding-right:8px;">
+        <div style="font-size:8pt; font-weight:bold; color:#005BAC; border-bottom:1px solid #cbd5e1; padding-bottom:2px; margin-bottom:4px;">
+          {"RADIOLOGICAL FINDINGS (CXR)" if is_en else "PENEMUAN RADIOLOGI (X-RAY DADA)"}
+        </div>
+        <div style="font-size:7.2pt; color:#1e293b;">{findings_raw}</div>
+      </td>
+      <td width="48%" valign="top">
+        <div style="font-size:8pt; font-weight:bold; color:#005BAC; border-bottom:1px solid #cbd5e1; padding-bottom:2px; margin-bottom:4px;">
+          {"CLINICAL MANAGEMENT RECOMMENDATION" if is_en else "CADANGAN TINDAKAN KLINIKAL"}
+        </div>
+        <div style="background-color:#f0f7ff; border:1px solid #bfdbfe; padding:5px 7px; font-size:7.2pt; color:#1e40af;">{cad_html}</div>
+        <div style="font-size:7.8pt; font-weight:bold; color:#005BAC; border-bottom:1px solid #cbd5e1; padding-bottom:2px; margin:6px 0 3px 0;">
+          {"CLINICAL GOVERNANCE NOTE" if is_en else "NOTA RUJUKAN KLINIKAL"}
+        </div>
+        <div style="font-size:7.2pt; font-style:italic; color:#475569;">{nota_html}</div>
+      </td>
+    </tr>
+  </table>
+
+  <div style="margin-top:7px; border:1px solid #0d9488; background-color:#f0fdfa; padding:5px 7px;">
+    <div style="font-size:7.6pt; font-weight:bold; color:#0f766e; margin-bottom:3px;">
+      {"INTEGRATED 3-TIER LHI CARE PATHWAY (MALAYSIA 2025-2030 | WHA78.5)" if is_en else "LALUAN INTEGRASI & SARINGAN 3 PERINGKAT (LHI MALAYSIA 2025-2030 | WHA78.5)"}
+    </div>
+    <table width="100%" cellspacing="3" cellpadding="4" style="width:100%; border-collapse:separate;">
+      <tr>
+        <td width="33%" style="background-color:#ffffff; border:1px solid #99f6e4; font-size:6.8pt;" valign="top">
+          <div style="font-weight:bold; color:#0f766e; margin-bottom:2px;">{"TIER 1: SCREENING & PREVENTION" if is_en else "FASA 1: SARINGAN & PENCEGAHAN"}</div>
+          {lhi1}
+        </td>
+        <td width="33%" style="background-color:#ffffff; border:1px solid #99f6e4; font-size:6.8pt;" valign="top">
+          <div style="font-weight:bold; color:#0f766e; margin-bottom:2px;">{"TIER 2-3: MOLECULAR TRIAGE" if is_en else "FASA 2: UJIAN PENGESAHAN"}</div>
+          {lhi2}
+        </td>
+        <td width="34%" style="background-color:#ffffff; border:1px solid #99f6e4; font-size:6.8pt;" valign="top">
+          <div style="font-weight:bold; color:#0f766e; margin-bottom:2px;">{"MANAGEMENT & ESCALATION" if is_en else "FASA 3: RAWATAN & RUJUKAN"}</div>
+          {lhi3}
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <div style="margin-top:7px; border:1.5px solid #94a3b8; background-color:#ffffff; padding:5px 7px;">
+    <div style="font-size:7.6pt; font-weight:bold; color:#0f172a; margin-bottom:3px;">
+      {"MEDICAL OFFICER (MO) CLINICAL VERIFICATION & SIGN-OFF" if is_en else "PENGESAHAN & TINDAKAN KLINIKAL PEGAWAI PERUBATAN (MO SIGN-OFF)"}
+    </div>
+    <table width="100%" cellspacing="0" cellpadding="0" style="width:100%;">
+      <tr>
+        <td width="62%" valign="top" style="padding-right:8px;">
+          {mo_grid}
+          <div style="font-size:6.8pt; font-weight:bold; color:#64748b; margin-top:4px;">{"MEDICAL OFFICER CLINICAL NOTES:" if is_en else "CATATAN KLINIKAL PEGAWAI PERUBATAN:"}</div>
+          <div style="border-bottom:1px dotted #94a3b8; height:12px;"></div>
+          <div style="border-bottom:1px dotted #94a3b8; height:12px;"></div>
+        </td>
+        <td width="38%" valign="top" style="border:1px dashed #94a3b8; background-color:#f8fafc; padding:5px;">
+          <div style="font-size:6.8pt; font-weight:bold; color:#475569;">{"SIGNATURE, NAME, MMC REG. NO. & OFFICIAL STAMP:" if is_en else "TANDATANGAN, NAMA, NO. MMC & COP RASMI KKM:"}</div>
+          <div style="height:36px;"></div>
+          <div style="border-top:1px solid #cbd5e1; padding-top:3px; font-size:6.8pt; color:#64748b;">
+            {"Date & Time Reviewed: ______________________" if is_en else "Tarikh & Masa Semakan: ______________________"}
+          </div>
+        </td>
+      </tr>
+    </table>
+  </div>
+
+  <table width="100%" cellspacing="0" cellpadding="0" style="width:100%; margin-top:7px; border-top:1.5px solid #cbd5e1; padding-top:4px; font-size:6.8pt; color:#475569;">
+    <tr>
+      <td width="68%">
+        {"Generated by" if is_en else "Dijana oleh"} <strong>SPECTRA AI-TB</strong> · {mv_esc}<br>
+        {"Document ID" if is_en else "ID Dokumen"}: {doc_esc} | {"Ref No." if is_en else "No. Rujukan"}: {ref_esc}
+      </td>
+      <td width="32%" align="right" style="font-weight:bold; color:#005BAC;">
+        DIGITALLY VERIFIED · PKDKN
+      </td>
+    </tr>
+  </table>
+  <div style="margin-top:3px; font-size:6.6pt; color:#64748b; text-align:center;">
+    <strong>[!]</strong> {disc_txt}<br>
+    [KKM] {"TB & LEPROSY CONTROL UNIT, KUALA NERUS DISTRICT HEALTH OFFICE · MINISTRY OF HEALTH MALAYSIA" if is_en else "UNIT TIBI & KUSTA, PEJABAT KESIHATAN DAERAH KUALA NERUS · KEMENTERIAN KESIHATAN MALAYSIA"}<br>
+    <span style="color:#005BAC; font-style:italic;">"{MOTTO_PKDKN}"</span>
+  </div>
+</body>
+</html>"""
+
+    return page1_html, page2_html
 
 
 def render_official_report_pdf_bytes(
@@ -860,33 +1435,62 @@ def render_official_report_pdf_bytes(
     ref_id: str = "",
     lang: str = "en",
 ) -> bytes:
-    """Render official SPECTRA-LHI clinical report HTML directly into A4 PDF bytes (`%PDF-`)."""
-    prepared_html = _strip_report_lang_html(report_html, lang=lang, ref_id=ref_id)
+    """Render official SPECTRA-LHI clinical report directly into A4 PDF bytes (`%PDF-`)."""
+    lang_code = _norm_lang(lang)
+    pages_html: Optional[Tuple[str, str]] = None
+    if ref_id and str(ref_id).strip():
+        rec = REPORT_STORE.get(ref_id)
+        if isinstance(rec, dict) and isinstance(rec.get("pdf_fields"), dict):
+            pages_html = _build_pdf_pages_html(lang_code, rec["pdf_fields"])
+    fallback_story_html = "" if pages_html else _strip_report_lang_html(report_html, lang=lang_code, ref_id=ref_id)
+
     try:
         import pymupdf  # type: ignore
 
-        story = pymupdf.Story(html=prepared_html)
-        bio = io.BytesIO()
-        rect = pymupdf.paper_rect("a4")
-        where = rect + (24, 24, -24, -24)
-        writer = pymupdf.DocumentWriter(bio)
-        more = True
-        page_count = 0
-        while more and page_count < 8:
-            dev = writer.begin_page(rect)
-            more, _ = story.place(where)
-            story.draw(dev)
-            writer.end_page()
-            page_count += 1
-        writer.close()
-        pdf_bytes = bio.getvalue()
+        with _PYMUPDF_LOCK:
+            bio = io.BytesIO()
+            rect = pymupdf.paper_rect("a4")
+            where = rect + (22, 18, -22, -18)
+            writer = pymupdf.DocumentWriter(bio)
+            if pages_html is not None:
+                for p_html in pages_html:
+                    story = pymupdf.Story(html=p_html)
+                    dev = writer.begin_page(rect)
+                    more, _ = story.place(where)
+                    story.draw(dev)
+                    writer.end_page()
+                    if more:
+                        logger.warning("Official PDF page overflow truncated gracefully (more=%s)", more)
+            else:
+                story = pymupdf.Story(html=fallback_story_html)
+                more = True
+                page_count = 0
+                while more and page_count < 8:
+                    dev = writer.begin_page(rect)
+                    more, _ = story.place(where)
+                    story.draw(dev)
+                    writer.end_page()
+                    page_count += 1
+            writer.close()
+            pdf_bytes = bio.getvalue()
         if pdf_bytes.startswith(b"%PDF-"):
             return pdf_bytes
     except Exception as pdf_err:
         logger.warning("PyMuPDF Story rendering fallback triggered: %s", pdf_err)
 
-    # Pure-Python %PDF-1.4 fallback if PyMuPDF is unavailable
-    plain_txt = re.sub(r"<[^>]+>", " ", prepared_html)
+    # Pure-Python %PDF-1.4 fallback if PyMuPDF is unavailable (strip <head>/<style> cleanly!)
+    raw_fallback_html = ("\n".join(pages_html) if pages_html else fallback_story_html)
+    clean_fallback_parser = _ReportHtmlStripper(
+        drop_cls="i18n-ms" if lang_code == "en" else "i18n-en",
+        drop_styles=True,
+    )
+    try:
+        clean_fallback_parser.feed(raw_fallback_html)
+        clean_fallback_parser.close()
+        body_only = clean_fallback_parser.get_html()
+    except Exception:
+        body_only = re.sub(r"<(head|style|script)\b[^>]*>.*?</\1>", " ", raw_fallback_html, flags=re.IGNORECASE | re.DOTALL)
+    plain_txt = re.sub(r"<[^>]+>", " ", body_only)
     plain_txt = _html.unescape(re.sub(r"\s+", " ", plain_txt)).strip()
     safe_ref = re.sub(r"[^A-Za-z0-9_-]", "", ref_id or "REF-00000000") or "REF-00000000"
     lines = [f"SPECTRA AI-TB Official Clinical Report ({safe_ref})"]
@@ -1011,7 +1615,7 @@ def _parse_age_years(val: Optional[str]) -> Optional[float]:
         return num / 365.0
     if any(tok in s for tok in ("minggu", "week", "wk")):
         return num / 52.0
-    if any(tok in s for tok in ("bulan", "bln", "month", "mo")) or re.search(r"\d\s*m\b", s):
+    if any(tok in s for tok in ("bulan", "bln", "month", "mo", "mth")) or (re.search(r"^\d+\s*m$", s) and num <= 24):
         return num / 12.0
     return num
 
@@ -1035,10 +1639,12 @@ def _tr_category(val: str) -> tuple[str, str]:
 def _tr_lhi_setting(val: str) -> tuple[str, str]:
     v = (val or "").strip()
     low = v.lower()
-    if "workplace" in low or "kerja" in low or "industri" in low:
+    if "workplace" in low or "kerja" in low or "industri" in low or "perkeso" in low:
         return ("Tempat Kerja Berisiko Tinggi (Industri / Swasta)", "High-Risk Workplace (Industrial / Occupational)")
     if "outreach" in low or "komuniti" in low or "rural" in low or "mobile" in low:
         return ("Program Komuniti / Lapangan (Outreach / B40)", "Community Outreach (Mobile / Rural)")
+    if "contact" in low or "kontak" in low:
+        return ("Pengesanan Kontak Tibi Rapat", "Close TB Contact Tracing")
     return ("Fasiliti Kesihatan (Klinik Kesihatan / Hospital / NHSI)", "Health Facility (Clinic / Hospital / NHSI)")
 
 
@@ -1122,6 +1728,7 @@ def generate_tb_report(
     detected_zones: Optional[list] = None,
     safety_eval: Optional[Dict[str, Any]] = None,
     ref_id_override: Optional[str] = None,
+    owner_user_id: Optional[str] = None,
 ) -> str:
     """
     Menjana laporan saringan Chest X-Ray (CXR) dwibahasa (BM Rasmi KKM & Medical English)
@@ -1268,7 +1875,13 @@ def generate_tb_report(
 
     has_cardio_cls = "CARDIO_CARDIOMEGALY" in _supported_pct
     _cardio_pct = float(_supported_pct.get("CARDIO_CARDIOMEGALY", _sv2.get("cardiomegaly_pct", 0.0)) or 0.0)
-    _tb_cal_pct = float(_sv2.get("neural_tb_pct") or _platt_raw or _infiltrate_pct or score)
+    _neural_prob_pct = (
+        float(_sv2.get("neural_tb_prob")) * 100.0
+        if _sv2.get("neural_tb_prob") is not None
+        else None
+    )
+    _inf_rep_fallback = _infiltrate_pct if ("TB_ACT_INFILTRATE" in _supported_pct) else None
+    _tb_cal_pct = _first_num(_sv2.get("neural_tb_pct"), _neural_prob_pct, _platt_raw, _inf_rep_fallback, score)
 
     age_years = _parse_age_years(str(patient_age))
     is_infant = bool(age_years is not None and age_years < 1.0)
@@ -1310,7 +1923,7 @@ def generate_tb_report(
         or _has_rule_banner
     )
     cardiomegaly_flag = bool(_sv2.get("cardiomegaly_flag")) or (
-        score < 30.0 and ctr_valid_flag and ctr_num is not None and ctr_num >= 0.55 and _cardio_pct >= 70.0
+        _tb_cal_pct < 30.0 and _cardio_pct >= 70.0 and (ctr_num is None or (ctr_valid_flag and ctr_num >= 0.55))
     )
     _perihilar_mass_flag = (_mass_pct >= 20.0) or (_mass_pct >= 10.0 and _mass_sig_pct >= 70.0 and _nod_score >= 14.0)
     _med_flag = (_med_pct >= 45.0) and (not cardiomegaly_flag)
@@ -1325,7 +1938,7 @@ def generate_tb_report(
         or _has_rule_banner
         or (_fib_score >= 35.0)
         or _perihilar_mass_flag
-        or (_pneumo_pct >= active_pneumo_thr_rep)
+        or (_pneumo_pct >= 40.0)
         or (_nod_score >= 22.0 and (age_years is None or age_years >= 40.0 or _has_smoke_occ))
         or (_nod_score >= 28.0)
         or _med_flag
@@ -1349,6 +1962,20 @@ def generate_tb_report(
 
     _is_v2_6_rep = _is_v2_6_context(_sv2, model_version=model_version)
     _is_raddino_ctr_na = str(_sv2.get("ctr_reason") or "").strip().lower() == "not_applicable_raddino"
+    _active_tb_thr_rep = float(_sv2.get("tb_threshold_pct") if _sv2.get("tb_threshold_pct") is not None else _LOCKED_TB_THRESHOLD_V2_6)
+    _tb_flag_rep = bool(_sv2.get("tb_flag")) or (_is_v2_6_rep and _tb_cal_pct >= _active_tb_thr_rep)
+    _wo_detected_rep = bool(_sv2.get("unilateral_whiteout_detected"))
+    _ptx_defer_spiro = bool(
+        _pneumo_pct >= 40.0
+        or _has_emergency_banner
+        or bool(_sv2.get("ptx_banner"))
+        or ("BS-1" in _triggered_rules)
+        or ("BS-2" in _triggered_rules)
+        or ("BS-2b" in _triggered_rules)
+        or _wo_detected_rep
+    )
+    _hl_res = resolve_v2_6_headline(_sv2, _ds_init, _rule_eval, score) if _is_v2_6_rep else {}
+    _v26_tier = int(_hl_res.get("priority_tier") or 5) if _hl_res else 5
 
     if ctr_num is not None and ctr_valid_flag:
         ctr_display_ms = f"{ctr_num:.2f}"
@@ -1404,10 +2031,13 @@ def generate_tb_report(
     model_version_clean = str(model_version or "SPECTRA-LHI v2.1.1 (ConvNeXt-Tiny 512px)").strip()
     model_version_esc = _html.escape(model_version_clean)
     _mv_low = model_version_clean.lower()
-    if "v2.6.2" in _mv_low or "v2_6_2" in _mv_low or "v2.6.2" in str(_sv2.get("app_version") or "").lower():
+    _app_v_low = str(_sv2.get("app_version") or "").lower()
+    if "v2.6.3" in _mv_low or "v2_6_3" in _mv_low or "v2.6.3" in _app_v_low:
+        model_short_tag = "SPECTRA-LHI v2.6.3"
+    elif "v2.6.2" in _mv_low or "v2_6_2" in _mv_low or "v2.6.2" in _app_v_low:
         model_short_tag = "SPECTRA-LHI v2.6.2"
     elif _is_v2_6_rep or "v2.6" in _mv_low or "v2_6" in _mv_low or "raddino" in _mv_low:
-        model_short_tag = "SPECTRA-LHI v2.6.2" if _is_v2_6_rep else "SPECTRA-LHI v2.6.1"
+        model_short_tag = "SPECTRA-LHI v2.6.1"
     elif "v2.2" in _mv_low or "v2_2" in _mv_low:
         model_short_tag = "SPECTRA-LHI v2.2"
     elif "v2.1.1" in _mv_low:
@@ -1493,7 +2123,7 @@ def generate_tb_report(
                 "&mdash; matching high-risk active PTB classification and warranting urgent microbiological confirmation."
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        elif _infiltrate_pct >= 30.0:
+        elif _infiltrate_pct >= (_active_tb_thr_rep if _is_v2_6_rep else 30.0):
             ms_txt = (
                 f"Terdapat tanda <strong>Tompokan Infiltrat TB (<em>Parenchymal Infiltrate</em>: {_infiltrate_pct:.1f}%)</strong> "
                 "pada medan paru-paru yang memerlukan semakan Pegawai Perubatan (MO) dan ujian pengesahan TB."
@@ -1518,7 +2148,7 @@ def generate_tb_report(
             )
             en_txt = (
                 f"{_side_tag_en}Basal meniscus opacification and costophrenic angle blunting consistent with <strong>Pleural Effusion ({eff_score:.1f}%)</strong> "
-                f"&mdash; semakan klinikal diperlukan bagi membezakan parapneumonic effusion / pneumonia daripada tuberculous pleurisy."
+                "&mdash; clinical correlation is required to differentiate parapneumonic effusion / pneumonia from tuberculous pleurisy."
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
         if con_score >= 25.0:
@@ -1584,34 +2214,53 @@ def generate_tb_report(
                 "Medical Officer review advised to exclude interstitial lung disease (ILD) or atypical infection."
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if _cardio_pct >= 70.0:
+        if _cardio_pct >= 40.0:
+            _cardio_sev_ms = "ketara" if _cardio_pct >= 70.0 else "sederhana-tinggi"
+            _cardio_sev_en = "significant" if _cardio_pct >= 70.0 else "elevated"
             ms_txt = (
-                f"Terdapat isyarat pembesaran siluet jantung (<strong>Kardiomegali: {_cardio_pct:.1f}%</strong>) &mdash; "
+                f"Terdapat isyarat pembesaran siluet jantung {_cardio_sev_ms} (<strong>Kardiomegali: {_cardio_pct:.1f}%</strong>) &mdash; "
                 "disyorkan semakan MO untuk penilaian kardiovaskular (tekanan darah, ECG &amp; ekokardiografi mengikut keperluan)."
             )
             en_txt = (
-                f"Cardiac silhouette enlargement signal (<strong>Cardiomegaly: {_cardio_pct:.1f}%</strong>) noted &mdash; "
+                f"Cardiac silhouette enlargement signal (<strong>Cardiomegaly: {_cardio_pct:.1f}%</strong>, {_cardio_sev_en}) noted &mdash; "
                 "clinical cardiovascular assessment (BP, 12-lead ECG, echocardiography as indicated) advised."
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if _fib_score >= 30.0:
-            ms_txt = f"Terdapat tanda <strong>Parut Paru-paru / Fibrosis ({_fib_score:.1f}%)</strong>, sama ada kesan jangkitan lama atau jangkitan aktif."
-            en_txt = f"Reticular-linear architectural distortion suggestive of <strong>Fibrotic Scarring ({_fib_score:.1f}%)</strong> (consider chronic post-infective sequelae vs active fibrocavitary disease)."
+        _fib_or_ild = max(_fib_score, _ild_pct) if _is_v2_6_rep else _fib_score
+        if _fib_or_ild >= 30.0:
+            _fib_lbl_ms = "Parut Paru-paru / Corak Retikular" if _is_v2_6_rep else "Parut Paru-paru / Fibrosis"
+            _fib_lbl_en = "Fibrosis / Reticular Scarring" if _is_v2_6_rep else "Fibrotic Scarring"
+            ms_txt = f"Terdapat tanda <strong>{_fib_lbl_ms} ({_fib_or_ild:.1f}%)</strong>, sama ada kesan jangkitan lama, penyakit interstisial, atau jangkitan aktif."
+            en_txt = f"Reticular-linear architectural distortion suggestive of <strong>{_fib_lbl_en} ({_fib_or_ild:.1f}%)</strong> (consider chronic post-infective sequelae, ILD, vs active fibrocavitary disease)."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
         if _pneumo_pct >= active_pneumo_thr_rep:
             _ptx_warn_ms = "" if _is_v2_6_rep else f" ({EXPERIMENTAL_WARNING_MS})"
             _ptx_warn_en = "" if _is_v2_6_rep else f" ({EXPERIMENTAL_WARNING_EN})"
             ms_txt = (
                 f"<strong>AMARAN KECEMASAN [BS-1] (Disyaki Pneumotoraks: {_pneumo_pct:.1f}%):</strong> "
-                f"Semak pesakit dan garisan pleura dengan segera.{_ptx_warn_ms}"
+                f"Semak pesakit dan garisan pleura dengan segera; <strong>tangguhkan Spirometri</strong>.{_ptx_warn_ms}"
             )
             en_txt = (
                 f"<strong>EMERGENCY ALERT [BS-1] (Suspected Pneumothorax: {_pneumo_pct:.1f}%):</strong> "
-                f"Inspect visceral pleural margin and lung apices immediately.{_ptx_warn_en}"
+                f"Inspect visceral pleural margin and lung apices immediately; <strong>DEFER Spirometry</strong>.{_ptx_warn_en}"
             )
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if hyper_flag:
+        elif _pneumo_pct >= 40.0:
+            ms_txt = (
+                f"<strong>ISYARAT PNEUMOTORAKS ({_pneumo_pct:.1f}%):</strong> "
+                "Semakan segera Pegawai Perubatan (MO) ke atas apeks &amp; garisan pleura; <strong>tangguhkan ujian Spirometri</strong> sehingga pneumotoraks disingkirkan."
+            )
+            en_txt = (
+                f"<strong>ELEVATED PNEUMOTHORAX SIGNAL ({_pneumo_pct:.1f}%):</strong> "
+                "Prompt Medical Officer review of the visceral pleural margin and apices advised; <strong>DEFER Spirometry</strong> until pneumothorax is excluded."
+            )
+            bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
+        if hyper_flag and not _ptx_defer_spiro:
             bullets.append(_hyperinflation_li())
+        elif _hyper_pct >= 40.0:
+            ms_h2 = f"Tanda hiperinflasi paru-paru (<strong>Hyperinflation: {_hyper_pct:.1f}%</strong>) dicatat; tangguhkan Spirometri sehingga kecemasan/pneumotoraks disingkirkan."
+            en_h2 = f"Pulmonary hyperinflation signal (<strong>Hyperinflation: {_hyper_pct:.1f}%</strong>) noted; defer Spirometry until acute emergency/pneumothorax is excluded."
+            bullets.append(f"                    <li>{_bi(ms_h2, en_h2)}</li>")
         if not bullets:
             tag_ms = "ketara" if is_high else "sederhana atau tidak spesifik"
             tag_en = "significant" if is_high else "moderate or non-specific"
@@ -1622,7 +2271,7 @@ def generate_tb_report(
             ms_txt = f"Tiada tanda jelas bagi rongga (<em>cavitation</em>) di bahagian atas paru-paru ({cav_score:.1f}%) atau bintik nodul tibi miliar ({_miliary_pct:.1f}%)."
             en_txt = f"No dominant apical cavitary lesion ({cav_score:.1f}%) or prominent diffuse miliary nodular pattern ({_miliary_pct:.1f}%) identified."
             bullets.append(f"                    <li>{_bi(ms_txt, en_txt)}</li>")
-        if bool(_sv2.get("unilateral_whiteout_detected")):
+        if _wo_detected_rep:
             _wo_side_b = _html.escape(str(_sv2.get("unilateral_whiteout_side") or "Hemitoraks Unilateral"))
             _wo_pct_b = float(_sv2.get("unilateral_whiteout_pct") or 0.0)
             ms_wo = (
@@ -1635,12 +2284,14 @@ def generate_tb_report(
             )
             bullets.append(f"                    <li>{_bi(ms_wo, en_wo)}</li>")
         bullets.append(_ctr_finding_li())
+        _scope_ctr_ms = "serta penilaian visual siluet jantung oleh MO" if _is_raddino_ctr_na else "dan anggaran saiz jantung (CTR)"
+        _scope_ctr_en = "with visual cardiac silhouette review" if _is_raddino_ctr_na else "and automated CTR biometrics"
         ms_scope = (
-            f"<strong>Had Saringan AI ({model_version_esc}):</strong> Sistem ini menumpukan kepada tanda utama pada paru-paru, cecair pleura dan anggaran saiz jantung (CTR). "
+            f"<strong>Had Saringan AI ({model_version_esc}):</strong> Sistem ini menumpukan kepada tanda utama pada paru-paru, cecair pleura {_scope_ctr_ms}. "
             "Semakan Pegawai Perubatan (MO) tetap diperlukan bagi menilai saluran darah utama (aorta/mediastinum), pneumotoraks kecil serta struktur tulang dada."
         )
         en_scope = (
-            f"<strong>AI Diagnostic Scope ({model_version_esc}):</strong> Evaluates core parenchymal/pleural pathologies and automated CTR biometrics; "
+            f"<strong>AI Diagnostic Scope ({model_version_esc}):</strong> Evaluates core parenchymal/pleural pathologies {_scope_ctr_en}; "
             "direct Medical Officer inspection remains mandatory for subtle mediastinal/aortic contour abnormalities, small apical pneumothoraces, and the bony thorax."
         )
         bullets.append(f"                    <li>{_bi(ms_scope, en_scope)}</li>")
@@ -1660,14 +2311,47 @@ def generate_tb_report(
             (primary_risk_driver == "non_tb_effusion")
             or (eff_score >= 45.0 and cav_score < 50.0 and _nod_score < 25.0)
         )
-    _neural_tb_pct = float(_sv2.get("neural_tb_pct", score) or score) if isinstance(_sv2, dict) else score
+    _neural_tb_pct = _first_num(_sv2.get("neural_tb_pct"), _neural_prob_pct, _platt_raw, _inf_rep_fallback, score)
     is_mixed_tb_effusion = (
         (not is_effusion_dominant)
         and (primary_risk_driver == "tb")
         and (eff_score >= 45.0)
         and (score > _neural_tb_pct + 1.0)
     )
-    if is_effusion_dominant:
+    if _is_v2_6_rep and _hl_res:
+        if _v26_tier == 1:
+            if _pneumo_pct >= active_pneumo_thr_rep:
+                primary_score_label_ms = "ISYARAT PNEUMOTORAKS (KECEMASAN)"
+                primary_score_label_en = "EMERGENCY PNEUMOTHORAX SIGNAL"
+                sbar_score_label_ms = "Isyarat Pneumotoraks (Kecemasan)"
+                sbar_score_label_en = "Emergency Pneumothorax Signal"
+                score_str = f"{_pneumo_pct:.1f}%"
+            else:
+                primary_score_label_ms = "AMARAN KECEMASAN CXR"
+                primary_score_label_en = "EMERGENCY CXR ALERT"
+                sbar_score_label_ms = "Amaran Kecemasan CXR"
+                sbar_score_label_en = "Emergency CXR Alert"
+        elif _v26_tier == 2:
+            primary_score_label_ms = "SKOR KEBARANGKALIAN TB"
+            primary_score_label_en = "TB TRIAGE PROBABILITY"
+            sbar_score_label_ms = "Skor Risiko TB"
+            sbar_score_label_en = "TB Triage Score"
+            score_str = f"{_tb_cal_pct:.1f}%"
+        elif _v26_tier == 3:
+            _t_ms = str(_hl_res.get("top_class_ms") or "Bukan-TB").upper()
+            _t_en = str(_hl_res.get("top_class_en") or "Non-TB").upper()
+            primary_score_label_ms = f"KEABNORMALAN CXR ({_t_ms})"
+            primary_score_label_en = f"CXR ABNORMALITY ({_t_en})"
+            sbar_score_label_ms = f"Keabnormalan CXR ({_hl_res.get('top_class_ms')})"
+            sbar_score_label_en = f"CXR Abnormality ({_hl_res.get('top_class_en')})"
+            score_str = f"{float(_hl_res.get('top_class_pct') or score):.1f}%"
+        else:
+            primary_score_label_ms = "SKOR KEBARANGKALIAN TB"
+            primary_score_label_en = "TB TRIAGE PROBABILITY"
+            sbar_score_label_ms = "Skor Risiko TB"
+            sbar_score_label_en = "TB Triage Score"
+            score_str = f"{_tb_cal_pct:.1f}%"
+    elif is_effusion_dominant:
         primary_score_label_ms = "SKOR KEABNORMALAN CXR (BUKAN-TB)"
         primary_score_label_en = "CXR ABNORMALITY SCORE (NON-TB)"
         sbar_score_label_ms = "Skor Keabnormalan CXR (Bukan-TB)"
@@ -1684,7 +2368,328 @@ def generate_tb_report(
         sbar_score_label_en = "TB Triage Score"
 
     # ─── Klasifikasi tahap risiko (Bahasa Melayu Standard KKM & Medical English) ───
-    if score > 70:
+    if _is_v2_6_rep and _hl_res:
+        _top_en = str(_hl_res.get("top_class_en") or "Thoracic Abnormality")
+        _top_ms = str(_hl_res.get("top_class_ms") or "Keabnormalan Toraks")
+        _top_pct = float(_hl_res.get("top_class_pct") or score)
+        _rule_tag_str = ", ".join(_triggered_rules) if _triggered_rules else "SAFETY-NET"
+        klas_ms = _hl_res["headline_ms"]
+        klas_en = _hl_res["headline_en"]
+        color = _hl_res["color"]
+
+        if _v26_tier == 1:
+            desc_ms = (
+                f"AMARAN KECEMASAN KLINIKAL [{_rule_tag_str}]: Isyarat Pneumotoraks dikesan pada {_pneumo_pct:.1f}% "
+                "atau ketegangan pleura akut. Rujuk dan nilai pesakit secara serta-merta oleh Pegawai Perubatan (MO) — "
+                "TANGGUHKAN Spirometri."
+                + (f" (Turut dicatat: Efusi Pleura {eff_score:.1f}%)." if eff_score >= 35.0 else "")
+                + (f" (Skor PTB terkalibrasi {_tb_cal_pct:.1f}% >= {_active_tb_thr_rep:.1f}%)." if _tb_flag_rep else "")
+            )
+            desc_en = (
+                f"CLINICAL EMERGENCY ALERT [{_rule_tag_str}]: Acute Pneumothorax signal detected at {_pneumo_pct:.1f}% "
+                "or acute pleural tension pattern. Immediate bedside Medical Officer (MO) assessment required — "
+                "DEFER Spirometry."
+                + (f" (Coexisting Pleural Effusion {eff_score:.1f}% noted)." if eff_score >= 35.0 else "")
+                + (f" (Calibrated PTB {_tb_cal_pct:.1f}% >= {_active_tb_thr_rep:.1f}%)." if _tb_flag_rep else "")
+            )
+            findings_li = _build_dynamic_findings(is_high=True)
+            imp_ms = (
+                f"Amaran kecemasan <strong>Disyaki Pneumotoraks ({_pneumo_pct:.1f}%)</strong> memerlukan pengecualian klinikal serta-merta oleh MO.<br>"
+                "Nilai garisan pleura viseral, sesak nafas, SpO2, dan tanda deviasi trakea / ketegangan hemodinamik sebelum sebarang prosedur elektif."
+            )
+            imp_en = (
+                f"Critical alert for <strong>Suspected Pneumothorax ({_pneumo_pct:.1f}%)</strong> requiring immediate bedside clinical exclusion.<br>"
+                "Inspect visceral pleural margin, SpO2, vital signs, and tension physiology immediately prior to any elective diagnostic steps."
+            )
+            _coexist_ms = (
+                " Selepas kestabilan kecemasan dipastikan, pertimbangkan siasatan lanjut bagi efusi pleura / Tibi aktif mengikut CPG KKM."
+                if (_tb_flag_rep or eff_score >= 35.0)
+                else ""
+            )
+            _coexist_en = (
+                " Once acute respiratory/pleural stability is secured, pursue secondary workup for coexisting pleural effusion / active PTB per MOH CPG."
+                if (_tb_flag_rep or eff_score >= 35.0)
+                else ""
+            )
+            cad_ms = (
+                '<p style="margin: 0 0 6px; color: #dc2626;"><strong>Tindakan Kecemasan Segera (MO / Kecemasan):</strong> Penilaian katil serta-merta (ABCDE, SpO2, tekanan darah, tanda pneumotoraks ketegangan), bekalan oksigen, dan dekompresi / tiub dada kecemasan mengikut garis panduan BTS 2023.</p>'
+                f'<p style="margin: 0; color: #b91c1c;"><strong>Amaran Keselamatan:</strong> <strong>TANGGUHKAN ujian Spirometri</strong> dan jangan tangguhkan rujukan sebagai susulan rutin.{_coexist_ms}</p>'
+            )
+            cad_en = (
+                '<p style="margin: 0 0 6px; color: #dc2626;"><strong>Immediate Emergency Action (MO / ED):</strong> Urgent bedside assessment (ABCDE, SpO2, vitals, tension signs), supplemental oxygen, and emergency needle decompression / intercostal chest drain per BTS 2023 Pleural Disease Guideline.</p>'
+                f'<p style="margin: 0; color: #b91c1c;"><strong>Contraindication Guard:</strong> <strong>DEFER Spirometry</strong> strictly and do NOT discharge on routine outpatient follow-up until pneumothorax is excluded/stabilised.{_coexist_en}</p>'
+            )
+            nota_ms = f"AMARAN KECEMASAN [{_rule_tag_str}] (Pneumotoraks: {_pneumo_pct:.1f}%, PTB: {_tb_cal_pct:.1f}%) — semakan kecemasan MO wajib serta-merta; Spirometri ditangguhkan."
+            nota_en = f"EMERGENCY ALERT [{_rule_tag_str}] (Pneumothorax: {_pneumo_pct:.1f}%, PTB: {_tb_cal_pct:.1f}%) — immediate bedside MO exclusion mandatory; Spirometry deferred."
+        elif _v26_tier == 2:
+            _is_high_ptb = _tb_cal_pct > 70.0
+            if _is_high_ptb:
+                desc_ms = (
+                    f"Tanda X-Ray menunjukkan risiko tinggi ke arah Tibi Paru-paru (PTB) aktif ({_tb_cal_pct:.1f}%)"
+                    + (" berserta tanda sekunder Efusi Pleura / Pleuritis TB" if eff_score >= 35.0 else "")
+                    + ". Sila rujuk Pegawai Perubatan (MO) dengan segera untuk pemeriksaan klinikal dan ujian pengesahan."
+                )
+                desc_en = (
+                    f"High-probability radiographic features suspicious for active Pulmonary Tuberculosis (PTB) detected ({_tb_cal_pct:.1f}%)"
+                    + (" with associated pleural effusion / tuberculous pleurisy features" if eff_score >= 35.0 else "")
+                    + ". Immediate Medical Officer (MO) evaluation and microbiological confirmation are advised."
+                )
+                imp_ms = (
+                    f"Perubahan radiologi berisiko tinggi Tibi Paru-paru Aktif dikesan (PTB: {_tb_cal_pct:.1f}%).<br>"
+                    "Penemuan X-Ray menyokong kemungkinan <em>Tibi Paru-paru Aktif (PTB)</em> yang memerlukan pengesahan kahak dan penilaian MO."
+                )
+                imp_en = (
+                    f"High-probability radiological abnormality suspicious for Active Pulmonary Tuberculosis ({_tb_cal_pct:.1f}%).<br>"
+                    "Immediate clinical correlation and microbiological confirmation (Sputum AFB &amp; GeneXpert MTB/RIF) are indicated."
+                )
+            else:
+                desc_ms = (
+                    f"Saringan TB positif pada {_tb_cal_pct:.1f}% (&gt;= ambang terkunci {_active_tb_thr_rep:.1f}%)"
+                    + (f" berserta petunjuk sekunder ({_top_ms}: {_top_pct:.1f}%)" if _top_pct >= 35.0 else "")
+                    + ". Semakan Pegawai Perubatan (MO) dan ujian pengesahan mikrobiologi (Sputum AFB x3 / GeneXpert MTB/RIF) diperlukan."
+                )
+                desc_en = (
+                    f"Active Pulmonary TB screening positive at {_tb_cal_pct:.1f}% (&gt;= locked {_active_tb_thr_rep:.1f}% threshold)"
+                    + (f" with coexisting abnormality ({_top_en}: {_top_pct:.1f}%)" if _top_pct >= 35.0 else "")
+                    + ". Medical Officer (MO) clinical review and microbiological TB confirmation (Sputum AFB ×3 / GeneXpert MTB/RIF) are required."
+                )
+                imp_ms = (
+                    f"Positif saringan PTB aktif dalam julat ambang sensitiviti tinggi (Skor TB terkalibrasi {_tb_cal_pct:.1f}% &gt;= {_active_tb_thr_rep:.1f}%).<br>"
+                    "Tibi paru-paru aktif atau jangkitan parenkima tidak boleh dikecualikan tanpa penilaian klinikal MO dan ujian kahak."
+                )
+                imp_en = (
+                    f"Positive PTB screening result above the locked high-sensitivity threshold (calibrated TB {_tb_cal_pct:.1f}% &gt;= {_active_tb_thr_rep:.1f}%).<br>"
+                    "Active Pulmonary Tuberculosis cannot be excluded without direct Medical Officer evaluation and sputum microbiology."
+                )
+            _ptx_guard_cad_ms = " <strong>(Tangguhkan Spirometri sehingga kes berjangkit / pneumotoraks disingkirkan.)</strong>" if _ptx_defer_spiro else ""
+            _ptx_guard_cad_en = " <strong>(Defer Spirometry while infectious risk or pneumothorax signal persists.)</strong>" if _ptx_defer_spiro else ""
+            cad_ms = (
+                '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Rujukan Segera Pegawai Perubatan (MO):</strong> Pemeriksaan klinikal lengkap dan saringan gejala TB.</p>'
+                f'<p style="margin: 0; color: #c0392b;"><strong>Ujian Pengesahan Kahak:</strong> Hantar sampel <strong>Sputum AFB (x3)</strong> dan <strong>GeneXpert MTB/RIF</strong> mengikut garis panduan CPG TB KKM. Amalkan kawalan jangkitan udara jika pesakit bergejala.{_ptx_guard_cad_ms}</p>'
+            )
+            cad_en = (
+                '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Immediate Medical Officer (MO) Referral:</strong> Conduct full clinical evaluation, TB symptom review, and contact history.</p>'
+                f'<p style="margin: 0; color: #c0392b;"><strong>Microbiological Confirmation:</strong> Order <strong>Sputum AFB smear (×3)</strong> and <strong>GeneXpert MTB/RIF</strong> per MOH TB CPG; maintain respiratory precautions if symptomatic.{_ptx_guard_cad_en}</p>'
+            )
+            nota_ms = f"Positif saringan TB (Skor TB: {_tb_cal_pct:.1f}% &gt;= {_active_tb_thr_rep:.1f}%) — semakan MO, Sputum AFB x3 dan GeneXpert MTB/RIF disyorkan mengikut CPG KKM."
+            nota_en = f"Positive TB triage screen (Calibrated TB: {_tb_cal_pct:.1f}% &gt;= {_active_tb_thr_rep:.1f}%) — MO correlation, Sputum AFB ×3, and GeneXpert MTB/RIF advised per MOH TB CPG."
+            findings_li = _build_dynamic_findings(is_high=_is_high_ptb)
+        elif _v26_tier == 3:
+            _is_ptx_t3 = (_pneumo_pct >= 40.0) and (_top_en == "Pneumothorax")
+            if is_effusion_dominant and (_top_en == "Pleural Effusion"):
+                desc_ms = (
+                    f"Skor PTB aktif rendah ({_tb_cal_pct:.1f}%), namun tanda ketara <strong>Efusi Pleura ({eff_score:.1f}%)</strong> dikesan. "
+                    "Rujuk Pegawai Perubatan (MO) untuk penilaian klinikal, ultrasound dada, dan membezakan punca jangkitan bakteria daripada Tibi Pleura."
+                )
+                desc_en = (
+                    f"Active PTB probability is low ({_tb_cal_pct:.1f}%), however prominent <strong>Pleural Effusion ({eff_score:.1f}%)</strong> is detected. "
+                    "Medical Officer assessment and thoracic ultrasound are recommended to differentiate parapneumonic effusion from tuberculous pleurisy."
+                )
+                imp_ms = (
+                    f"Keabnormalan pleura bukan-TB dominan (<strong>Efusi Pleura: {eff_score:.1f}%</strong>; PTB aktif rendah {_tb_cal_pct:.1f}%).<br>"
+                    "Pertimbangkan <em>Parapneumonic Effusion</em>, <em>Tuberculous Pleurisy</em>, atau efusi eksudatif/transudatif lain mengikut klinikal."
+                )
+                imp_en = (
+                    f"Significant non-TB pleural abnormality (<strong>Pleural Effusion: {eff_score:.1f}%</strong>; low active PTB {_tb_cal_pct:.1f}%).<br>"
+                    "Primary differentials include <em>Parapneumonic Effusion</em>, <em>Tuberculous Pleurisy</em>, or systemic fluid overload pending workup."
+                )
+                cad_ms = (
+                    '<p style="margin: 0 0 6px; color: #b45309;"><strong>Penilaian Pegawai Perubatan (MO):</strong> Semak tanda vital/SpO2 dan pertimbangkan ultrasound dada / <em>thoracentesis diagnostik</em> jika bergejala atau saiz efusi ketara.</p>'
+                    '<p style="margin: 0; color: #b45309;"><strong>Ujian Pengesahan Disasarkan:</strong> Pertimbangkan ujian cecair pleura (<em>ADA, AFB, Kultur</em>) serta Sputum AFB / GeneXpert jika disyaki Tibi Pleura.</p>'
+                )
+                cad_en = (
+                    '<p style="margin: 0 0 6px; color: #b45309;"><strong>Medical Officer (MO) Evaluation:</strong> Perform bedside clinical/SpO2 review and consider thoracic ultrasound / <em>diagnostic thoracentesis</em> as clinically indicated.</p>'
+                    '<p style="margin: 0; color: #b45309;"><strong>Targeted Workup:</strong> Consider pleural fluid analysis (<em>ADA, AFB, MTB culture</em>) and sputum microbiology if tuberculous pleurisy is suspected.</p>'
+                )
+            elif _is_ptx_t3 or _ptx_defer_spiro:
+                desc_ms = (
+                    f"Skor PTB aktif rendah ({_tb_cal_pct:.1f}%), namun keabnormalan ketara <strong>{_top_ms} ({_top_pct:.1f}%)</strong> dan isyarat pneumotoraks ({_pneumo_pct:.1f}%) dikesan. "
+                    "Semakan segera Pegawai Perubatan (MO) diperlukan; <strong>TANGGUHKAN ujian Spirometri</strong>."
+                )
+                desc_en = (
+                    f"Active PTB probability is low ({_tb_cal_pct:.1f}%), however prominent <strong>{_top_en} ({_top_pct:.1f}%)</strong> and elevated pneumothorax signal ({_pneumo_pct:.1f}%) are detected. "
+                    "Prompt Medical Officer clinical and pleural-line evaluation is required; <strong>DEFER Spirometry</strong>."
+                )
+                imp_ms = (
+                    f"Keabnormalan bukan-TB yang memerlukan pengesahan klinikal segera: <strong>{_top_ms} ({_top_pct:.1f}%)</strong> (Pneumotoraks: {_pneumo_pct:.1f}%).<br>"
+                    "Sahkan garisan pleura secara klinikal dan radiografik sebelum sebarang ujian fungsi paru-paru atau pelepasan kes."
+                )
+                imp_en = (
+                    f"Significant non-TB radiographic finding requiring urgent clinical verification: <strong>{_top_en} ({_top_pct:.1f}%)</strong> (Pneumothorax signal: {_pneumo_pct:.1f}%).<br>"
+                    "Exclude pneumothorax directly before any pulmonary function testing or outpatient discharge."
+                )
+                cad_ms = (
+                    '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Semakan Segera Pegawai Perubatan (MO):</strong> Periksa SpO2, sesak nafas, bunyi nafas asimetrik, dan teliti pinggir pleura pada CXR asal.</p>'
+                    '<p style="margin: 0; color: #b91c1c;"><strong>Amaran Kontraindikasi:</strong> <strong>TANGGUHKAN Spirometri</strong> dan elakkan pelepasan susulan jauh sehingga pneumotoraks disingkirkan sepenuhnya.</p>'
+                )
+                cad_en = (
+                    '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Prompt Medical Officer Review:</strong> Check SpO2, dyspnoea, asymmetric breath sounds, and closely inspect apical/lateral pleural lines on the native CXR.</p>'
+                    '<p style="margin: 0; color: #b91c1c;"><strong>Safety Guard:</strong> <strong>DEFER Spirometry</strong> strictly until pneumothorax is excluded or resolved.</p>'
+                )
+            else:
+                desc_ms = (
+                    f"Skor PTB aktif rendah ({_tb_cal_pct:.1f}%), namun keabnormalan bukan-TB dominan dikesan: <strong>{_top_ms} ({_top_pct:.1f}%)</strong>. "
+                    "Rujuk Pegawai Perubatan (MO) untuk penilaian klinikal berfokus dan siasatan lanjutan."
+                )
+                desc_en = (
+                    f"Active PTB probability is low ({_tb_cal_pct:.1f}%), however a prominent non-TB finding is detected: <strong>{_top_en} ({_top_pct:.1f}%)</strong>. "
+                    "Refer for direct Medical Officer clinical correlation and targeted workup."
+                )
+                imp_ms = (
+                    f"Keabnormalan toraks bukan-TB ketara dikesan: <strong>{_top_ms} ({_top_pct:.1f}%)</strong> (PTB terkalibrasi {_tb_cal_pct:.1f}%).<br>"
+                    "Penilaian klinikal MO ke atas radiograf asal serta korelasi gejala diperlukan bagi menentukan tindakan LHI yang tepat."
+                )
+                imp_en = (
+                    f"Significant non-TB thoracic abnormality detected: <strong>{_top_en} ({_top_pct:.1f}%)</strong> (calibrated PTB {_tb_cal_pct:.1f}%).<br>"
+                    "Direct Medical Officer review of the native radiograph is required to guide appropriate LHI management."
+                )
+                if _top_en in ("Mediastinal / Hilar Mass", "Thoracic Mass", "Pulmonary Nodule (SPN)") or "Mass" in _top_en or "Nodule" in _top_en:
+                    cad_ms = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>Penilaian MO &amp; Pengimejan Lanjutan (LHI Tier 2):</strong> Semak lesi nodul/massa secara klinikal dan pertimbangkan imbasan <strong>Low-Dose CT (LDCT) / CT Toraks</strong> serta rujukan Respiratori.</p>'
+                        '<p style="margin: 0; color: #b45309;"><strong>Kawalan TB:</strong> Jalankan ujian kahak (AFB / GeneXpert) jika pesakit mempunyai gejala respiratori.</p>'
+                    )
+                    cad_en = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>MO Review &amp; Tier 2 Imaging:</strong> Correlate focal nodule/mass signal clinically and evaluate for <strong>Low-Dose CT (LDCT) / Chest CT</strong> and Respiratory referral.</p>'
+                        '<p style="margin: 0; color: #b45309;"><strong>Clinical Exclusion:</strong> Perform sputum AFB / GeneXpert if respiratory symptoms coexist.</p>'
+                    )
+                elif _top_en == "Cardiomegaly":
+                    cad_ms = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>Semakan Kardiovaskular MO:</strong> Periksa tekanan darah, tanda kegagalan jantung / kongesi paru-paru, dan jalankan ujian <strong>ECG 12-saluran</strong> serta pertimbangkan <strong>Ekokardiografi</strong>.</p>'
+                        '<p style="margin: 0; color: #b45309;"><strong>Nota Klinikal:</strong> Tiada indikasi rawatan anti-TB empirik tanpa bukti mikrobiologi/klinikal TB.</p>'
+                    )
+                    cad_en = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>MO Cardiovascular Review:</strong> Check blood pressure, fluid overload signs, obtain a <strong>12-lead ECG</strong>, and consider <strong>Echocardiography</strong> referral.</p>'
+                        '<p style="margin: 0; color: #b45309;"><strong>Clinical Note:</strong> Anti-TB therapy is NOT indicated for isolated cardiomegaly without TB evidence.</p>'
+                    )
+                elif _top_en == "Pulmonary Hyperinflation":
+                    cad_ms = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>Penilaian Saluran Pernafasan (COPD / Asma — LHI Tier 1):</strong> Rujuk Pegawai Perubatan (MO), jalankan ujian <strong>Spirometri (Tier 1)</strong>, dan tawarkan khidmat berhenti merokok <strong>mQuit (Akta 852)</strong>.</p>'
+                    )
+                    cad_en = (
+                        '<p style="margin: 0 0 6px; color: #b45309;"><strong>Airway Evaluation (COPD / Asthma — LHI Tier 1):</strong> Refer for Medical Officer assessment, arrange baseline <strong>Tier 1 Spirometry</strong>, and offer <strong>mQuit cessation (Act 852)</strong>.</p>'
+                    )
+                else:
+                    cad_ms = (
+                        f'<p style="margin: 0 0 6px; color: #b45309;"><strong>Penilaian Pegawai Perubatan (MO):</strong> Semak radiograf asal untuk mengesahkan <strong>{_top_ms} ({_top_pct:.1f}%)</strong>; pertimbangkan LDCT, Spirometri atau ujian mikrobiologi (AFB / GeneXpert) mengikut gejala klinikal.</p>'
+                    )
+                    cad_en = (
+                        f'<p style="margin: 0 0 6px; color: #b45309;"><strong>Medical Officer (MO) Correlation:</strong> Inspect the native CXR for <strong>{_top_en} ({_top_pct:.1f}%)</strong>; consider LDCT, Tier 1 Spirometry, or sputum microbiology per clinical presentation.</p>'
+                    )
+            nota_ms = f"Keabnormalan bukan-TB ({_top_ms}: {_top_pct:.1f}%; PTB terkalibrasi: {_tb_cal_pct:.1f}%) — semakan klinikal MO diperlukan sebelum pelepasan kes."
+            nota_en = f"Non-TB abnormality ({_top_en}: {_top_pct:.1f}%; calibrated PTB: {_tb_cal_pct:.1f}%) — direct Medical Officer correlation required prior to sign-off."
+            findings_li = _build_dynamic_findings(is_high=(_top_pct >= 70.0))
+        elif _v26_tier == 4:
+            _trig_ms = []
+            _trig_en = []
+            if max(_fib_score, _ild_pct) >= 35.0:
+                _trig_ms.append(f"Fibrosis / Retikular: {max(_fib_score, _ild_pct):.1f}%")
+                _trig_en.append(f"Fibrosis / Reticular: {max(_fib_score, _ild_pct):.1f}%")
+            if (_nod_score >= 22.0 and (age_years is None or age_years >= 40.0 or _has_smoke_occ)) or _nod_score >= 28.0:
+                _trig_ms.append(f"Nodul: {_nod_score:.1f}%")
+                _trig_en.append(f"Nodule: {_nod_score:.1f}%")
+            if _perihilar_mass_flag:
+                _trig_ms.append(f"{'Massa Mediastinum / Hilar' if _is_mediastinal_mass else 'Massa Parenkim'}: {_mass_pct:.1f}%")
+                _trig_en.append(f"{'Mediastinal / Hilar Mass' if _is_mediastinal_mass else 'Parenchymal Mass'}: {_mass_pct:.1f}%")
+            if eff_score >= 20.0:
+                _trig_ms.append(f"Efusi Pleura: {eff_score:.1f}%")
+                _trig_en.append(f"Pleural Effusion: {eff_score:.1f}%")
+            if _cardio_pct >= 40.0:
+                _trig_ms.append(f"Kardiomegali: {_cardio_pct:.1f}%")
+                _trig_en.append(f"Cardiomegaly: {_cardio_pct:.1f}%")
+            if _pneumo_pct >= 40.0:
+                _trig_ms.append(f"Pneumotoraks: {_pneumo_pct:.1f}%")
+                _trig_en.append(f"Pneumothorax: {_pneumo_pct:.1f}%")
+            if _hyper_pct >= 20.0:
+                _trig_ms.append(f"Hiperinflasi: {_hyper_pct:.1f}%")
+                _trig_en.append(f"Hyperinflation: {_hyper_pct:.1f}%")
+            if _wo_detected_rep:
+                _wo_side_t = str(_sv2.get("unilateral_whiteout_side") or "Hemithorax")
+                _wo_pct_t = float(_sv2.get("unilateral_whiteout_pct") or 0.0)
+                _trig_ms.append(f"Kelegapan Penuh Hemitoraks ({_wo_side_t}: {_wo_pct_t:.1f}%)")
+                _trig_en.append(f"Massive Hemithorax White-Out ({_wo_side_t}: {_wo_pct_t:.1f}%)")
+            if not _trig_ms:
+                _trig_ms.append(f"Semakan Keselamatan [{_rule_tag_str}]")
+                _trig_en.append(f"Safety Rule Review [{_rule_tag_str}]")
+            desc_ms = (
+                f"Skor PTB aktif rendah ({_tb_cal_pct:.1f}%), namun jaring keselamatan klinikal [{_rule_tag_str}] mengesan petunjuk yang memerlukan tindakan "
+                f"({', '.join(_trig_ms)}). Semak Peta Perhatian Ruang RAD-DINO dan jalankan penilaian segera Pegawai Perubatan (MO)."
+            )
+            desc_en = (
+                f"Active PTB probability is low ({_tb_cal_pct:.1f}%), however clinical safety net [{_rule_tag_str}] flagged significant features "
+                f"({', '.join(_trig_en)}). Inspect the RAD-DINO Spatial Attention map and perform prompt Medical Officer (MO) clinical correlation."
+            )
+            findings_li = _build_dynamic_findings(is_high=False)
+            imp_ms = (
+                f"Amaran keselamatan klinikal [{_rule_tag_str}] diaktifkan walaupun skor PTB terkalibrasi rendah ({_tb_cal_pct:.1f}%).<br>"
+                "Semakan terus radiograf asal dan Peta Perhatian Ruang RAD-DINO oleh MO adalah wajib sebelum menamatkan kes."
+            )
+            imp_en = (
+                f"Clinical safety alert [{_rule_tag_str}] triggered despite low calibrated PTB score ({_tb_cal_pct:.1f}%).<br>"
+                "Direct Medical Officer review of the native radiograph and RAD-DINO Spatial Attention map is mandatory prior to clinical sign-off."
+            )
+            if _wo_detected_rep or _ptx_defer_spiro:
+                cad_ms = (
+                    '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Semakan Keselamatan MO Segera (Wajib):</strong> Teliti radiograf asal bagi menolak efusi pleura masif, kolaps penuh paru-paru, atau pneumotoraks. Susun penilaian klinikal dan ultrasound dada mengikut keperluan.</p>'
+                    '<p style="margin: 0; color: #b91c1c;"><strong>Amaran Keselamatan:</strong> <strong>TANGGUHKAN ujian Spirometri</strong> dan elakkan kelewatan susulan rutin sehingga punca hemitoraks akut disingkirkan.</p>'
+                )
+                cad_en = (
+                    '<p style="margin: 0 0 6px; color: #c0392b;"><strong>Urgent Mandatory MO Review:</strong> Inspect the native CXR urgently to exclude massive pleural effusion, total lung collapse, or pneumothorax; consider immediate thoracic ultrasound.</p>'
+                    '<p style="margin: 0; color: #b91c1c;"><strong>Contraindication Guard:</strong> <strong>DEFER Spirometry</strong> and do NOT schedule routine delayed interval CXR until acute hemithorax pathology is excluded.</p>'
+                )
+            else:
+                followup_target_ms = "rujukan Pakar Pediatrik / pengimejan sesuai umur" if is_pediatric else "imbasan Low-Dose CT (LDCT), ekokardiografi/ECG (jika kardiomegali), Spirometri (Tier 1), atau ulangan X-Ray Dada"
+                followup_target_en = "paediatric specialist review / age-appropriate imaging" if is_pediatric else "Low-Dose CT (LDCT), ECG/echocardiography (if cardiomegaly), Tier 1 Spirometry, or interval follow-up CXR"
+                cad_ms = (
+                    '<p style="margin: 0 0 6px; color: #d35400;"><strong>Semakan Keselamatan MO (Wajib):</strong> Teliti imej X-Ray asal serta Peta Perhatian Ruang RAD-DINO dan padankan dengan sejarah penyakit terdahulu atau faktor risiko (batuk <span class="math-op">&gt;=</span> 2 minggu).</p>'
+                    f'<p style="margin: 0; color: #d35400;"><strong>Pertimbangan LHI:</strong> Pertimbangkan {followup_target_ms} dan ujian mikrobiologi (AFB / GeneXpert) jika terdapat gejala klinikal aktif.</p>'
+                )
+                cad_en = (
+                    '<p style="margin: 0 0 6px; color: #d35400;"><strong>Mandatory MO Review:</strong> Inspect the native CXR and RAD-DINO Spatial Attention focus, and correlate with prior history and symptoms (cough <span class="math-op">&gt;=</span> 2 weeks).</p>'
+                    f'<p style="margin: 0; color: #d35400;"><strong>LHI Management:</strong> Consider {followup_target_en}, and microbiological exclusion (AFB / GeneXpert) if clinically warranted.</p>'
+                )
+            nota_ms = f"Jaring keselamatan klinikal [{_rule_tag_str}] diaktifkan (CTR: {ctr_inline_ms}); penilaian MO wajib sebelum menamatkan kes."
+            nota_en = f"Clinical safety net [{_rule_tag_str}] triggered (CTR: {ctr_inline_en}); direct Medical Officer review mandatory prior to sign-off."
+        else:
+            desc_ms = (
+                f"Tiada tanda Tibi Paru-paru aktif (PTB: {_tb_cal_pct:.1f}% < {_active_tb_thr_rep:.1f}%) atau keabnormalan toraks ketara dikesan oleh {model_version_esc}. "
+                + ("Semakan Pegawai Perubatan (MO) tetap diperlukan bagi menilai jantung, mediastinum, ruang pleura dan tulang dada." if _is_raddino_ctr_na else f"Anggaran saiz jantung (CTR) ialah {ctr_display_ms}. Semakan MO tetap diperlukan.")
+            )
+            desc_en = (
+                f"No active Pulmonary TB signal (PTB: {_tb_cal_pct:.1f}% < {_active_tb_thr_rep:.1f}%) or major thoracic abnormality detected by {model_version_esc}. "
+                + "Formal Medical Officer review of the cardiac silhouette, mediastinum, pleura, and bony thorax remains mandatory."
+            )
+            low_bullets = [
+                f"                    <li>{_bi('<strong>Skop Paru-paru &amp; Pleura (AI):</strong> Tiada tanda jelas konsolidasi, tompokan infiltrat PTB aktif, pneumotoraks atau cecair pleura ketara dikesan dalam kelas terkalibrasi AI.', '<strong>Lung Fields &amp; Pleura (AI Scope):</strong> No focal airspace consolidation, active PTB infiltrate, significant pleural effusion, or pneumothorax detected across calibrated AI classes.')}</li>",
+                _ctr_finding_li(),
+                f"                    <li>{_bi(f'<strong>Had Saringan AI ({model_version_esc}):</strong> Semakan Pegawai Perubatan tetap diperlukan bagi siluet jantung/mediastinum, pneumotoraks kecil, kelas yang dikecualikan, dan struktur tulang dada.', f'<strong>AI Diagnostic Scope ({model_version_esc}):</strong> Clinician inspection remains mandatory for cardiac/mediastinal contours, subtle apical pneumothoraces, withheld classes, and the bony thorax.')}</li>",
+                f"                    <li>{_bi('<strong>Penting:</strong> Keputusan saringan AI ini tidak menggantikan pembacaan penuh X-Ray oleh Pegawai Perubatan (MO), terutamanya jika pesakit bergejala atau kualiti imej kurang memuaskan.', '<strong>Governance Note:</strong> This screening summary does not replace full radiographic interpretation by a Medical Officer, especially if cardiopulmonary symptoms persist or image quality is suboptimal.')}</li>",
+            ]
+            findings_li = "\n".join(low_bullets)
+            imp_ms = (
+                f"Risiko saringan AI rendah bagi PTB aktif ({_tb_cal_pct:.1f}%) &mdash; tiada tanda jangkitan <em>Tibi Paru-paru Aktif</em> dikesan dalam skop AI "
+                f"(CTR: <strong>{ctr_inline_ms}</strong>; penilaian visual MO ke atas jantung, pleura dan tulang dada tetap diperlukan)."
+            )
+            imp_en = (
+                f"Low AI probability for active PTB ({_tb_cal_pct:.1f}%) &mdash; no radiological signs of active <em>Pulmonary Tuberculosis</em> detected within AI scope "
+                f"(CTR: <strong>{ctr_inline_en}</strong>; visual clinician review of the cardiac silhouette, pleura, and ribs remains mandatory)."
+            )
+            if has_qa_suboptimal or has_high_risk_profile:
+                lhi_opt_ms = "Spirometri" if is_pediatric else "Spirometri / LDCT"
+                lhi_opt_en = "Spirometry" if is_pediatric else "Spirometry / LDCT"
+                cad_ms = f'<p style="margin: 0;">Kualiti imej terjejas oleh artifak atau pesakit mempunyai faktor risiko klinikal &mdash; penilaian penuh Pegawai Perubatan (MO), ulangan CXR bebas artifak, dan/atau pertimbangan ujian lanjutan LHI ({lhi_opt_ms}) disyorkan mengikut gejala klinikal.</p>'
+                cad_en = f'<p style="margin: 0;">Image quality is affected by external artifacts or the patient carries clinical risk factors &mdash; comprehensive Medical Officer (MO) assessment, artifact-free repeat CXR, and/or LHI diagnostic evaluation ({lhi_opt_en}) are advised per clinical symptoms.</p>'
+            else:
+                cad_ms = (
+                    '<p style="margin: 0 0 6px;">Teruskan pemantauan mengikut protokol saringan kesihatan rutin KKM.</p>'
+                    '<p style="margin: 0;">Tiada susulan X-Ray segera diperlukan melainkan pesakit mempunyai gejala berterusan (seperti batuk <span class="math-op">&gt;=</span> 2 minggu).</p>'
+                )
+                cad_en = (
+                    '<p style="margin: 0 0 6px;">Continue routine primary care surveillance in accordance with MOH screening protocols.</p>'
+                    '<p style="margin: 0;">No urgent repeat chest radiograph is indicated unless persistent respiratory symptoms (e.g., cough <span class="math-op">&gt;=</span> 2 weeks) are present.</p>'
+                )
+            nota_ms = f"Tiada tanda Tibi Paru-paru aktif dalam skop AI (CTR: {ctr_inline_ms}); semakan rasmi oleh Pegawai Perubatan tetap diperlukan."
+            nota_en = f"No active PTB parenchymal signs within AI screening scope (CTR: {ctr_inline_en}); formal clinician review remains mandatory."
+    elif score > 70:
         if is_effusion_dominant:
             klas_ms = "ABNORMALITY DETECTED — DISYAKI EFUSI PLEURA / KONSOLIDASI KETARA (RISIKO TINGGI)"
             klas_en = "SIGNIFICANT PLEURAL EFFUSION / BASAL CONSOLIDATION (HIGH RISK)"
@@ -2096,12 +3101,6 @@ def generate_tb_report(
             f"(CTR: {ctr_inline_en}); formal clinician review of the mediastinum, pleura, and bony thorax remains mandatory."
         )
 
-    if _is_v2_6_rep:
-        _hl_res = resolve_v2_6_headline(_sv2, _ds_init, _rule_eval, score)
-        klas_ms = _hl_res["headline_ms"]
-        klas_en = _hl_res["headline_en"]
-        color = _hl_res["color"]
-
     klasifikasi = _bi(klas_ms, klas_en)
     desc = _bi(desc_ms, desc_en)
     impression_p = f'<div class="i18n-ms">{imp_ms}</div><div class="i18n-en">{imp_en}</div>'
@@ -2109,7 +3108,7 @@ def generate_tb_report(
     nota_rujukan_p = f'<p style="margin: 0;">{_bi(nota_ms, nota_en)}</p>'
 
     val_ms, val_en = _tr_validation(validation_result)
-    validation_status_html = _bi(val_ms, val_en)
+    validation_status_html = _bi(_html.escape(val_ms), _html.escape(val_en))
 
     if (quality_warning and quality_warning.strip()) or (quality_warning_en and quality_warning_en.strip()):
         qw_ms = _html.escape((quality_warning or quality_warning_en).strip())
@@ -2141,8 +3140,8 @@ def generate_tb_report(
             f'{_ico} <strong>[{_rid}] {_b_title}:</strong> {_b_text}</div>'
         )
     if (safety_warning and safety_warning.strip()) or (safety_warning_en and safety_warning_en.strip()):
-        _sw_ms_raw = (safety_warning or safety_warning_en).strip()
-        _sw_en_raw = (safety_warning_en or safety_warning).strip()
+        _sw_ms_raw = re.sub(r"^\s*\[FS-1\]\s*", "", (safety_warning or safety_warning_en).strip(), flags=re.IGNORECASE)
+        _sw_en_raw = re.sub(r"^\s*\[FS-1\]\s*", "", (safety_warning_en or safety_warning).strip(), flags=re.IGNORECASE)
         if not any(_sw_ms_raw in _b["text_ms"] or _b["text_ms"] in _sw_ms_raw for _b in _safety_banners):
             sw_ms = _html.escape(_sw_ms_raw)
             sw_en = _html.escape(_sw_en_raw)
@@ -2164,6 +3163,9 @@ def generate_tb_report(
     logo_spectra_src = _get_logo_src("logo-spectra.png", LOGO_URL_SPECTRA)
 
     # ─── Blok imej X-Ray (dengan suis 3-Mod: Saringan AI / Asal / Bersebelahan) ─
+    clean_b64 = ""
+    cad_cap_ms = "Paparan Saringan AI: Kedua-dua belah paru-paru kelihatan bersih tanpa tanda jangkitan aktif."
+    cad_cap_en = "AI CAD View: Both lung fields show no focal active parenchymal lesion within AI screening scope."
     if xray_image_b64 and xray_image_b64.strip():
         clean_b64 = xray_image_b64.strip()
         if not clean_b64.startswith("data:"):
@@ -2175,7 +3177,7 @@ def generate_tb_report(
             if not clean_orig.startswith("data:"):
                 clean_orig = f"data:image/png;base64,{clean_orig}"
 
-        if score > 30 or non_tb_safety_net or has_safety_warning:
+        if (_is_v2_6_rep and _v26_tier <= 4) or score > 30 or non_tb_safety_net or has_safety_warning:
             cad_cap_ms = "Saringan AI (CAD): Kawasan berwarna (peta haba) &amp; kotak penanda menunjukkan bahagian paru-paru yang mencurigakan."
             cad_cap_en = "AI CAD Overlay: Spatial saliency heatmap &amp; ROI brackets highlight areas of suspected parenchymal or pleural abnormality."
         elif cardiomegaly_flag:
@@ -2190,6 +3192,17 @@ def generate_tb_report(
         else:
             cad_cap_ms = "Paparan Saringan AI: Kedua-dua belah paru-paru kelihatan bersih tanpa tanda jangkitan aktif."
             cad_cap_en = "AI CAD View: Both lung fields show no focal active parenchymal lesion within AI screening scope."
+
+        _split_cap_ms = (
+            "Paparan Bersebelahan: Membandingkan imej X-Ray asal secara terus dengan peta perhatian ruang RAD-DINO (CAD)."
+            if _is_v2_6_rep
+            else "Paparan Bersebelahan: Membandingkan imej X-Ray asal secara terus dengan peta haba &amp; kontur AI (CAD)."
+        )
+        _split_cap_en = (
+            "Side-by-Side View: Synchronised comparison of the native CXR against the RAD-DINO Spatial Attention overlay."
+            if _is_v2_6_rep
+            else "Side-by-Side View: Synchronised comparison of the native CXR against the AI CAD saliency and U-Net contours."
+        )
 
         if clean_orig:
             xray_block = f"""
@@ -2215,7 +3228,7 @@ def generate_tb_report(
                 <div class="xray-caption">
                     <span id="cxr-cap-cad">{_bi(cad_cap_ms, cad_cap_en)}</span>
                     <span id="cxr-cap-orig" style="display:none;">{_bi("Imej X-Ray Asal &mdash; Paparan radiograf dada tanpa penanda AI.", "Native Radiograph &mdash; Unannotated chest X-ray without AI overlays.")}</span>
-                    <span id="cxr-cap-split" style="display:none;">{_bi("Paparan Bersebelahan: Membandingkan imej X-Ray asal secara terus dengan peta haba &amp; kontur AI (CAD).", "Side-by-Side View: Synchronised comparison of the native CXR against the AI CAD saliency and U-Net contours.")}</span>
+                    <span id="cxr-cap-split" style="display:none;">{_bi(_split_cap_ms, _split_cap_en)}</span>
                 </div>
             </div>
             <script>
@@ -2309,19 +3322,19 @@ def generate_tb_report(
     <div class="lhi-profile-bar">
         <div class="lhi-profile-item">
             <strong>{_bi("LOKASI SARINGAN LHI", "LHI CARE SETTING")}</strong>
-            <span>{_bi(lhi_set_ms, lhi_set_en)}</span>
+            <span>{_bi(_html.escape(lhi_set_ms), _html.escape(lhi_set_en))}</span>
         </div>
         <div class="lhi-profile-item">
             <strong>{_bi("STATUS UJIAN SPIROMETRI", "BASELINE SPIROMETRY (TIER 1)")}</strong>
-            <span>{_bi(spiro_ms, spiro_en)}</span>
+            <span>{_bi(_html.escape(spiro_ms), _html.escape(spiro_en))}</span>
         </div>
         <div class="lhi-profile-item">
             <strong>{_bi("FAKTOR RISIKO PESAKIT", "SHARED RISK EXPOSURES")}</strong>
-            <span>{_bi(rf_str_ms, rf_str_en)}</span>
+            <span>{_bi(_html.escape(rf_str_ms), _html.escape(rf_str_en))}</span>
         </div>
         <div class="lhi-profile-item">
             <strong>{_bi("GEJALA KLINIKAL", "PRESENTING SYMPTOMS")}</strong>
-            <span>{_bi(_html_math(sym_str_ms), _html_math(sym_str_en))}</span>
+            <span>{_bi(_html_math(_html.escape(sym_str_ms)), _html_math(_html.escape(sym_str_en)))}</span>
         </div>
     </div>"""
     else:
@@ -2332,13 +3345,13 @@ def generate_tb_report(
     _age_n = age_years
     _high_risk_cancer = bool((_age_n is not None and _age_n >= 45.0) or (_has_smoke_occ and not is_pediatric))
 
-    ldct_flag = (not is_pediatric) and (
+    ldct_flag = (not is_pediatric) and (not _ptx_defer_spiro) and (
         (nodules_num >= 22.0 and (_age_n is None or _age_n >= 40.0 or _has_smoke_occ))
         or nodules_num >= 28.0
         or _mass_pct >= 20.0
-        or (score > 50 and _high_risk_cancer)
+        or (((_tb_cal_pct > 50.0) if _is_v2_6_rep else (score > 50)) and _high_risk_cancer)
     )
-    spiro_flag = (not is_young_child) and (
+    spiro_flag = (not is_young_child) and (not _ptx_defer_spiro) and (
         (not is_pediatric and ("belum" in (spirometry_status or "").lower() or "not performed" in (spirometry_status or "").lower()))
         or "obstruk" in (spirometry_status or "").lower()
         or fibrosis_num >= 35.0
@@ -2348,19 +3361,34 @@ def generate_tb_report(
 
     if is_pediatric:
         lhi_stage1_ms = (
-            f"<strong>Lokasi Saringan (Pediatrik):</strong> {lhi_set_ms}.<br>"
+            f"<strong>Lokasi Saringan (Pediatrik):</strong> {_html.escape(lhi_set_ms)}.<br>"
             "• Saringan <strong>X-Ray Dada AI Pediatrik</strong>, semakan kadar pernafasan/SpO2 &amp; sejarah kontak isi rumah.<br>"
             "• Pastikan pesakit jauh daripada <strong>asap rokok sekunder</strong> serta pencemaran udara dalaman.<br>"
             "• Semak status <strong>Imunisasi Kebangsaan Kanak-kanak (NIP)</strong> (BCG, Pneumococcal &amp; Influenza)."
         )
         lhi_stage1_en = (
-            f"<strong>Care Setting (Paediatric):</strong> {lhi_set_en}.<br>"
+            f"<strong>Care Setting (Paediatric):</strong> {_html.escape(lhi_set_en)}.<br>"
             "• Integrated <strong>Paediatric AI-Assisted CXR</strong>, respiratory rate/SpO2 check &amp; household TB contact tracing.<br>"
             "• Protect against <strong>secondhand smoke</strong> and indoor air pollution.<br>"
             "• Verify <strong>National Childhood Immunisation Schedule (NIP)</strong> status (BCG, Pneumococcal &amp; Influenza)."
         )
 
-        if score > 70:
+        if _ptx_defer_spiro or (_is_v2_6_rep and _v26_tier == 1):
+            lhi_stage2_ms = (
+                "• <strong>Tindakan Kecemasan Pediatrik:</strong> Penilaian segera Pegawai Perubatan / Pakar Pediatrik (ABCDE, SpO2, garisan pleura) — <strong>TANGGUHKAN Spirometri</strong>.<br>"
+                "• Rekodkan episod kecemasan dalam <strong>National Lung Health Registry</strong>; jalankan ujian pengesahan TB hanya selepas pesakit stabil."
+            )
+            lhi_stage2_en = (
+                "• <strong>Paediatric Emergency Stabilisation:</strong> Immediate bedside MO / Paediatric evaluation (ABCDE, SpO2, pleural line) — <strong>DEFER Spirometry</strong>.<br>"
+                "• Log episode in the <strong>National Lung Health Registry</strong>; defer elective TB/airway workup until acute pleural status is stabilised."
+            )
+            lhi_stage3_ms = (
+                "• <strong>Rujukan Kecemasan / Pakar Pediatrik Segera:</strong> Dekompresi / tiub dada mengikut indikasi klinikal; jangan lepaskan kes sebagai susulan rutin."
+            )
+            lhi_stage3_en = (
+                "• <strong>Immediate Paediatric Emergency Escalation:</strong> Pleural decompression / intercostal drainage as clinically indicated; do NOT delay as routine outpatient follow-up."
+            )
+        elif (_is_v2_6_rep and _v26_tier == 2) or ((not _is_v2_6_rep) and score > 70):
             lhi_stage2_ms = (
                 "• <strong>Ujian Pengesahan Pediatrik:</strong> Rujuk untuk <strong>GeneXpert MTB/RIF</strong>, kultur/kahak teraruh atau aspirasi gastrik bagi kanak-kanak kecil.<br>"
                 "• <strong>Saringan Kontak Rapat:</strong> Laksanakan ujian <strong>IGRA / Mantoux (TST)</strong> terhadap ahli keluarga &amp; daftar dalam <strong>National Lung Health Registry</strong>."
@@ -2377,7 +3405,7 @@ def generate_tb_report(
                 "• <strong>Paediatric Specialist Referral:</strong> Initiate age-appropriate anti-TB therapy (DOT/VOT) or pneumonia management per MOH Paediatric CPG.<br>"
                 "• <strong>Clinical Follow-up:</strong> Monitor growth, hydration, and assess <strong>OTA &amp; PFET</strong> support eligibility."
             )
-        elif score > 30 or non_tb_safety_net or has_safety_warning or cardiomegaly_flag:
+        elif (_is_v2_6_rep and _v26_tier in (3, 4)) or ((not _is_v2_6_rep) and (score > 30 or non_tb_safety_net or has_safety_warning or cardiomegaly_flag)):
             lhi_stage2_ms = (
                 "• <strong>Ujian Mikrobiologi &amp; TB Laten:</strong> Pertimbangkan <strong>GeneXpert MTB/RIF</strong> / aspirasi gastrik / <strong>IGRA atau Mantoux (TST)</strong> mengikut umur.<br>"
                 + ("• <strong>Penilaian Saluran Udara:</strong> Pertimbangkan ujian Spirometri pediatrik hanya jika gejala asma berulang." if not is_young_child else "• Rekodkan episod saringan ke dalam <strong>National Lung Health Registry</strong>.")
@@ -2427,66 +3455,101 @@ def generate_tb_report(
                 "• Continue routine paediatric health surveillance and childhood immunisations at primary care clinics."
             )
     else:
+        _spiro_stage1_ms = (
+            " &amp; ujian <strong>Spirometri (Tier 1) DITANGGUHKAN sehingga kecemasan/pneumotoraks disingkirkan</strong>"
+            if _ptx_defer_spiro
+            else " &amp; ujian fungsi paru-paru <strong>Spirometri (Tier 1)</strong>"
+        )
+        _spiro_stage1_en = (
+            " (<strong>DEFER Tier 1 Spirometry</strong> until pneumothorax/acute emergency is excluded)"
+            if _ptx_defer_spiro
+            else " &amp; baseline <strong>Tier 1 Spirometry</strong> screening"
+        )
         lhi_stage1_ms = (
-            f"<strong>Lokasi Saringan:</strong> {lhi_set_ms}.<br>"
-            "• Saringan <strong>X-Ray Dada AI</strong> &amp; ujian fungsi paru-paru <strong>Spirometri (Tier 1)</strong>.<br>"
+            f"<strong>Lokasi Saringan:</strong> {_html.escape(lhi_set_ms)}.<br>"
+            f"• Saringan <strong>X-Ray Dada AI</strong>{_spiro_stage1_ms}.<br>"
             "• Khidmat nasihat berhenti merokok (<strong>Akta 852 / mQuit</strong>) &amp; kawalan pendedahan habuk/kimia.<br>"
             "• Vaksinasi kumpulan berisiko (<strong>Influenza, Pneumococcal, RSV</strong> — sasaran liputan 95%)."
         )
         lhi_stage1_en = (
-            f"<strong>Care Setting:</strong> {lhi_set_en}.<br>"
-            "• Integrated <strong>AI-Assisted CXR</strong> &amp; baseline <strong>Tier 1 Spirometry</strong> screening.<br>"
+            f"<strong>Care Setting:</strong> {_html.escape(lhi_set_en)}.<br>"
+            f"• Integrated <strong>AI-Assisted CXR</strong>{_spiro_stage1_en}.<br>"
             "• Tobacco/vape cessation intervention (<strong>Act 852 / mQuit</strong>) &amp; occupational/environmental exposure mitigation.<br>"
             "• High-risk adult immunisation (<strong>Influenza, Pneumococcal, RSV</strong> — 95% coverage target)."
         )
 
-        if score > 70:
+        if _is_v2_6_rep and (_v26_tier == 1 or _ptx_defer_spiro):
+            _sec_tb_ms = " Pertimbangkan Sputum AFB x3 / GeneXpert MTB/RIF atau ultrasound pleura hanya selepas kestabilan respiratori dicapai." if (_tb_flag_rep or eff_score >= 35.0) else ""
+            _sec_tb_en = " Pursue Sputum AFB x3 / GeneXpert MTB/RIF or pleural ultrasound once acute cardiorespiratory stability is secured." if (_tb_flag_rep or eff_score >= 35.0) else ""
+            lhi_stage2_ms = (
+                "• <strong>Penilaian Kecemasan Segera:</strong> Penilaian katil MO/Kecemasan (ABCDE, SpO2, garisan pleura, ultrasound toraks jika efusi masif).<br>"
+                "• <strong>Kontraindikasi Spirometri:</strong> <strong>TANGGUHKAN ujian Spirometri</strong> sehingga pneumotoraks / kolaps akut disingkirkan sepenuhnya.<br>"
+                "• Rekodkan episod kes dalam <strong>National Lung Health Registry</strong>."
+            )
+            lhi_stage2_en = (
+                "• <strong>Immediate Emergency Triage:</strong> Bedside MO/ED assessment (ABCDE, SpO2, visceral pleural margin, thoracic ultrasound if massive opacification).<br>"
+                "• <strong>Spirometry Contraindication:</strong> <strong>DEFER Spirometry</strong> strictly until pneumothorax or acute hemithorax instability is excluded.<br>"
+                "• Log episode in the <strong>National Lung Health Registry</strong>."
+            )
+            lhi_stage3_ms = (
+                "• <strong>Tindakan Pleura / Kecemasan Segera (BTS 2023):</strong> Dekompresi / tiub dada interkostal mengikut indikasi klinikal; jangan tangguhkan kes sebagai susulan pesakit luar biasa."
+                + _sec_tb_ms
+            )
+            lhi_stage3_en = (
+                "• <strong>Immediate Pleural / Emergency Management (BTS 2023):</strong> Emergency decompression or intercostal chest drain as clinically indicated; do NOT defer to routine outpatient interval follow-up."
+                + _sec_tb_en
+            )
+        elif (_is_v2_6_rep and _v26_tier == 2) or ((not _is_v2_6_rep) and score > 70 and not is_effusion_dominant):
             lhi_stage2_ms = (
                 "• <strong>Ujian Pengesahan (Tier 3):</strong> Hantar sampel segera untuk <strong>GeneXpert MTB/RIF</strong> / <strong>TB-LAMP</strong> serta <strong>Sputum AFB x3</strong>.<br>"
-                "• <strong>Fungsi Paru-paru (Tier 1):</strong> Jalankan <strong>Spirometri</strong> selepas pesakit stabil / tidak lagi berjangkit.<br>"
+                "• <strong>Fungsi Paru-paru (Tier 1):</strong> Jalankan <strong>Spirometri</strong> hanya selepas pesakit stabil dan tidak lagi berjangkit.<br>"
                 "• Daftar kes dalam <strong>National Lung Health Registry</strong> &amp; laksanakan <em>saringan kontak rapat</em>."
             )
             lhi_stage2_en = (
                 "• <strong>Tier 3 Rapid Molecular:</strong> Urgent <strong>GeneXpert MTB/RIF</strong> or <strong>TB-LAMP</strong> plus <strong>Sputum AFB smear ×3</strong>.<br>"
-                "• <strong>Tier 1 Functional:</strong> Perform baseline <strong>Spirometry</strong> once non-infectious to screen for comorbid COPD/Asthma.<br>"
+                "• <strong>Tier 1 Functional:</strong> Perform baseline <strong>Spirometry</strong> only once non-infectious to screen for comorbid COPD/Asthma.<br>"
                 "• Notify via the <strong>National Lung Health Registry</strong> &amp; initiate close-contact <em>IGRA / Mantoux</em> tracing."
             )
             lhi_stage3_ms = (
-                "• <strong>Rawatan TB &amp; Pemantauan:</strong> Mulakan rawatan anti-TB (<strong>DOT atau VOT</strong> — Video Observed Therapy) mengikut CPG KKM.<br>"
-                "• <strong>Imbasan Lanjutan (Tier 2):</strong> Pertimbangkan <strong>Low-Dose CT (LDCT)</strong> jika terdapat nodul/ketulan bagi pengesanan awal kanser paru-paru.<br>"
-                "• <strong>Sokongan Akses Rawatan:</strong> Semak kelayakan program <strong>OTA &amp; PFET</strong> serta pemulihan pernafasan jika perlu."
+                "• <strong>Rawatan TB &amp; Pemantauan:</strong> Sahkan secara klinikal/mikrobiologi dan mulakan rawatan anti-TB (<strong>DOT atau VOT</strong>) mengikut CPG KKM.<br>"
+                "• <strong>Imbasan Lanjutan (Tier 2):</strong> Pertimbangkan <strong>Low-Dose CT (LDCT)</strong> jika terdapat nodul/ketulan untuk pengesanan awal kanser paru-paru.<br>"
+                "• <strong>Sokongan Akses Rawatan:</strong> Semak kelayakan program <strong>OTA &amp; PFET</strong> serta pemulihan pernafasan."
             )
             lhi_stage3_en = (
-                "• <strong>Anti-TB Therapy:</strong> Initiate guideline-directed treatment under <strong>Newer/Shorter DOT or VOT</strong> supervision.<br>"
+                "• <strong>Anti-TB Therapy:</strong> Confirm clinically/microbiologically and initiate guideline-directed treatment under <strong>DOT or VOT</strong> supervision.<br>"
                 "• <strong>Tier 2 Advanced Imaging:</strong> Evaluate for <strong>Low-Dose CT (LDCT) / CECT Thorax</strong> if nodular/mass lesions coexist (Stage 1–2 downstaging).<br>"
                 "• <strong>Care Access:</strong> Assess <strong>On-Time Access (OTA) &amp; PFET</strong> eligibility and refer for <em>Pulmonary Rehabilitation</em>."
             )
-        elif score > 30 or non_tb_safety_net or has_safety_warning:
+        elif (_is_v2_6_rep and _v26_tier in (3, 4)) or score > 30 or non_tb_safety_net or has_safety_warning:
+            _cardio_s2_ms = "• <strong>Penilaian Kardiovaskular:</strong> Jalankan ujian <strong>ECG 12-saluran</strong> &amp; semak tekanan darah berserta isyarat kardiomegali.<br>" if _is_raddino_ctr_na else "• <strong>Penilaian Kardiovaskular:</strong> Jalankan ujian <strong>ECG 12-saluran</strong> &amp; semak tekanan darah berserta kardiomegali (CTR).<br>"
+            _cardio_s2_en = "• <strong>Cardiovascular Assessment:</strong> Obtain a <strong>12-lead ECG</strong> &amp; blood pressure check for cardiomegaly.<br>" if _is_raddino_ctr_na else "• <strong>Cardiovascular Assessment:</strong> Obtain a <strong>12-lead ECG</strong> &amp; blood pressure check given elevated CTR.<br>"
             lhi_stage2_ms = (
-                "• <strong>Ujian Pengesahan &amp; Mikrobiologi:</strong> Pertimbangkan <strong>GeneXpert MTB/RIF, TB-LAMP</strong>, dan <strong>Sputum AFB x3</strong> (atau <strong>IGRA</strong> untuk LTBI).<br>"
+                "• <strong>Ujian Pengesahan &amp; Mikrobiologi:</strong> Pertimbangkan <strong>GeneXpert MTB/RIF, TB-LAMP</strong>, dan <strong>Sputum AFB x3</strong> jika bergejala TB / efusi pleura.<br>"
                 + (
-                    "• <strong>Penilaian Kardiovaskular:</strong> Jalankan ujian <strong>ECG 12-saluran</strong> &amp; semak tekanan darah berserta kardiomegali (CTR).<br>"
+                    _cardio_s2_ms
                     if cardiomegaly_flag
-                    else f"• <strong>Fungsi Paru-paru (Tier 1):</strong> {'<strong>Ujian Spirometri / FeNO disyorkan</strong> bagi menilai COPD atau Asma.' if spiro_flag else 'Teruskan pemantauan Spirometri berkala.'}<br>"
+                    else f"• <strong>Fungsi Paru-paru (Tier 1):</strong> {'<strong>Ujian Spirometri / FeNO disyorkan</strong> bagi menilai COPD atau Asma.' if spiro_flag else ('<strong>Spirometri ditangguhkan</strong> sehingga kecemasan/pneumotoraks disingkirkan.' if _ptx_defer_spiro else 'Teruskan pemantauan Spirometri berkala.')}<br>"
                 )
                 + "• Rekodkan keputusan saringan dalam <strong>National Lung Health Registry</strong>."
             )
             lhi_stage2_en = (
-                "• <strong>Tier 3 Molecular &amp; Sputum Workup:</strong> Consider <strong>GeneXpert MTB/RIF, TB-LAMP</strong>, and <strong>Sputum AFB ×3</strong> (or <strong>IGRA</strong> for LTBI).<br>"
+                "• <strong>Tier 3 Molecular &amp; Sputum Workup:</strong> Consider <strong>GeneXpert MTB/RIF, TB-LAMP</strong>, and <strong>Sputum AFB ×3</strong> if TB symptoms or pleurisy are suspected.<br>"
                 + (
-                    "• <strong>Cardiovascular Assessment:</strong> Obtain a <strong>12-lead ECG</strong> &amp; blood pressure check given elevated CTR.<br>"
+                    _cardio_s2_en
                     if cardiomegaly_flag
-                    else f"• <strong>Tier 1 Functional:</strong> {'<strong>Spirometry / FeNO indicated</strong> to exclude obstructive airway disease.' if spiro_flag else 'Maintain routine spirometric surveillance.'}<br>"
+                    else f"• <strong>Tier 1 Functional:</strong> {'<strong>Spirometry / FeNO indicated</strong> to exclude obstructive airway disease.' if spiro_flag else ('<strong>DEFER Spirometry</strong> until pneumothorax/acute chest pathology is excluded.' if _ptx_defer_spiro else 'Maintain routine spirometric surveillance.')}<br>"
                 )
                 + "• Record screening episode in the <strong>National Lung Health Registry</strong>."
             )
+            _eff_s3_ms = "<strong>Penilaian Pleura / Ultrasound Dada:</strong> Pertimbangkan ultrasound toraks / thoracentesis diagnostik &amp; pengesahan punca efusi oleh MO." if is_effusion_dominant else "Ulang X-Ray Dada dalam tempoh 2–4 minggu jika gejala masih ada."
+            _eff_s3_en = "<strong>Pleural / Ultrasound Workup:</strong> Consider thoracic ultrasound / diagnostic thoracentesis &amp; clinical differentiation prior to therapy." if is_effusion_dominant else "Schedule interval follow-up CXR in 2–4 weeks if clinically indicated."
             lhi_stage3_ms = (
-                f"• <strong>Imbasan Lanjutan (Tier 2):</strong> {'<strong>Pertimbangkan rujukan Low-Dose CT (LDCT)</strong> bagi menilai nodul/ketulan/mediastinum/fibrosis ketara.' if ldct_flag else ('<strong>Penilaian Kardiovaskular:</strong> Pertimbangkan Ekokardiografi &amp; rujukan klinik jika kegagalan jantung disyaki.' if cardiomegaly_flag else 'Ulang X-Ray Dada dalam tempoh 2–4 minggu jika gejala masih ada.')}<br>"
-                "• <strong>Rawatan Bersepadu:</strong> Semakan klinikal penuh Pegawai Perubatan (MO); pastikan kawalan COPD/Asma atau keadaan kardiorespiratori mengikut CPG KKM."
+                f"• <strong>Imbasan / Tindakan Lanjutan (Tier 2):</strong> {'<strong>Pertimbangkan rujukan Low-Dose CT (LDCT)</strong> bagi menilai nodul/ketulan/mediastinum/fibrosis ketara.' if ldct_flag else ('<strong>Penilaian Kardiovaskular:</strong> Pertimbangkan Ekokardiografi &amp; rujukan klinik jika kegagalan jantung disyaki.' if cardiomegaly_flag else _eff_s3_ms)}<br>"
+                "• <strong>Rawatan Bersepadu:</strong> Semakan klinikal penuh Pegawai Perubatan (MO); pastikan rawatan bukan-TB yang tepat mengikut CPG KKM."
             )
             lhi_stage3_en = (
-                f"• <strong>Tier 2 Imaging:</strong> {'<strong>Consider Low-Dose CT (LDCT)</strong> to characterise persistent nodules, mass, mediastinal, or fibrotic changes.' if ldct_flag else ('<strong>Cardiovascular Follow-Up:</strong> Consider Echocardiography and clinical correlation for cardiomegaly.' if cardiomegaly_flag else 'Schedule interval follow-up CXR in 2–4 weeks if clinically indicated.')}<br>"
-                "• <strong>Integrated Management:</strong> Direct Medical Officer correlation; optimise cardiorespiratory/inhaler controller therapy &amp; evaluate <strong>OTA / PFET</strong> if indicated."
+                f"• <strong>Tier 2 Imaging / Workup:</strong> {'<strong>Consider Low-Dose CT (LDCT)</strong> to characterise persistent nodules, mass, mediastinal, or fibrotic changes.' if ldct_flag else ('<strong>Cardiovascular Follow-Up:</strong> Consider Echocardiography and clinical correlation for cardiomegaly.' if cardiomegaly_flag else _eff_s3_en)}<br>"
+                "• <strong>Integrated Management:</strong> Direct Medical Officer correlation; manage non-TB pathology per MOH CPG &amp; evaluate <strong>OTA / PFET</strong> if indicated."
             )
         elif cardiomegaly_flag:
             lhi_stage2_ms = (
@@ -2499,12 +3562,14 @@ def generate_tb_report(
                 "• <strong>LTBI Workup:</strong> Consider <strong>IGRA / Mantoux</strong> testing only if the patient is a close TB contact.<br>"
                 "• Log screening metrics into the <strong>National Lung Health Registry (NHSI)</strong>."
             )
+            _c_note_ms = "kardiomegali AI" if _is_raddino_ctr_na else "kardiomegali (CTR &gt;= 0.55)"
+            _c_note_en = "AI cardiomegaly signal" if _is_raddino_ctr_na else "elevated CTR (&gt;= 0.55)"
             lhi_stage3_ms = (
-                "• <strong>Rujukan Kardiovaskular Pegawai Perubatan (MO):</strong> Sahkan kardiomegali (CTR &gt;= 0.55) secara klinikal dan pertimbangkan rujukan <strong>Ekokardiografi</strong> bagi menolak kegagalan jantung.<br>"
+                f"• <strong>Rujukan Kardiovaskular Pegawai Perubatan (MO):</strong> Sahkan {_c_note_ms} secara klinikal dan pertimbangkan rujukan <strong>Ekokardiografi</strong> bagi menolak kegagalan jantung.<br>"
                 "• Pantau faktor risiko kardiorespiratori serta kawalan hipertensi / komorbid mengikut CPG KKM."
             )
             lhi_stage3_en = (
-                "• <strong>Medical Officer Cardiovascular Review:</strong> Correlate elevated CTR (&gt;= 0.55) clinically and consider <strong>Echocardiography</strong> referral to exclude heart failure or structural heart disease.<br>"
+                f"• <strong>Medical Officer Cardiovascular Review:</strong> Correlate {_c_note_en} clinically and consider <strong>Echocardiography</strong> referral to exclude heart failure or structural heart disease.<br>"
                 "• Manage comorbid cardiovascular and respiratory risks per MOH guidelines."
             )
         elif hyper_flag and not has_qa_suboptimal:
@@ -2628,9 +3693,13 @@ def generate_tb_report(
                     _active_labels[_rep_idx] = _h_tuple
 
         _mp_items = []
+        _pdf_mp_rows = []
         for _code, _lbl_ms, _lbl_en in _active_labels:
             if _code in _supported_pct:
-                _v = float(_supported_pct[_code] or 0.0)
+                if _is_v2_6_rep and _code == "TB_INACT_FIBROSIS":
+                    _v = max(float(_supported_pct.get("TB_INACT_FIBROSIS", 0.0) or 0.0), _ild_pct)
+                else:
+                    _v = float(_supported_pct[_code] or 0.0)
                 _mp_cls = "mp-chip--high" if _v >= 45.0 else ("mp-chip--mod" if _v >= 20.0 else "mp-chip--low")
                 _exp_tag = (
                     f' <span class="exp-badge">{_bi("EKSPERIMEN", "EXPERIMENTAL")}</span>'
@@ -2640,6 +3709,7 @@ def generate_tb_report(
                 _mp_items.append(
                     f'<div class="mp-chip {_mp_cls}"><span>{_bi(_lbl_ms, _lbl_en)}{_exp_tag}</span><strong>{_v:.1f}%</strong></div>'
                 )
+                _pdf_mp_rows.append({"code": _code, "lbl_ms": _lbl_ms, "lbl_en": _lbl_en, "val": _v})
         multi_pathology_block = (
             '<div class="mp-section">'
             f'<div class="mp-section__title">{_bi(f"{model_short_tag_esc} &nbsp;|&nbsp; SARINGAN 8 KEADAAN PARU-PARU &amp; DADA (DIKALIBRASI)", f"{model_short_tag_esc} &nbsp;|&nbsp; 8 CALIBRATED THORACIC PATHOLOGY CLASSES")}</div>'
@@ -2648,20 +3718,29 @@ def generate_tb_report(
             '</div>'
         ) if _mp_items else f'<div class="mp-section">{_page1_cdss_box}</div>'
     else:
+        _pdf_mp_rows = []
         multi_pathology_block = f'<div class="mp-section">{_page1_cdss_box}</div>'
 
-    def _fmt(key: str) -> str:
-        val = _ds.get(key)
-        return f"{val:.1f}%" if val is not None else "—"
+    _cal_sbar_lbl_ms = "Skor TB Dikalibrasi (Platt)" if _is_v2_6_rep else "Skor TB Dikalibrasi Platt"
+    _cal_sbar_lbl_en = "Calibrated TB (Platt)" if _is_v2_6_rep else "Platt Calibrated TB"
+    _sbar_banners_ms = (
+        "\n- Amaran Keselamatan: " + " | ".join(f"[{b['rule_id']}] {b['text_ms']}" for b in _safety_banners)
+        if _safety_banners
+        else ""
+    )
+    _sbar_banners_en = (
+        "\n- Safety Alerts: " + " | ".join(f"[{b['rule_id']}] {b['text_en']}" for b in _safety_banners)
+        if _safety_banners
+        else ""
+    )
+    def _plain_sbar_text(s: str) -> str:
+        txt = re.sub(r"<[^>]+>", "", str(s or ""))
+        return _html.unescape(txt).strip()
 
-    cavitation_val    = _fmt("cavitation")
-    consolidation_val = _fmt("consolidation")
-    fibrosis_val      = _fmt("fibrosis")
-    effusion_val      = _fmt("effusion")
-    nodules_val       = _fmt("nodules")
-
-    _cal_sbar_lbl_ms = "Skor TB Dikalibrasi (Suhu)" if _is_v2_6_rep else "Skor TB Dikalibrasi Platt"
-    _cal_sbar_lbl_en = "Calibrated TB (Temp)" if _is_v2_6_rep else "Platt Calibrated TB"
+    _sbar_desc_ms = _plain_sbar_text(desc_ms)
+    _sbar_desc_en = _plain_sbar_text(desc_en)
+    ref_id_esc = _html.escape(ref_id)
+    ref_id_js = json.dumps(str(ref_id))
 
     sbar_plain_ms = (
         f"NOTA RUJUKAN KLINIKAL CXR (FORMAT SBAR KKM) — {ref_id}\n"
@@ -2680,9 +3759,9 @@ def generate_tb_report(
         f"- Anggaran Positif Sebenar TB (PPV TB): {ppv_display} (Prevalens Tempatan {prev_display} @ {bayes_profile_ms})\n"
         f"- Nisbah Saiz Jantung (CTR): {ctr_inline_ms}\n"
         f"- 5 Tanda Utama: Kavitas {cavitation_val}, Konsolidasi {consolidation_val}, Fibrosis {fibrosis_val}, Efusi Pleura {effusion_val}, Nodul {nodules_val}\n"
-        f"- Status Kualiti Imej: {val_ms}\n\n"
+        f"- Status Kualiti Imej: {val_ms}{_sbar_banners_ms}\n\n"
         f"[R] RECOMMENDATION (CPG KKM & LHI WHA78.5):\n"
-        f"{desc_ms}\n"
+        f"{_sbar_desc_ms}\n"
         f"Nota: Laporan sokongan saringan awal sahaja; semakan Pegawai Perubatan (MO) kekal wajib."
     )
     sbar_plain_en = (
@@ -2702,9 +3781,9 @@ def generate_tb_report(
         f"- Bayesian Post-Test TB PPV: {ppv_display} (Prior {prev_display} @ {bayes_profile_en})\n"
         f"- Cardiothoracic Ratio (CTR): {ctr_inline_en}\n"
         f"- 5 Core Indicators: Cavitation {cavitation_val}, Consolidation {consolidation_val}, Fibrosis {fibrosis_val}, Effusion {effusion_val}, Nodules {nodules_val}\n"
-        f"- Radiograph QA Status: {val_en}\n\n"
+        f"- Radiograph QA Status: {val_en}{_sbar_banners_en}\n\n"
         f"[R] RECOMMENDATION (MOH TB CPG & LHI WHA78.5):\n"
-        f"{desc_en}\n"
+        f"{_sbar_desc_en}\n"
         f"Governance Note: CDSS triage support only; formal Medical Officer (MO) radiograph review remains mandatory."
     )
     sbar_copy_ms_esc = _html.escape(sbar_plain_ms)
@@ -3764,11 +4843,11 @@ def generate_tb_report(
         </div>
         <div class="info-item">
             <h5>{_bi("KATEGORI SARINGAN", "SCREENING INDICATION")}</h5>
-            <p>{_bi(cat_ms, cat_en)}</p>
+            <p>{_bi(_html.escape(cat_ms), _html.escape(cat_en))}</p>
         </div>
         <div class="info-item">
             <h5>{_bi("UMUR / JANTINA", "AGE / SEX")}</h5>
-            <p>{_bi(age_gender_ms, age_gender_en)}</p>
+            <p>{_bi(_html.escape(age_gender_ms), _html.escape(age_gender_en))}</p>
         </div>
         <div class="info-item">
             <h5>{_bi("TARIKH / MASA", "DATE / TIME")}</h5>
@@ -3776,7 +4855,7 @@ def generate_tb_report(
         </div>
         <div class="info-item">
             <h5>{_bi("NO. RUJUKAN", "REFERENCE NO.")}</h5>
-            <p>{ref_id}</p>
+            <p>{ref_id_esc}</p>
         </div>
     </div>
 {lhi_profile_block}
@@ -3811,7 +4890,7 @@ def generate_tb_report(
                     <div class="bio-box__sub">{_bi(f"Prevalens {prev_display} | {bayes_profile_ms}", f"Prior {prev_display} | {bayes_profile_en}")}</div>
                 </div>
                 <div class="bio-box">
-                    <span class="bio-box__label">{_bi("SKOR TB DIKALIBRASI (SUHU)" if _is_v2_6_rep else "SKOR TB DIKALIBRASI (PLATT)", "CALIBRATED TB (TEMP)" if _is_v2_6_rep else "PLATT CALIBRATED TB")}</span>
+                    <span class="bio-box__label">{_bi("SKOR TB DIKALIBRASI (PLATT)" if _is_v2_6_rep else "SKOR TB DIKALIBRASI (PLATT)", "CALIBRATED TB (PLATT)" if _is_v2_6_rep else "PLATT CALIBRATED TB")}</span>
                     <div class="bio-box__val">{platt_display}</div>
                     <div class="bio-box__sub">{model_version_esc}</div>
                 </div>
@@ -3942,7 +5021,7 @@ def generate_tb_report(
             if (srcEl && activeEl) activeEl.value = srcEl.value;
             document.title = (code === 'en'
                 ? 'SPECTRA AI-TB Clinical CXR Triage Report'
-                : 'Laporan Saringan CXR SPECTRA AI-TB') + ' — {ref_id}';
+                : 'Laporan Saringan CXR SPECTRA AI-TB') + ' — ' + {ref_id_js};
             showReportToast(code === 'en'
                 ? 'Report switched to Medical English.'
                 : 'Paparan laporan ditukar ke Bahasa Melayu (Standard KKM).');
@@ -4007,8 +5086,8 @@ def generate_tb_report(
             var a = document.createElement('a');
             a.href = url;
             a.download = code === 'en'
-                ? 'SPECTRA_CXR_Report_{ref_id}.html'
-                : 'Laporan_Saringan_CXR_SPECTRA_{ref_id}.html';
+                ? 'SPECTRA_CXR_Report_' + {ref_id_js} + '.html'
+                : 'Laporan_Saringan_CXR_SPECTRA_' + {ref_id_js} + '.html';
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
@@ -4023,8 +5102,8 @@ def generate_tb_report(
             if (navigator.share) {{
                 navigator.share({{
                     title: (code === 'en'
-                        ? 'SPECTRA AI-TB Clinical CXR Report ({ref_id})'
-                        : 'Laporan Saringan CXR SPECTRA AI-TB ({ref_id})'),
+                        ? 'SPECTRA AI-TB Clinical CXR Report (' + {ref_id_js} + ')'
+                        : 'Laporan Saringan CXR SPECTRA AI-TB (' + {ref_id_js} + ')'),
                     text: txt
                 }}).then(function() {{
                     showReportToast(code === 'en'
@@ -4043,6 +5122,7 @@ def generate_tb_report(
         {
             "ref_id": ref_id,
             "document_id": report_uuid,
+            "owner_user_id": str(owner_user_id or "").strip() or None,
             "generated_at": current_date,
             "lang": lang_code,
             "patient_name": patient_name_en if lang_code == "en" else patient_name_ms,
@@ -4052,6 +5132,84 @@ def generate_tb_report(
             "safety_banners": _safety_banners,
             "model_version": model_version_clean,
             "report_html": report_html,
+            "pdf_fields": {
+                "ref_id": ref_id,
+                "document_id": report_uuid,
+                "current_date": current_date,
+                "model_version_clean": model_version_clean,
+                "model_short_tag": model_short_tag,
+                "patient_name_ms": patient_name_ms,
+                "patient_name_en": patient_name_en,
+                "cat_ms": cat_ms,
+                "cat_en": cat_en,
+                "age_gender_ms": age_gender_ms,
+                "age_gender_en": age_gender_en,
+                "has_custom_lhi_profile": has_custom_lhi_profile,
+                "lhi_set_ms": lhi_set_ms,
+                "lhi_set_en": lhi_set_en,
+                "spiro_ms": spiro_ms,
+                "spiro_en": spiro_en,
+                "rf_str_ms": rf_str_ms,
+                "rf_str_en": rf_str_en,
+                "sym_str_ms": sym_str_ms,
+                "sym_str_en": sym_str_en,
+                "klas_ms": klas_ms,
+                "klas_en": klas_en,
+                "color": color,
+                "primary_score_label_ms": primary_score_label_ms,
+                "primary_score_label_en": primary_score_label_en,
+                "score_disp": score_str,
+                "score_str": score_str,
+                "desc_ms": desc_ms,
+                "desc_en": desc_en,
+                "ctr_display_ms": ctr_display_ms,
+                "ctr_display_en": ctr_display_en,
+                "ctr_pct_str": ctr_pct_str,
+                "ctr_status_ms": ctr_status_ms,
+                "ctr_status_en": ctr_status_en,
+                "ctr_color": ctr_color,
+                "ctr_bg": ctr_bg,
+                "ppv_display": ppv_display,
+                "prev_display": prev_display,
+                "bayes_profile_ms": bayes_profile_ms,
+                "bayes_profile_en": bayes_profile_en,
+                "cal_sbar_lbl_ms": "SKOR TB DIKALIBRASI (PLATT)" if _is_v2_6_rep else "SKOR TB DIKALIBRASI (PLATT)",
+                "cal_sbar_lbl_en": "CALIBRATED TB (PLATT)" if _is_v2_6_rep else "PLATT CALIBRATED TB",
+                "platt_display": platt_display,
+                "cavitation_val": cavitation_val,
+                "consolidation_val": consolidation_val,
+                "fibrosis_val": fibrosis_val,
+                "effusion_val": effusion_val,
+                "nodules_val": nodules_val,
+                "mp_rows": _pdf_mp_rows,
+                "effective_withheld": _effective_withheld,
+                "logo_kkm_src": logo_kkm_src,
+                "logo_pkdkn_src": logo_pkdkn_src,
+                "logo_spectra_src": logo_spectra_src,
+                "clean_b64": clean_b64,
+                "cad_cap_ms": cad_cap_ms,
+                "cad_cap_en": cad_cap_en,
+                "findings_li": findings_li,
+                "val_ms": val_ms,
+                "val_en": val_en,
+                "imp_ms": imp_ms,
+                "imp_en": imp_en,
+                "nota_ms": nota_ms,
+                "nota_en": nota_en,
+                "cad_ms": cad_ms,
+                "cad_en": cad_en,
+                "quality_alert_html": quality_alert_html,
+                "safety_banners": _safety_banners,
+                "safety_warning": safety_warning,
+                "safety_warning_en": safety_warning_en,
+                "lhi_stage1_ms": lhi_stage1_ms,
+                "lhi_stage1_en": lhi_stage1_en,
+                "lhi_stage2_ms": lhi_stage2_ms,
+                "lhi_stage2_en": lhi_stage2_en,
+                "lhi_stage3_ms": lhi_stage3_ms,
+                "lhi_stage3_en": lhi_stage3_en,
+                "is_pediatric": is_pediatric,
+            },
         },
     )
     return report_html

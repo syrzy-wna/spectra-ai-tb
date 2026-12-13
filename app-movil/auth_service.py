@@ -58,6 +58,9 @@ _SESSION_MAX_AGE = 12 * 3600  # 12 jam (1 syif klinikal KKM)
 _EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 _RATE_LOCK = threading.Lock()
 _LOGIN_ATTEMPTS: Dict[str, deque] = {}
+_RATE_LIMIT_MAX_BUCKETS = 2048
+_GOOGLE_REQ_LOCK = threading.Lock()
+_GOOGLE_REQ_SESSION: Optional[Any] = None
 _DEV_RUNTIME_SECRET: Optional[str] = None
 _SECRET_LOCK = threading.Lock()
 
@@ -186,9 +189,17 @@ def _upsert_google_user_from_claims(claims: Dict[str, Any], record_login: bool =
     if existing:
         if not existing.get("is_active", True):
             raise PermissionError("Akaun ini tidak aktif.")
+        existing_sub = str(existing.get("google_sub") or "").strip()
+        if existing_sub and google_sub and existing_sub != google_sub:
+            raise PermissionError("Identiti Google tidak sepadan dengan akaun sedia ada.")
 
         def _link_google(d: Dict[str, Any]) -> Dict[str, Any]:
             methods = list(d.get("auth_methods") or [])
+            # Cegah prarampas (pre-hijack): jika akaun e-mel asal belum disahkan tetapi ada kata laluan,
+            # batalkan kata laluan & sesi lama apabila pemilik sah Google mengesahkan e-mel ini.
+            prehijack_takeover = bool(d.get("password_hash")) and not bool(d.get("email_verified", False))
+            if prehijack_takeover:
+                methods = [m for m in methods if m != "email"]
             if "google" not in methods:
                 methods.append("google")
             updated_doc = {
@@ -199,6 +210,9 @@ def _upsert_google_user_from_claims(claims: Dict[str, Any], record_login: bool =
                 "full_name": d.get("full_name") or full_name or email_norm.split("@")[0],
                 "email_verified": True,
             }
+            if prehijack_takeover:
+                updated_doc["password_hash"] = None
+                updated_doc["token_version"] = int(d.get("token_version", 1) or 1) + 1
             if record_login:
                 updated_doc["last_login_at"] = now_iso
                 updated_doc["last_login_method"] = "google"
@@ -239,9 +253,13 @@ def _upsert_google_user_from_claims(claims: Dict[str, Any], record_login: bool =
 
 
 def get_authenticated_user(req: Optional[Request] = None) -> Optional[Dict[str, Any]]:
+    if getattr(g, "_auth_checked", False):
+        return getattr(g, "current_user", None)
     req_obj = req or request
     tok = _extract_bearer_or_cookie(req_obj)
     if not tok:
+        g._auth_checked = True
+        g.current_user = None
         return None
     user_doc = verify_session_token(tok)
     if user_doc is None and tok.count(".") == 2:
@@ -250,8 +268,8 @@ def get_authenticated_user(req: Optional[Request] = None) -> Optional[Dict[str, 
             user_doc = _upsert_google_user_from_claims(claims, record_login=False)
         except Exception:
             user_doc = None
-    if user_doc is not None:
-        g.current_user = user_doc
+    g._auth_checked = True
+    g.current_user = user_doc
     return user_doc
 
 
@@ -279,13 +297,25 @@ def _clear_session_cookie(resp: Response, req: Request) -> Response:
 
 
 def _client_ip(req: Request) -> str:
-    fwd = (req.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-    return fwd or (req.remote_addr or "unknown")
+    # Cloud Run appends the genuine external client IP at the rightmost hop
+    xff = req.headers.get("X-Forwarded-For") or ""
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    return (parts[-1] if parts else "") or (req.remote_addr or "unknown")
 
 
 def _check_rate_limit(bucket_key: str, limit: int = 10, window_sec: int = 900) -> bool:
     now = time.time()
     with _RATE_LOCK:
+        if len(_LOGIN_ATTEMPTS) >= _RATE_LIMIT_MAX_BUCKETS and bucket_key not in _LOGIN_ATTEMPTS:
+            stale_keys = [
+                k for k, q in _LOGIN_ATTEMPTS.items()
+                if not q or (now - q[-1]) > window_sec
+            ]
+            for k in stale_keys:
+                _LOGIN_ATTEMPTS.pop(k, None)
+            while len(_LOGIN_ATTEMPTS) >= _RATE_LIMIT_MAX_BUCKETS:
+                oldest_k = next(iter(_LOGIN_ATTEMPTS))
+                _LOGIN_ATTEMPTS.pop(oldest_k, None)
         dq = _LOGIN_ATTEMPTS.setdefault(bucket_key, deque())
         while dq and (now - dq[0]) > window_sec:
             dq.popleft()
@@ -312,14 +342,23 @@ def _validate_password_policy(password: str) -> Optional[str]:
     return None
 
 
+def _get_google_request_adapter():
+    global _GOOGLE_REQ_SESSION
+    from google.auth.transport import requests as google_requests
+
+    with _GOOGLE_REQ_LOCK:
+        if _GOOGLE_REQ_SESSION is None:
+            _GOOGLE_REQ_SESSION = google_requests.Request()
+        return _GOOGLE_REQ_SESSION
+
+
 def _verify_google_or_firebase_token(raw_token: str) -> Dict[str, Any]:
     """
     Mengesahkan Token ID Firebase Auth (atau Google Identity Services OAuth2) secara kriptografi.
     """
-    from google.auth.transport import requests as google_requests
     from google.oauth2 import id_token as google_id_token
 
-    req_adapter = google_requests.Request()
+    req_adapter = _get_google_request_adapter()
     firebase_pid = os.getenv("SPECTRA_FIREBASE_PROJECT_ID", "gen-lang-client-0742709224").strip()
     google_cid = os.getenv("GOOGLE_CLIENT_ID", "").strip()
 
@@ -466,7 +505,7 @@ def auth_register():
     if is_admin_email(email_norm):
         bootstrap = os.getenv("SPECTRA_ADMIN_BOOTSTRAP_CODE", "").strip()
         supplied = str(data.get("bootstrap_code") or "").strip()
-        if not (bootstrap and supplied == bootstrap):
+        if not (bootstrap and supplied and secrets.compare_digest(supplied, bootstrap)):
             return jsonify({
                 "ok": False,
                 "code": "ADMIN_GOOGLE_REQUIRED",
@@ -662,6 +701,16 @@ def auth_update_profile():
 
 @auth_bp.route("/api/auth/logout", methods=["POST"])
 def auth_logout():
+    user_doc = get_authenticated_user(request)
+    if user_doc and user_doc.get("email"):
+        email_norm = normalize_email(user_doc["email"])
+        try:
+            get_user_store().update_user(
+                email_norm,
+                lambda d: {**d, "token_version": int(d.get("token_version", 1) or 1) + 1},
+            )
+        except Exception:
+            pass
     resp = make_response(jsonify({"ok": True}), 200)
     return _clear_session_cookie(resp, request)
 

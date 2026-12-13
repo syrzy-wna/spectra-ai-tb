@@ -169,8 +169,8 @@ import { AppLang, LanguageService } from '../../services/language.service';
               <tbody>
                 <tr *ngFor="let u of usersData.users">
                   <td>
-                    <strong>{{ u.full_name || '—' }}</strong>
-                    <span class="sp-role-pill" *ngIf="u.is_admin">DEV</span>
+                    <div><strong>{{ u.full_name || '—' }}</strong> <span class="sp-role-pill" *ngIf="u.is_admin">DEV</span></div>
+                    <small *ngIf="u.designation" style="color:#64748b;">{{ u.designation }}</small>
                   </td>
                   <td>{{ u.email }}</td>
                   <td>
@@ -193,6 +193,12 @@ import { AppLang, LanguageService } from '../../services/language.service';
 
         <!-- TAB 2: ARKIB X-RAY & LAPORAN DI GCS -->
         <div *ngIf="activeTab === 'uploads'">
+          <div style="display:flex;justify-content:flex-end;margin-bottom:8px;">
+            <button type="button" class="sp-admin-btn" (click)="loadUploads()" [disabled]="isLoadingUploads">
+              <ion-icon name="refresh-outline"></ion-icon>
+              <span>{{ t('Segar Semula Arkib', 'Refresh Archive') }}</span>
+            </button>
+          </div>
           <div class="sp-admin-loading" *ngIf="isLoadingUploads">
             <ion-spinner name="crescent"></ion-spinner>
           </div>
@@ -211,7 +217,7 @@ import { AppLang, LanguageService } from '../../services/language.service';
               </thead>
               <tbody>
                 <tr *ngFor="let item of uploadsList">
-                  <td>{{ item.archived_at_myt || item.archived_at_utc || '—' }}</td>
+                  <td>{{ item.archived_at_myt ? (item.archived_at_myt + ' (MYT)') : (item.archived_at_utc ? (item.archived_at_utc + ' (UTC)') : '—') }}</td>
                   <td>
                     <div><strong>{{ item.uploader_name }}</strong></div>
                     <small>{{ item.uploader_email }}</small>
@@ -312,9 +318,7 @@ export class AdminPanelModalComponent implements OnInit, OnDestroy {
 
   async switchToUploads(): Promise<void> {
     this.activeTab = 'uploads';
-    if (this.uploadsList.length === 0) {
-      await this.loadUploads();
-    }
+    await this.loadUploads();
   }
 
   async loadUploads(): Promise<void> {

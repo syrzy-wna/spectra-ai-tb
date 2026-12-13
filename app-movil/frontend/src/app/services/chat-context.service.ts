@@ -14,6 +14,17 @@ export interface DiagnosisContext {
   timestamp?: string;         // Pilihan: masa analisis dalam format ISO
   diagnosis?: string;
   modelVersion?: string;
+  neuralTbPct?: number;
+  tbFlag?: boolean;
+  headlinePriorityTier?: number;
+  topClassEn?: string;
+  topClassMs?: string;
+  topClassPct?: number;
+  patientAge?: string;
+  patientGender?: string;
+  patientCategory?: string;
+  safetyBanners?: any[];
+  triggeredRules?: string[];
   detailScores?: Record<string, number>;
   detectedZones?: DetectedZone[];
   calibrationBayes?: CalibrationBayes | null;
@@ -70,6 +81,9 @@ export class ChatContextService {
     } = ctx;
     const p = Math.max(0, Math.min(1, probability));
     const pct = (p * 100).toFixed(1);
+    const neuralTb = ctx.neuralTbPct != null ? ctx.neuralTbPct : p * 100;
+    const neuralTbStr = neuralTb.toFixed(1);
+    const isV26 = (modelVersion || '').toLowerCase().includes('v2.6') || (spectraV2?.model_version || '').toLowerCase().includes('v2_6');
     const eff = Number(detailScores?.['effusion'] ?? 0);
     const cav = Number(detailScores?.['cavitation'] ?? 0);
     const nod = Number(detailScores?.['nodules'] ?? 0);
@@ -88,15 +102,25 @@ export class ChatContextService {
 
     const telemetryAlerts: string[] = [];
     const sup = spectraV2?.supported_classes_pct;
+    const ptxVal = sup?.['CRIT_PNEUMOTHORAX'] ?? 0;
+    const ptxEmergThr = isV26 ? 89.9 : 20;
     if (sup) {
-      if ((sup['CRIT_PNEUMOTHORAX'] ?? 0) >= 20) {
+      if (ptxVal >= ptxEmergThr) {
         telemetryAlerts.push(
           code === 'en'
-            ? `*Pneumothorax* alert (${sup['CRIT_PNEUMOTHORAX'].toFixed(1)}%) — inspect pleural margins immediately.`
-            : `Amaran *Pneumotoraks* (${sup['CRIT_PNEUMOTHORAX'].toFixed(1)}%) — semak garis pleura segera.`
+            ? `*Pneumothorax* emergency alert (${ptxVal.toFixed(1)}%) — immediate pleural check; DO NOT perform spirometry.`
+            : `Amaran kecemasan *Pneumotoraks* (${ptxVal.toFixed(1)}%) — semakan pleura segera; JANGAN lakukan spirometri.`
+        );
+      } else if (isV26 && ptxVal >= 40) {
+        telemetryAlerts.push(
+          code === 'en'
+            ? `*Pneumothorax* review band (${ptxVal.toFixed(1)}%) — urgent MO pleural review; defer spirometry.`
+            : `Julat semakan *Pneumotoraks* (${ptxVal.toFixed(1)}%) — semakan segera MO; tangguhkan spirometri.`
         );
       }
-      if ((sup['CA_SPN_NODULE'] ?? 0) >= 25 || (sup['CA_MASS'] ?? 0) >= 25) {
+      const spnThr = isV26 ? 35 : 25;
+      const massThr = isV26 ? 40 : 25;
+      if ((sup['CA_SPN_NODULE'] ?? 0) >= spnThr || (sup['CA_MASS'] ?? 0) >= massThr) {
         const mx = Math.max(sup['CA_SPN_NODULE'] ?? 0, sup['CA_MASS'] ?? 0);
         telemetryAlerts.push(
           code === 'en'
@@ -124,7 +148,27 @@ export class ChatContextService {
         : `\n- **Isyarat Tambahan SPECTRA-LHI v2:** ${telemetryAlerts.join(' ')}`
       : '';
 
-    if (eff >= 35 && cav < 25 && nod < 25 && p > 0.3) {
+    if (isV26 && (ptxVal >= ptxEmergThr || ptxVal >= 40 || (sup?.['CA_MASS'] ?? 0) >= 40 || (ctx.headlinePriorityTier != null && ctx.headlinePriorityTier <= 3 && !ctx.tbFlag))) {
+      const topLabelEn = ctx.topClassEn || diagnosis || 'Non-TB Thoracic Finding';
+      const topLabelMs = ctx.topClassMs || diagnosis || 'Kelainan Toraks Bukan TB';
+      const topPctStr = (ctx.topClassPct ?? Math.max(ptxVal, sup?.['CA_MASS'] ?? 0, eff)).toFixed(1);
+      if (code === 'en') {
+        return [
+          `**CXR Triage Assessment${engineTag}:** ${topLabelEn} (**${topPctStr}%** | *Calibrated TB: ${neuralTbStr}%*)${ppvPart}.${qaLine}${extraLine}`,
+          '',
+          `Urgent **Medical Officer (MO)** clinical review is required for **${topLabelEn}**. Do **NOT** interpret this scan as normal or perform spirometry if pneumothorax/acute thoracic emergency is suspected.`,
+          `Note: This tool provides *Clinical Decision Support* only and **does not replace** formal Medical Officer diagnosis.`,
+        ].join('\n');
+      }
+      return [
+        `**Keputusan Saringan X-Ray${engineTag}:** ${topLabelMs} (**${topPctStr}%** | *Skor TB Dikalibrasi: ${neuralTbStr}%*)${ppvPart}.${qaLine}${extraLine}`,
+        '',
+        `Semakan segera **Pegawai Perubatan (MO)** diperlukan bagi **${topLabelMs}**. JANGAN anggap imbasan ini normal dan tangguhkan spirometri jika kecemasan pleura/toraks disyaki.`,
+        `Nota: Maklumat ini adalah panduan saringan awal (CDSS) dan **tidak menggantikan** pengesahan rasmi Pegawai Perubatan.`,
+      ].join('\n');
+    }
+
+    if (eff >= (isV26 ? 40 : 35) && cav < 25 && nod < (isV26 ? 35 : 25) && (p > 0.3 || isV26)) {
       if (code === 'en') {
         return [
           `**CXR Triage Assessment${engineTag}:** ${diagnosis || 'Pleural Effusion / Basal Opacity'} (**Risk Score: ${pct}%**, *Pleural Effusion: ${eff.toFixed(1)}%*) ${ppvPart}${ctrPart}.${qaLine}${extraLine}`,

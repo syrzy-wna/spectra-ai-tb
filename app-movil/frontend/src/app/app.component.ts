@@ -29,7 +29,12 @@ export class AppComponent implements OnInit {
   }
 
   ngOnInit(): void {
-    const alreadySeen = sessionStorage.getItem('spectra_splash_seen') === '1';
+    let alreadySeen = false;
+    try {
+      alreadySeen = sessionStorage.getItem('spectra_splash_seen') === '1';
+    } catch {
+      alreadySeen = false;
+    }
     if (alreadySeen) {
       this.showSplash = false;
       window.dispatchEvent(new CustomEvent('spectra:splash-dismissed'));
@@ -46,7 +51,11 @@ export class AppComponent implements OnInit {
 
   dismissSplash(): void {
     if (!this.showSplash || this.isFadingOut) return;
-    sessionStorage.setItem('spectra_splash_seen', '1');
+    try {
+      sessionStorage.setItem('spectra_splash_seen', '1');
+    } catch {
+      // Abaikan sekatan storan sesi
+    }
     this.isFadingOut = true;
     setTimeout(() => {
       this.showSplash = false;

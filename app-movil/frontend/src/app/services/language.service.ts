@@ -105,24 +105,26 @@ export class LanguageService {
     if (!z) return z;
 
     if (lang === 'en') {
-      if (low.includes('ruz') || low.includes('r upper') || low.includes('kanan atas')) return 'Right Upper Zone (Apical)';
+      if (low.includes('ruz') || low.includes('r upper') || low.includes('kanan atas') || (low.includes('apical') && low.includes('right'))) return 'Right Upper Zone (Apical)';
       if (low.includes('rmz') || low.includes('r mid') || low.includes('kanan tengah')) return 'Right Mid Zone';
-      if (low.includes('rlz') || low.includes('r lower') || low.includes('kanan bawah')) return 'Right Lower Zone';
-      if (low.includes('luz') || low.includes('l upper') || low.includes('kiri atas')) return 'Left Upper Zone (Apical)';
+      if (low.includes('rlz') || low.includes('r lower') || low.includes('kanan bawah') || (low.includes('basal') && low.includes('right'))) return 'Right Lower Zone (Basal)';
+      if (low.includes('luz') || low.includes('l upper') || low.includes('kiri atas') || (low.includes('apical') && low.includes('left'))) return 'Left Upper Zone (Apical)';
       if (low.includes('lmz') || low.includes('l mid') || low.includes('kiri tengah')) return 'Left Mid Zone';
-      if (low.includes('llz') || low.includes('l lower') || low.includes('kiri bawah')) return 'Left Lower Zone';
+      if (low.includes('llz') || low.includes('l lower') || low.includes('kiri bawah') || (low.includes('basal') && low.includes('left'))) return 'Left Lower Zone (Basal)';
+      if (low.includes('hilar') || low.includes('mediastin')) return 'Mediastinal / Hilar Region';
       if (low.includes('kedua-dua medan') || low.includes('clear')) return 'Bilateral Lung Fields Clear (Within AI Scope)';
       if (low.includes('efusi') || low.includes('effusion')) return 'Pleural Effusion / Costophrenic Blunting';
       if (low.includes('kelegapan basal') || low.includes('basal')) return 'Basal Opacification / Costophrenic Blunting';
       return z;
     }
 
-    if (low.includes('right upper') || low.includes('r upper') || low.includes('apical') && low.includes('right')) return 'Paru-paru Kanan Atas (RUZ)';
+    if (low.includes('right upper') || low.includes('r upper') || (low.includes('apical') && low.includes('right'))) return 'Paru-paru Kanan Atas (RUZ)';
     if (low.includes('right mid') || low.includes('r mid')) return 'Paru-paru Kanan Tengah (RMZ)';
-    if (low.includes('right lower') || low.includes('r lower')) return 'Paru-paru Kanan Bawah (RLZ)';
-    if (low.includes('left upper') || low.includes('l upper') || low.includes('apical') && low.includes('left')) return 'Paru-paru Kiri Atas (LUZ)';
+    if (low.includes('right lower') || low.includes('r lower') || (low.includes('basal') && low.includes('right'))) return 'Paru-paru Kanan Bawah (RLZ)';
+    if (low.includes('left upper') || low.includes('l upper') || (low.includes('apical') && low.includes('left'))) return 'Paru-paru Kiri Atas (LUZ)';
     if (low.includes('left mid') || low.includes('l mid')) return 'Paru-paru Kiri Tengah (LMZ)';
-    if (low.includes('left lower') || low.includes('l lower')) return 'Paru-paru Kiri Bawah (LLZ)';
+    if (low.includes('left lower') || low.includes('l lower') || (low.includes('basal') && low.includes('left'))) return 'Paru-paru Kiri Bawah (LLZ)';
+    if (low.includes('hilar') || low.includes('mediastin')) return 'Kawasan Mediastinum / Hilar';
     if (low.includes('bilateral') || low.includes('clear')) return 'Kedua-dua Medan Paru-paru Bersih (Dalam Skop AI)';
     return z;
   }

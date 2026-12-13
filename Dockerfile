@@ -44,11 +44,10 @@ COPY app-movil/requirements-cloudrun.txt /app/requirements.txt
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt
 
-# Pra-muat turun model CLIP ViT-B/32 & SentenceTransformer ke dalam lapisan imej Docker
+# Pra-muat turun model CLIP ViT-B/32 ke dalam lapisan imej Docker
 # supaya cold-start Cloud Run berjalan luar talian secara pantas & deterministik
 RUN mkdir -p /app/.cache/clip && \
-    python -c "import clip; clip.load('ViT-B/32', device='cpu')" && \
-    python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('distiluse-base-multilingual-cased')"
+    python -c "import clip; clip.load('ViT-B/32', device='cpu')"
 
 # Kunci mod luar talian HuggingFace selepas cache tersedia di dalam kontena
 ENV HF_HUB_OFFLINE=1 \
@@ -65,15 +64,18 @@ COPY deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/RELEASE_MANIFEST_v2.6.1.jso
      deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/calibration_report_v2.6.csv \
      /app/deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/
 
-# 2. Salin ketiga-tiga backend, report_generator.py, dan pintu masuk WSGI Cloud Run
+# 2. Salin ketiga-tiga backend, modul teras, data CPG, dan pintu masuk WSGI Cloud Run
 COPY app-movil/report_generator.py /app/app-movil/report_generator.py
 COPY app-movil/gcs_archive.py /app/app-movil/gcs_archive.py
 COPY app-movil/auth_store.py /app/app-movil/auth_store.py
 COPY app-movil/auth_service.py /app/app-movil/auth_service.py
+COPY app-movil/clinical_assistant_v2.py /app/app-movil/clinical_assistant_v2.py
+COPY app-movil/dicom_utils.py /app/app-movil/dicom_utils.py
 COPY app-movil/cloud_run_server.py /app/app-movil/cloud_run_server.py
 COPY app-movil/backend-cnn/ /app/app-movil/backend-cnn/
 COPY app-movil/backend-validate-xrays/ /app/app-movil/backend-validate-xrays/
 COPY app-movil/backend-chat/ /app/app-movil/backend-chat/
+COPY data/cpg_spectra/ /app/data/cpg_spectra/
 
 # 3. Salin hasil binaan Angular (www/) & aset logo rasmi KKM/PKDKN untuk report_generator.py
 COPY --from=frontend-builder /frontend/www /app/app-movil/frontend/www

@@ -16,7 +16,10 @@ app-movil/backend-chat/logs/
 app-movil/.local_auth_data/
 app-movil/backend-cnn/**/*.ts
 
-data/
+data/*
+!data/cpg_spectra/
+data/cpg_spectra/pdfs/
+data/cpg_spectra/download_report.json
 dataset/
 nlp/
 reports_rm/

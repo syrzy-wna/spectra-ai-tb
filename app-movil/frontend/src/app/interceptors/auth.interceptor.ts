@@ -27,6 +27,7 @@ export const authInterceptor: HttpInterceptorFn = (req, next) => {
     req.url.includes('/reports/') ||
     req.url.includes('/api/admin') ||
     req.url.includes('/api/cnn') ||
+    req.url.includes('/report-pdf') ||
     req.url.includes('/analyze-image') ||
     req.url.startsWith('http://localhost:');
 

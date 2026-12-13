@@ -31,7 +31,7 @@ import {
           </div>
           <h2 id="sp-vh-title">What's New in SPECTRA-LHI</h2>
           <p class="sp-vh-subtitle">
-            Release history of the MOH / PKD Kuala Nerus chest X-ray screening tool from v1.x to v2.6.1.
+            Release history of the MOH / PKD Kuala Nerus chest X-ray screening tool from v1.x to {{ currentVersion }}.
           </p>
         </div>
         <button

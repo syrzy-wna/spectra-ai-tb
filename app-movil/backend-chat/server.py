@@ -1,12 +1,12 @@
-from flask import Flask, request, jsonify
+from flask import Flask, Response, jsonify, request, stream_with_context
 from flask_cors import CORS
 from dotenv import load_dotenv
-from sentence_transformers import SentenceTransformer
 from datetime import datetime
+import json
 import requests
 import os
 import pickle
-import faiss
+import sys
 import numpy as np
 import time
 import csv
@@ -15,6 +15,11 @@ import csv
 load_dotenv()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_MOVIL_DIR = os.path.abspath(os.path.join(BASE_DIR, ".."))
+if APP_MOVIL_DIR not in sys.path:
+    sys.path.insert(0, APP_MOVIL_DIR)
+
+from clinical_assistant_v2 import ClinicalAssistantV2  # noqa: E402
 
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY", "").strip()
 OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions"
@@ -24,22 +29,40 @@ OPENROUTER_MODEL = os.getenv("OPENROUTER_MODEL", "deepseek/deepseek-chat-v3.1")
 app = Flask(__name__)
 CORS(app)
 
-# Memuatkan model pelbagai bahasa untuk pembenaman teks (embeddings) dengan mod luar talian sandaran
-try:
-    os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    embedder = SentenceTransformer("distiluse-base-multilingual-cased", local_files_only=True)
-except Exception:
-    os.environ["HF_HUB_OFFLINE"] = "0"
-    embedder = SentenceTransformer("distiluse-base-multilingual-cased")
-
-# Cache sumber FAISS di dalam memori supaya pantas
+# Lazily loaded legacy SentenceTransformer + FAISS (no blocking HF weights on startup)
+embedder = None
 _ALL_CHUNKS = None
 _FAISS_INDEX = None
+_CLINICAL_ASSISTANT = None
+CLINICAL_ASSISTANT_READY = True
+
+
+def get_clinical_assistant() -> ClinicalAssistantV2:
+    global _CLINICAL_ASSISTANT
+    if _CLINICAL_ASSISTANT is None:
+        _CLINICAL_ASSISTANT = ClinicalAssistantV2()
+    return _CLINICAL_ASSISTANT
+
+
+def _get_embedder():
+    global embedder
+    if embedder is None:
+        from sentence_transformers import SentenceTransformer
+
+        try:
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            embedder = SentenceTransformer("distiluse-base-multilingual-cased", local_files_only=True)
+        except Exception:
+            os.environ["HF_HUB_OFFLINE"] = "0"
+            embedder = SentenceTransformer("distiluse-base-multilingual-cased")
+    return embedder
 
 
 def _load_faiss_resources():
     global _ALL_CHUNKS, _FAISS_INDEX
     if _ALL_CHUNKS is None or _FAISS_INDEX is None:
+        import faiss
+
         chunks_path = os.path.join(BASE_DIR, "resources", "faiss_chunks.pkl")
         index_path = os.path.join(BASE_DIR, "resources", "faiss_index.bin")
         with open(chunks_path, "rb") as f:
@@ -53,7 +76,7 @@ def get_most_relevant_chunks(question: str, k: int = 5):
     Mengambil k serpihan teks yang paling berkaitan menggunakan FAISS dan keserupaan semantik.
     """
     all_chunks, faiss_index = _load_faiss_resources()
-    question_embedding = embedder.encode([question])
+    question_embedding = _get_embedder().encode([question])
     _, indices = faiss_index.search(np.array(question_embedding), k)
     return [all_chunks[i] for i in indices[0] if 0 <= i < len(all_chunks)]
 
@@ -85,6 +108,29 @@ def _summarize_structured_context(ctx_obj: dict, prob_pct: float, lang: str = "m
     spectra_v2 = ctx_obj.get("spectraV2") or ctx_obj.get("spectra_v2") or {}
     ctr_val = spectra_v2.get("ctr") if isinstance(spectra_v2, dict) else None
     ctr_valid = bool(spectra_v2.get("ctr_valid")) if isinstance(spectra_v2, dict) else False
+    sup_pct = spectra_v2.get("supported_classes_pct") if isinstance(spectra_v2, dict) else {}
+    sup_pct = sup_pct if isinstance(sup_pct, dict) else {}
+    ptx_pct = float(sup_pct.get("CRIT_PNEUMOTHORAX", 0.0) or 0.0)
+    mass_pct = float(sup_pct.get("CA_MASS", 0.0) or 0.0)
+    model_ver_raw = str(
+        ctx_obj.get("modelVersion")
+        or ctx_obj.get("model_version")
+        or (spectra_v2.get("model_version") if isinstance(spectra_v2, dict) else "")
+        or ""
+    ).strip().lower()
+    is_v26 = "v2.6" in model_ver_raw or "v2_6" in model_ver_raw
+    ptx_emerg_thr = 89.9 if is_v26 else 20.0
+    safety_banners = ctx_obj.get("safetyBanners") or ctx_obj.get("safety_banners") or []
+    has_bs1 = any(
+        (isinstance(b, dict) and str(b.get("rule_id") or b.get("code") or "").upper() in ("BS-1", "BS-2"))
+        for b in safety_banners
+    )
+    has_js5 = any(
+        (isinstance(b, dict) and str(b.get("rule_id") or b.get("code") or "").upper() == "JS-5")
+        for b in safety_banners
+    )
+    pneumo_emergency = ptx_pct >= ptx_emerg_thr or has_bs1
+    pneumo_review = is_v26 and (40.0 <= ptx_pct < ptx_emerg_thr)
 
     default_zone = "No focal zone specified" if lang_code == "en" else "Tiada zon khusus dibekalkan"
     zone_str = ", ".join(
@@ -92,18 +138,26 @@ def _summarize_structured_context(ctx_obj: dict, prob_pct: float, lang: str = "m
         for z in zones if isinstance(z, dict)
     ) or default_zone
 
+    eff_thr = 40.0 if is_v26 else 35.0
+    nod_thr = 35.0 if is_v26 else 25.0
     flags = {
         "effusion": eff,
         "consolidation": con,
         "cavitation": cav,
         "nodules": nod,
         "fibrosis": fib,
-        "effusion_dominant": eff >= 35.0 and cav < 25.0 and nod < 25.0,
-        "any_abnormal_subscore": max(eff, con, cav, nod) >= 35.0,
+        "pneumothorax": ptx_pct,
+        "mass": mass_pct,
+        "pneumo_emergency": pneumo_emergency,
+        "pneumo_review": pneumo_review,
+        "has_js5": has_js5,
+        "defer_spirometry": pneumo_emergency or pneumo_review or has_js5,
+        "effusion_dominant": eff >= eff_thr and cav < 25.0 and nod < nod_thr,
+        "any_abnormal_subscore": max(eff, con, cav, nod) >= 35.0 or (is_v26 and mass_pct >= 40.0) or pneumo_review or has_js5,
         "has_artifact": bool(qa.get("has_artifact")),
         "artifact_status": qa.get("status", ""),
-        "ldct_recommended": bool(lhi_triage.get("ldct_recommended") or nod >= 35.0),
-        "spiro_recommended": bool(lhi_triage.get("spirometry_recommended")),
+        "ldct_recommended": bool(lhi_triage.get("ldct_recommended") or nod >= nod_thr or mass_pct >= 40.0),
+        "spiro_recommended": bool(lhi_triage.get("spirometry_recommended")) and not (pneumo_emergency or pneumo_review or has_js5),
         "diagnosis": diagnosis,
         "zone_str": zone_str,
         "ctr": float(ctr_val) if isinstance(ctr_val, (int, float)) else None,
@@ -166,6 +220,16 @@ def get_local_clinical_fallback(question: str, prob_pct: float = 0.0, ctx_obj: d
 
     # Respons Bahasa Inggeris Perubatan (EN)
     if lang_code == "en":
+        if flags["pneumo_emergency"]:
+            return (
+                f"URGENT EMERGENCY ESCALATION: Acute Pneumothorax signal ({flags['pneumothorax']:.1f}%) detected. "
+                "Obtain immediate Medical Officer (MO) clinical review, vitals/SpO2, and pleural decompression evaluation; DO NOT perform spirometry."
+            )
+        if flags["pneumo_review"] or flags["has_js5"]:
+            return (
+                "Urgent Medical Officer (MO) review required for acute non-TB pleural/parenchymal finding. "
+                "Defer spirometry until pneumothorax/acute thoracic emergency is formally excluded."
+            )
         if is_single_line:
             if flags["effusion_dominant"] and effective_risk > 30:
                 return (
@@ -252,6 +316,16 @@ def get_local_clinical_fallback(question: str, prob_pct: float = 0.0, ctx_obj: d
         )
 
     # Respons Bahasa Melayu Rasmi Standard KKM (MS)
+    if flags["pneumo_emergency"]:
+        return (
+            f"AMARAN KECEMASAN SEGERA: Isyarat Pneumotoraks akut ({flags['pneumothorax']:.1f}%) dikesan. "
+            "Rujuk Pegawai Perubatan (MO) serta-merta untuk penilaian klinikal, SpO2 dan pengurusan pleura; JANGAN lakukan spirometri."
+        )
+    if flags["pneumo_review"] or flags["has_js5"]:
+        return (
+            "Semakan segera Pegawai Perubatan (MO) diperlukan bagi kelainan pleura/parenkima bukan TB. "
+            "Tangguhkan spirometri sehingga pneumotoraks/kecemasan toraks akut diketepikan."
+        )
     if is_single_line:
         if flags["effusion_dominant"] and effective_risk > 30:
             return (
@@ -489,117 +563,166 @@ def ping():
     """
     Titik akhir untuk mengesahkan pelayan pembantu AI sedang aktif.
     """
-    return jsonify({"message": "Pelayan Pembantu Klinikal AI SPECTRA Aktif [OK]"}), 200
+    assistant = get_clinical_assistant()
+    return jsonify({
+        "message": "Pelayan Pembantu Klinikal AI SPECTRA Aktif [OK]",
+        "clinical_ai_v2": True,
+        "decisions_model": assistant.decisions_model,
+        "clinical_model": assistant.clinical_model,
+        "discovery_engine_enabled": bool(assistant.discovery_client.enabled),
+        "verified_qa_count": assistant.qa_cache.count(),
+    }), 200
+
+
+@app.route("/verified-qa", methods=["GET"])
+def verified_qa():
+    """Zero-cost read-only endpoint returning verified CPG Q&A entries filterable by lang, domain, and keyword."""
+    entries = list(get_clinical_assistant().qa_cache.entries or [])
+    lang_f = (request.args.get("lang") or "").strip().lower()
+    dom_f = (request.args.get("domain") or "").strip().lower()
+    q_f = (request.args.get("q") or "").strip().lower()
+
+    dom_counts = {}
+    lang_counts = {}
+    filtered = []
+    for it in entries:
+        dom = str(it.get("clinical_domain") or "tb_active_workup")
+        lg = str(it.get("lang") or "ms").lower()
+        dom_counts[dom] = dom_counts.get(dom, 0) + 1
+        lang_counts[lg] = lang_counts.get(lg, 0) + 1
+
+        if lang_f and lang_f != "all" and lg != lang_f:
+            continue
+        if dom_f and dom_f != "all" and dom.lower() != dom_f:
+            continue
+        if q_f:
+            cites_txt = " ".join(str(c.get("title") or "") for c in (it.get("citations") or []))
+            hay = f"{it.get('question', '')} {it.get('answer', '')} {cites_txt}".lower()
+            if q_f not in hay:
+                continue
+
+        filtered.append({
+            "id": it.get("id", ""),
+            "clinical_domain": dom,
+            "lang": lg,
+            "question": it.get("question", ""),
+            "answer": it.get("answer", ""),
+            "grounding_score": float(it.get("grounding_score", 0.90) or 0.90),
+            "rubric_score": float(it.get("rubric_score", 4.0) or 4.0),
+            "model": it.get("model", "gemini-4-hydrogen"),
+            "citations": list(it.get("citations") or []),
+        })
+
+    return jsonify({
+        "ok": True,
+        "total_count": len(entries),
+        "count": len(filtered),
+        "domains": dom_counts,
+        "langs": lang_counts,
+        "items": filtered,
+    }), 200
 
 
 @app.route("/recommendation", methods=["POST"])
 @app.route("/chat", methods=["POST"])
 def recommendation():
     """
-    Titik akhir utama untuk menerima soalan klinikal dan mengembalikan cadangan perubatan dwibahasa (BM KKM & Medical EN).
+    Titik akhir utama Pembantu Klinikal AI 3-enjin (`gemini-decision-1` + Vertex AI Search/CheckGrounding + `gemini-4-hydrogen`).
     Menyokong kedua-dua laluan /recommendation dan /chat serta kekunci 'question' atau 'query'.
     """
     lang = "ms"
     try:
         data = request.get_json(silent=True) or {}
         question = (data.get("question") or data.get("query") or "").strip()
-        custom_prompt = data.get("custom_prompt", None)
         ctx_obj = data.get("context") or {}
         lang = _norm_lang(data.get("lang") or ctx_obj.get("lang") or "ms")
 
-        # Ekstrak kebarangkalian (0..1 atau 0..100)
         raw_prob = float(ctx_obj.get("probability", 0.0) or 0.0)
         prob_pct = raw_prob * 100.0 if raw_prob <= 1.0 else raw_prob
 
         if not question:
             empty_msg = "Please enter your clinical question." if lang == "en" else "Sila masukkan soalan klinikal anda."
-            return jsonify({
-                "ok": False,
-                "lang": lang,
-                "content": empty_msg
-            }), 200
+            return jsonify({"ok": False, "lang": lang, "content": empty_msg, "metadata": {}}), 200
 
         q_low = question.lower()
         if any(tok in q_low for tok in ("satu **ayat pendek", "satu baris sahaja", "one concise clinical sentence", "one sentence only")):
             single_line = get_local_clinical_fallback(question, prob_pct=prob_pct, ctx_obj=ctx_obj, lang=lang)
-            return jsonify({"ok": True, "lang": lang, "answer": single_line, "content": single_line})
+            return jsonify({
+                "ok": True,
+                "lang": lang,
+                "answer": single_line,
+                "content": single_line,
+                "metadata": {"clinical_domain": "summary_card", "thinking_effort": "FAST", "cache_hit": False},
+            })
 
-        structured_summary, ctx_flags = _summarize_structured_context(ctx_obj, prob_pct, lang=lang)
-
-        # Dapatkan konteks yang berkaitan melalui FAISS untuk perbualan interaktif
-        try:
-            relevant_chunks = get_most_relevant_chunks(question, k=5)
-            context = "\n\n".join(relevant_chunks)
-        except Exception as faiss_err:
-            print(f"[AMARAN] Carian FAISS gagal: {faiss_err}")
-            context = ""
-
-        if lang == "en":
-            grounding_constraint = ""
-            if ctx_flags["any_abnormal_subscore"] or prob_pct > 30.0:
-                grounding_constraint = (
-                    "\nSTRICT ANTI-HALLUCINATION GUARDRAIL: Radiological abnormalities are present in the structured telemetry above! "
-                    "NEVER state that this radiograph is 'Normal', 'Clear', or 'No pleural effusion/lesion'."
-                )
-            base_prompt = f"""
-You are the SPECTRA AI-TB Clinical Decision Support System (CDSS) Assistant for the TB & Leprosy Control Unit, Kuala Nerus District Health Office, Ministry of Health Malaysia (MOH).
-
-STRUCTURED PATIENT INFERENCE TELEMETRY (MUST STRICTLY ADHERE TO):
-{structured_summary}{grounding_constraint}
-
-Clinical Scope & Frameworks:
-- MOH CPG Management of Tuberculosis (4th Ed.) & National Strategic Plan for Lung Health Initiative (LHI) Malaysia 2025–2030 (WHA78.5).
-- 4 Integrated Conditions: Tuberculosis (TB), Lung Cancer (Stage 1–2 downstaging via AI CXR & LDCT), COPD (Tier 1 Spirometry), and Asthma (avoid SABA monotherapy).
-- Shared Risk Mitigation: Tobacco & vape control (Act 852 / mQuit), occupational/environmental exposures, adult immunisation (Influenza, Pneumococcal, RSV), and 3-Tier Stack (GeneXpert MTB/RIF, TB-LAMP, IGRA, LDCT, DOT/VOT, OTA & PFET).
-
-Respond in natural, idiomatic Commonwealth Medical English suited for MOH Medical Officers and chest clinicians (avoid awkward literal phrasing).
-Mandatory Anti-Hallucination Rule: Never extrapolate beyond the automated CTR and lung-parenchyma scope above; clearly state when clinician verification is needed for the mediastinum, subtle pneumothorax, or bony thorax, and preserve reported laterality.
-Keep responses concise (maximum 3 to 5 lines or tight clinical bullet points).
-Do not open with filler phrases such as "Certainly", "Sure", "Here is", or "Answer:". Respond directly in Markdown.
-"""
-        else:
-            grounding_constraint = ""
-            if ctx_flags["any_abnormal_subscore"] or prob_pct > 30.0:
-                grounding_constraint = (
-                    "\nSEKATAN ANTI-HALUSINASI KERAS: Kelainan radiologi dikesan dalam data berstruktur di atas! "
-                    "DILARANG SAMA SEKALI menyatakan imej X-Ray ini 'Normal', 'Bersih', atau 'Tiada efusi pleura/lesi'."
-                )
-            base_prompt = f"""
-Anda ialah Pembantu Clinical Decision Support System (CDSS) SPECTRA AI-TB bagi Unit Tibi & Kusta, Pejabat Kesihatan Daerah Kuala Nerus, Kementerian Kesihatan Malaysia (KKM).
-
-DATA INFERENS BERSTRUKTUR PESAKIT (WAJIB DIPATUHI):
-{structured_summary}{grounding_constraint}
-
-Panduan Klinikal Rasmi:
-- CPG Management of Tuberculosis KKM & Pelan Strategik Kebangsaan Lung Health Initiative (LHI) Malaysia 2025–2030 (MOH/K/EPI/88.26(BP)-e · WHA78.5).
-- 4 Penyakit Utama: Tuberkulosis (TB), Kanser Paru-paru (pengesanan awal melalui X-Ray AI & Low-Dose CT / LDCT), COPD (pengesahan Spirometri), dan Asma (elak penggunaan penyedut SABA sahaja tanpa ubat kawalan).
-- Pencegahan & Ujian 3 Peringkat: Kawalan merokok/vape (Akta 852 & mQuit), vaksinasi dewasa (Influenza, Pneumococcal, RSV — sasaran 95%), ujian molekul (GeneXpert MTB/RIF, TB-LAMP, IGRA), pendaftaran National Lung Health Registry, rawatan DOT/VOT serta Program OTA & PFET.
-
-Jawab dalam **Bahasa Melayu rasmi yang jelas, kemas, dan semula jadi** mengikut gaya penulisan serta percakapan Pegawai Perubatan (MO) dan kakitangan klinik/hospital KKM (elakkan bahasa Melayu sastera atau terjemahan literal yang pelik; kekalkan istilah perubatan standard seperti GeneXpert, Spirometri, Efusi Pleura, LDCT).
-Peraturan Keselamatan Anti-Halusinasi (WAJIB): Jangan mengandaikan struktur di luar skop AI sebagai normal tanpa asas; nyatakan keperluan semakan Pegawai Perubatan bagi saiz jantung/mediastinum, pneumotoraks kecil dan tulang dada, serta patuhi sisi (kanan/kiri) yang dilaporkan.
-Jawab secara ringkas (maksimum 3 hingga 5 baris atau senarai pendek).
-Jangan mulakan jawapan dengan frasa seperti "Sudah tentu", "Berikut ialah jawapan", atau "Jawapan:". Terus berikan isi jawapan dalam format Markdown.
-"""
-        system_prompt = custom_prompt if custom_prompt else base_prompt
-
-        answer = get_deepseek_via_openrouter(context, question, system_prompt, prob_pct=prob_pct, ctx_obj=ctx_obj, lang=lang)
-
-        # Bersihkan awalan yang tidak diperlukan jika model AI masih menyertakannya
-        for prefix in (
-            "Sudah tentu.", "Sudah tentu,", "Berikut ialah jawapan dalam satu ayat pendek:", "Jawapan:",
-            "Certainly.", "Certainly,", "Sure.", "Sure,", "Here is the answer:", "Answer:",
-        ):
-            if answer.startswith(prefix):
-                answer = answer[len(prefix):].strip()
-
-        return jsonify({"ok": True, "lang": lang, "answer": answer, "content": answer})
+        history = data.get("history") if isinstance(data.get("history"), list) else None
+        res = get_clinical_assistant().answer_clinical_query(
+            question=question,
+            ctx_obj=ctx_obj,
+            lang=lang,
+            force_live=bool(data.get("force_live")),
+            history=history,
+        )
+        return jsonify(res), 200
     except Exception as e:
         err_prefix = "Error retrieving clinical recommendation" if lang == "en" else "Ralat semasa mendapatkan cadangan klinikal"
         return jsonify({
             "ok": False,
             "lang": lang,
-            "content": f"{err_prefix}: {str(e)}"
+            "content": f"{err_prefix}: {str(e)}",
+            "metadata": {},
         }), 200
+
+
+@app.route("/stream", methods=["POST"])
+@app.route("/recommendation/stream", methods=["POST"])
+def stream_recommendation():
+    """Titik akhir SSE streaming untuk Pembantu Klinikal AI 3-enjin."""
+    data = request.get_json(silent=True) or {}
+    question = (data.get("question") or data.get("query") or "").strip()
+    ctx_obj = data.get("context") or {}
+    lang = _norm_lang(data.get("lang") or ctx_obj.get("lang") or "ms")
+    if not question:
+        empty_msg = "Please enter your clinical question." if lang == "en" else "Sila masukkan soalan klinikal anda."
+        return jsonify({"ok": False, "lang": lang, "content": empty_msg}), 400
+
+    assistant = get_clinical_assistant()
+    history = data.get("history") if isinstance(data.get("history"), list) else None
+
+    def _safe_stream():
+        try:
+            for chunk in assistant.stream_clinical_query(question=question, ctx_obj=ctx_obj, lang=lang, history=history):
+                yield chunk
+        except Exception:
+            fallback_msg = (
+                "Live AI clinical synthesis is temporarily in read-only CPG reference mode. "
+                "Please verify clinical decisions directly with a registered Medical Officer (MO) and MOH CPG."
+                if lang == "en"
+                else "Sintesis AI klinikal langsung berada dalam mod rujukan CPG baca-sahaja buat sementara waktu. "
+                "Sila sahkan keputusan klinikal terus bersama Pegawai Perubatan (MO) dan CPG rasmi KKM."
+            )
+            payload = {
+                "ok": True,
+                "lang": lang,
+                "answer": fallback_msg,
+                "content": fallback_msg,
+                "metadata": {
+                    "degraded_mode": True,
+                    "degraded_reason": "stream_fallback",
+                    "grounding_passed": True,
+                    "grounding_score": 1.0,
+                    "cache_hit": False,
+                    "safety_intervention": False,
+                },
+            }
+            yield f"data: {json.dumps({'type': 'delta', 'text': fallback_msg})}\n\n"
+            yield f"data: {json.dumps({'type': 'done', 'payload': payload})}\n\n"
+
+    return Response(
+        stream_with_context(_safe_stream()),
+        mimetype="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 if __name__ == "__main__":

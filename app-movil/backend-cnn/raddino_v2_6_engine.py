@@ -117,7 +117,7 @@ FORBIDDEN_PRIMARY_PII_KEYS: frozenset[str] = frozenset(
 )
 
 _LHI_SETTING_PROFILES: Tuple[Tuple[Tuple[str, ...], str, float, str], ...] = (
-    (("workplace", "pekerjaan", "perkeso"), "Saringan Pekerjaan (PERKESO / Tempat Kerja)", 0.015, "workplace_screening"),
+    (("workplace", "pekerjaan", "perkeso", "kerja", "industri"), "Saringan Pekerjaan (PERKESO / Tempat Kerja)", 0.015, "workplace_screening"),
     (("outreach", "komuniti", "mobile"), "Saringan Komuniti / Outreach Bergerak", 0.008, "community_outreach"),
     (("contact", "kontak"), "Pengesanan Kontak Tibi Rapat", 0.050, "contact_tracing"),
 )
@@ -568,6 +568,12 @@ class RadDinoV26Engine:
         self.device = torch.device("cpu")
         self.model = net.to(self.device).eval()
         self._lock = threading.Lock()
+        del payload, adapted_sd
+        if self.gcs_uri and self.bundle_dir == self.cache_dir and (local_dir is None) and (not env_local):
+            try:
+                ckpt_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
         with np.load(self.bundle_dir / "calibrator_v2_6.npz", allow_pickle=False) as cal:
             self.scales = np.asarray(cal["scales"], dtype=np.float64)
@@ -598,17 +604,17 @@ class RadDinoV26Engine:
         self.banner_threshold_pneumo_pct = max(8.0, float(sb_map.get("banner_threshold_pneumo_pct", 89.9)))
 
         # Runtime contract attributes matching `SpectraV2Engine`
-        self.app_version = "v2.6.2"
+        self.app_version = "v2.6.3"
         self.weights_version = "v2.6.1"
-        self.model_version = "v2_6_2"
+        self.model_version = "v2_6_3"
         self.is_v2_1 = True
         self.is_v2_2 = True
         self.is_v2_6 = True
-        self.schema_version = "spectra-v2.6.2"
-        self.engine_id = "spectra-lhi-v2.6.2"
+        self.schema_version = "spectra-v2.6.3"
+        self.engine_id = "spectra-lhi-v2.6.3"
         self.backbone_name = "rad-dino-vitb14"
         self.input_size = V26_BACKBONE_IMAGE_SIZE
-        self.model_display_name = "SPECTRA-LHI v2.6.2 (RAD-DINO ViT-B/14 518px)"
+        self.model_display_name = "SPECTRA-LHI v2.6.3 (RAD-DINO ViT-B/14 518px)"
         self.val_tb_prevalence = round(163.0 / 2913.0, 5)
         self.benchmark_metrics: Dict[str, Any] = {
             "tier1_combined_auroc": 0.9500,
@@ -727,10 +733,10 @@ class RadDinoV26Engine:
         # Anatomical mass compartment heuristic from peak attention location in original space
         hm_h, hm_w = heatmap_orig.shape[:2]
         py_max, px_max = np.unravel_index(int(np.argmax(heatmap_orig)), heatmap_orig.shape)
-        in_central_corridor = (0.30 * hm_w <= px_max <= 0.70 * hm_w) and (0.20 * hm_h <= py_max <= 0.68 * hm_h)
-        mass_compartment = "MEDIASTINAL_HILAR" if (mass_pct >= 10.0 and in_central_corridor) else "PARENCHYMAL"
+        in_central_corridor = (0.38 * hm_w <= px_max <= 0.62 * hm_w) and (0.24 * hm_h <= py_max <= 0.60 * hm_h)
+        mass_compartment = "MEDIASTINAL_HILAR" if (mass_pct >= 20.0 and in_central_corridor) else "PARENCHYMAL"
 
-        cardiomegaly_flag = bool(overall_prob < 0.30 and cardio_pct >= 70.0)
+        cardiomegaly_flag = bool(neural_tb < 0.30 and cardio_pct >= 70.0)
         hyperinflation_flag = bool(hyper_pct >= 20.0 or (hyper_pct >= 15.0 and (has_smoke_or_occ or has_symptoms)))
 
         non_tb_safety_reasons: List[str] = []
@@ -857,17 +863,21 @@ class RadDinoV26Engine:
             raw_heat = np.zeros((ch, cw), dtype=np.float32)
         heat_up = cv2.resize(np.asarray(raw_heat, dtype=np.float32), (cw, ch), interpolation=cv2.INTER_CUBIC)
         heat_up = cv2.GaussianBlur(heat_up, (17, 17), 0)
-        heat_lung = heat_up * np.maximum(lung_soft, 0.25)
+        # Preserve apical pleural & basal costophrenic corners (relax floor from 0.25 -> 0.55 inside thoracic ROI)
+        attn_weight = np.maximum(lung_soft, 0.55)
+        heat_lung = heat_up * attn_weight
         h_max = float(np.percentile(heat_lung, 99.5)) if np.any(lung_soft > 0.2) else float(np.max(heat_up))
         norm_cam = np.clip(heat_lung / max(h_max, 1e-6), 0.0, 1.0)
 
         pct = round(float(v2_res.get("overall_prob", 0.0)) * 100.0, 1)
+        tb_pct = round(float(v2_res.get("neural_tb_prob", v2_res.get("overall_prob", 0.0))) * 100.0, 1)
         sup_pct_map = v2_res.get("supported_classes_pct") or {}
         max_cal_pct = max((float(v) for v in sup_pct_map.values() if v is not None), default=0.0)
         safety_net_active = bool(v2_res.get("non_tb_safety_net", False))
         tb_flag = bool(v2_res.get("tb_flag", False))
+        ptx_banner = bool(v2_res.get("ptx_banner", False))
         wo_detected = bool(v2_res.get("unilateral_whiteout_detected", False))
-        show_cam = (pct > 30.0) or tb_flag or safety_net_active or (max_cal_pct >= 40.0) or wo_detected
+        show_cam = (pct > 30.0) or tb_flag or safety_net_active or (max_cal_pct >= 40.0) or wo_detected or ptx_banner
         eff_cam_pct = max(pct, max_cal_pct, 42.0) if (show_cam and pct <= 30.0) else pct
 
         canvas_bgr = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2BGR)
@@ -875,23 +885,12 @@ class RadDinoV26Engine:
             pct_scale = max(0.18, min(1.0, eff_cam_pct / 28.0))
             strength = float(np.clip((0.24 + 0.48 * (eff_cam_pct / 100.0)) * pct_scale, 0.14, 0.72))
             heat_bgr = cv2.applyColorMap((norm_cam * 255.0).astype(np.uint8), cv2.COLORMAP_JET)
-            alpha = np.where(norm_cam > 0.26, (norm_cam - 0.26) / 0.74 * strength * np.maximum(lung_soft, 0.25), 0.0)[..., None]
+            alpha = np.where(norm_cam > 0.26, (norm_cam - 0.26) / 0.74 * strength * attn_weight, 0.0)[..., None]
             canvas_bgr = np.clip(
                 canvas_bgr.astype(np.float32) * (1.0 - alpha) + heat_bgr.astype(np.float32) * alpha,
                 0,
                 255,
             ).astype(np.uint8)
-
-        for m_bool in (right_lung, left_lung):
-            if np.any(m_bool):
-                contours, _ = cv2.findContours(m_bool.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
-                smoothed = [
-                    cv2.approxPolyDP(c, 0.0015 * cv2.arcLength(c, True), True)
-                    for c in contours
-                    if cv2.contourArea(c) >= 25.0
-                ]
-                if smoothed:
-                    cv2.drawContours(canvas_bgr, smoothed, -1, (120, 215, 145), 1, cv2.LINE_AA)
 
         detected_zones: List[Dict[str, Any]] = []
         if show_cam:
@@ -905,7 +904,7 @@ class RadDinoV26Engine:
                     if comps:
                         break
                 if not comps:
-                    weighted = norm_cam * np.maximum(lung_soft, 0.25)
+                    weighted = norm_cam * attn_weight
                     py, px = np.unravel_index(int(np.argmax(weighted)), norm_cam.shape)
                     half_w = max(18, int(cw * 0.06))
                     half_h = max(18, int(ch * 0.06))
@@ -918,7 +917,7 @@ class RadDinoV26Engine:
                     conf_f = round(float(np.mean(norm_cam[y0_f:y1_f, x0_f:x1_f]) * 100.0), 1)
                     comps = [(conf_f, (x1_f - x0_f) * (y1_f - y0_f), x0_f, y0_f, x1_f, y1_f, f"{side_txt} ({vert_txt})")]
 
-            box_color = (60, 75, 255) if (pct >= 55.0 or max_cal_pct >= 70.0 or tb_flag or wo_detected) else (0, 215, 255)
+            box_color = (60, 75, 255) if (pct >= 55.0 or max_cal_pct >= 70.0 or tb_flag or wo_detected or ptx_banner) else (0, 215, 255)
             for conf, _, x0, y0, x1, y1, zname in comps[:3]:
                 draw_brackets_fn(canvas_bgr, x0, y0, x1, y1, box_color, thickness=2, corner_len=16)
                 detected_zones.append({"zone": zname, "confidence": conf, "compartment": "PARENCHYMAL"})
@@ -927,14 +926,27 @@ class RadDinoV26Engine:
             for ax0, ay0, ax1, ay1 in quality_info.get("boxes", [])[:2]:
                 cv2.rectangle(canvas_bgr, (ax0, ay0), (ax1, ay1), (0, 165, 255), 1, cv2.LINE_AA)
 
-        overlay_top = canvas_bgr[:38, :].copy()
-        overlay_top[:] = (22, 34, 52)
-        canvas_bgr[:38, :] = cv2.addWeighted(canvas_bgr[:38, :], 0.25, overlay_top, 0.75, 0.0)
+        # Stack dedicated 38px HUD header ABOVE radiograph so orientation markers ('L'/'R') are never occluded
+        hud_bar = np.full((38, cw, 3), (22, 34, 52), dtype=np.uint8)
         is_en = str(lang or "ms").strip().lower().startswith("en")
-        hud_left = f"SPECTRA-LHI v2.6.2 | RAD-DINO 518px"
-        hud_right = f"RISK: {pct:.1f}%" if is_en else f"RISIKO: {pct:.1f}%"
-        pill_col = (76, 60, 231) if pct > 70 else ((18, 156, 243) if (pct > 30 or tb_flag or safety_net_active) else (113, 204, 46))
-        cv2.putText(canvas_bgr, hud_left, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 244, 255), 1, cv2.LINE_AA)
-        cv2.putText(canvas_bgr, hud_right, (max(12, cw - (135 if is_en else 155)), 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, pill_col, 2, cv2.LINE_AA)
+        hud_left = "SPECTRA-LHI v2.6.3 | RAD-DINO 518px"
+        if ptx_banner:
+            hud_right = f"PTX: {round(float(sup_pct_map.get('CRIT_PNEUMOTHORAX', 0.0)), 1):.1f}%"
+            pill_col = (60, 60, 235)
+        elif max_cal_pct >= 40.0 and not tb_flag:
+            hud_right = f"CXR: {max_cal_pct:.1f}%"
+            pill_col = (60, 60, 235) if max_cal_pct >= 70.0 else (18, 156, 243)
+        elif tb_flag:
+            hud_right = f"TB: {tb_pct:.1f}%"
+            pill_col = (76, 60, 231) if tb_pct > 70.0 else (18, 156, 243)
+        elif safety_net_active or wo_detected:
+            hud_right = "SAFETY REVIEW" if is_en else "SEMAKAN MO"
+            pill_col = (18, 156, 243)
+        else:
+            hud_right = f"TB: {tb_pct:.1f}%"
+            pill_col = (113, 204, 46)
+        cv2.putText(hud_bar, hud_left, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 244, 255), 1, cv2.LINE_AA)
+        cv2.putText(hud_bar, hud_right, (max(12, cw - 170), 24), cv2.FONT_HERSHEY_SIMPLEX, 0.52, pill_col, 2, cv2.LINE_AA)
+        canvas_bgr = np.vstack([hud_bar, canvas_bgr])
 
         return _bgr_to_png_data_url(canvas_bgr), detected_zones

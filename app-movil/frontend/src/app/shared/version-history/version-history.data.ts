@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = 'v2.6.2';
+export const CURRENT_APP_VERSION = 'v2.6.3';
 export const VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version';
 
 export interface VersionReleaseEntry {
@@ -12,10 +12,22 @@ export interface VersionReleaseEntry {
 
 export const VERSION_HISTORY_ENTRIES: VersionReleaseEntry[] = [
   {
-    version: 'v2.6.2',
-    date: '2026-12-13',
+    version: 'v2.6.3',
+    date: '2026-12-14',
     isLatest: true,
     badge: 'LATEST',
+    title: 'Whole-App Reliability, DICOM/CLIP Hardening & Clinical AI CPG Alignment',
+    highlights: [
+      'Unified strict 5-tier RAD-DINO clinical parity across Web UI, PACS viewer, SBAR handover, Clinical AI CPG Assistant, and crisp 2-page PyMuPDF PDF reports.',
+      'Integrated 3-Engine MOH CPG Clinical AI Assistant & Verified CPG Q&A (99) drawer directly into the primary v2.6 production cutover with Cloud Run concurrency/IAM hardening.',
+      'Added multi-frame/RGB/VOI-LUT DICOM decoding, 16-bit percentile normalization, extensionless DICM detection, PACS drag-to-pan zoom, and IDOR-protected report endpoints.',
+      'Replaced legacy Platt/temp label mismatches with accurate CALIBRATED TB (PLATT), consolidated Fibrosis/ILD scoring, and hardened auth session revocation.',
+    ],
+  },
+  {
+    version: 'v2.6.2',
+    date: '2026-12-13',
+    badge: 'Clinical Safety Gate',
     title: 'Clinical Safety Alignment, Deterministic Headline & PDF Delivery Upgrade',
     highlights: [
       'Official Pilot Scope: PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory).',

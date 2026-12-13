@@ -20,7 +20,7 @@
          [class.sp-prob--high]="tbProbability > 70"
          [class.sp-prob--medium]="tbProbability > 30 && tbProbability <= 70"
          [class.sp-prob--low]="tbProbability <= 30">
-      {{ t('Skor Tibi:', 'TB Score:') }} {{ tbProbability }}%
+      {{ t(primaryBadgeLabelMs, primaryBadgeLabelEn) }} {{ tbProbability }}%
     </div>
   </div>
 
@@ -40,6 +40,73 @@
     </button>
   </ion-buttons>
 </ion-toolbar>
+
+<!-- ── Bar Bank Q&A CPG Disahkan (Sifar Kos Gemini) ── -->
+<div class="sp-qa-bar">
+  <button type="button" class="sp-qa-toggle-btn" (click)="toggleQaPanel()">
+    <span class="sp-qa-toggle-left">
+      <ion-icon name="library-outline"></ion-icon>
+      <span>{{ t('Q&A CPG Disahkan', 'Verified CPG Q&A') }} ({{ verifiedQaTotal || 99 }})</span>
+    </span>
+    <ion-icon [name]="qaPanelOpen ? 'chevron-up-outline' : 'chevron-down-outline'"></ion-icon>
+  </button>
+
+  <div class="sp-qa-drawer" *ngIf="qaPanelOpen">
+    <div class="sp-qa-controls">
+      <div class="sp-qa-search">
+        <ion-icon name="search-outline"></ion-icon>
+        <input
+          type="text"
+          [(ngModel)]="qaSearchText"
+          [placeholder]="t('Cari kata kunci (contoh: FDC, kontak, LDCT, kehamilan)...', 'Search keyword (e.g. FDC, contact, LDCT, pregnancy)...')"
+          [attr.aria-label]="t('Cari Q&A CPG Disahkan', 'Search Verified CPG Q&A')"
+        />
+        <button type="button" class="sp-qa-clear" *ngIf="qaSearchText" (click)="qaSearchText = ''">&times;</button>
+      </div>
+
+      <div class="sp-qa-filters">
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'all'" (click)="qaSelectedDomain = 'all'">
+          {{ t('Semua', 'All') }} ({{ verifiedQaTotal || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'tb_active_workup'" (click)="qaSelectedDomain = 'tb_active_workup'">
+          TB Workup ({{ verifiedQaDomainCounts['tb_active_workup'] || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'pkd_contact_ltbi'" (click)="qaSelectedDomain = 'pkd_contact_ltbi'">
+          PKD / LTBI ({{ verifiedQaDomainCounts['pkd_contact_ltbi'] || 0 }})
+        </button>
+        <button type="button" class="sp-qa-chip" [class.active]="qaSelectedDomain === 'lhi_nodule_cancer'" (click)="qaSelectedDomain = 'lhi_nodule_cancer'">
+          LHI / Lung Cancer ({{ verifiedQaDomainCounts['lhi_nodule_cancer'] || 0 }})
+        </button>
+        <span class="sp-qa-lang-sep"></span>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'all'" (click)="qaSelectedLang = 'all'">All</button>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'ms'" (click)="qaSelectedLang = 'ms'">BM</button>
+        <button type="button" class="sp-qa-chip lang" [class.active]="qaSelectedLang === 'en'" (click)="qaSelectedLang = 'en'">EN</button>
+      </div>
+    </div>
+
+    <div class="sp-qa-status" *ngIf="qaLoading">{{ t('Memuatkan bank Q&A disahkan...', 'Loading verified Q&A bank...') }}</div>
+    <div class="sp-qa-status error" *ngIf="!qaLoading && qaError">{{ qaError }}</div>
+    <div class="sp-qa-status" *ngIf="!qaLoading && !qaError && filteredVerifiedQa.length === 0">
+      {{ t('Tiada soalan sepadan ditemui.', 'No matching verified questions found.') }}
+    </div>
+
+    <div class="sp-qa-list" *ngIf="!qaLoading && !qaError && filteredVerifiedQa.length > 0">
+      <button
+        type="button"
+        class="sp-qa-item"
+        *ngFor="let qa of filteredVerifiedQa"
+        (click)="selectVerifiedQA(qa)"
+      >
+        <span class="sp-qa-item-q">{{ qa.question }}</span>
+        <span class="sp-qa-item-meta">
+          <span class="sp-qa-tag">{{ formatDomainLabel(qa.clinical_domain) }}</span>
+          <span class="sp-qa-tag">{{ qa.lang === 'en' ? 'EN' : 'BM' }}</span>
+          <span class="sp-qa-score">{{ (qa.grounding_score * 100) | number:'1.0-0' }}%</span>
+        </span>
+      </button>
+    </div>
+  </div>
+</div>
 
 <!-- ── Jalur Pratonton X-Ray & Telemetri v2 ── -->
 <div class="sp-chat-preview-strip" *ngIf="imagePreview">
@@ -89,8 +156,51 @@
 
       <!-- Gelembung Mesej -->
       <div class="sp-bubble" [class.sp-bubble--user]="msg.isUser" [class.sp-bubble--ai]="!msg.isUser">
+        <div class="sp-chat-emergency-banner" *ngIf="!msg.isUser && msg.metadata?.emergency_banner">
+          <ion-icon name="alert-circle-outline"></ion-icon>
+          <span>{{ t('AMARAN KECEMASAN KLINIKAL — Penilaian serta-merta oleh Pegawai Perubatan (MO) dan tanda vital diperlukan.', 'URGENT CLINICAL EMERGENCY — Immediate Medical Officer (MO) assessment & vital signs required.') }}</span>
+        </div>
         <div [innerHTML]="msg.renderedText | markdownFormat"></div>
         <span *ngIf="msg.isTyping" class="sp-caret" aria-hidden="true"></span>
+        <div class="sp-chat-meta-badges" *ngIf="!msg.isUser && !msg.isTyping && msg.metadata as meta">
+          <span class="sp-meta-pill domain" *ngIf="meta.clinical_domain">
+            {{ formatDomainLabel(meta.clinical_domain) }}
+          </span>
+          <span
+            class="sp-meta-pill"
+            [class.grounded]="meta.grounding_passed !== false"
+            [class.warn]="meta.grounding_passed === false"
+            *ngIf="meta.grounding_score != null"
+          >
+            <ion-icon name="checkmark-circle-outline"></ion-icon>
+            {{ t('Grounding', 'Grounded') }} {{ (meta.grounding_score * 100) | number:'1.0-0' }}%
+          </span>
+          <span class="sp-meta-pill effort" *ngIf="meta.thinking_effort && meta.thinking_effort !== 'NONE'">
+            <ion-icon name="flash-outline"></ion-icon>
+            {{ meta.thinking_effort }}<ng-container *ngIf="meta.decision_confidence"> · {{ (meta.decision_confidence * 100) | number:'1.0-0' }}%</ng-container>
+          </span>
+          <span class="sp-meta-pill cache" *ngIf="meta.cache_hit">
+            {{ t('Q&A Disahkan', 'Verified Q&A') }}
+          </span>
+          <span class="sp-meta-pill warn" *ngIf="meta.degraded_mode">
+            {{ t('Mod Rujukan CPG', 'CPG Reference Mode') }}
+          </span>
+          <span class="sp-meta-pill warn" *ngIf="meta.safety_intervention">
+            <ion-icon name="warning-outline"></ion-icon>
+            {{ t('Semakan CDSS', 'CDSS Guard') }}
+          </span>
+        </div>
+        <div class="sp-chat-citations" *ngIf="!msg.isUser && !msg.isTyping && msg.metadata?.citations?.length">
+          <div class="sp-citations-title">
+            <ion-icon name="book-outline"></ion-icon>
+            <span>{{ t('Sumber Rujukan CPG:', 'CPG Citations:') }}</span>
+          </div>
+          <ul>
+            <li *ngFor="let c of msg.metadata!.citations">
+              {{ c.title }} <span class="sp-cite-page">(m.s. {{ c.page }})</span>
+            </li>
+          </ul>
+        </div>
         <div class="sp-bubble-actions" *ngIf="!msg.isUser && !msg.isTyping && msg.text">
           <button
             type="button"
@@ -131,8 +241,8 @@
     <button
       class="sp-send-btn"
       (click)="sendMessage()"
-      [disabled]="!currentMessage"
-      [class.sp-send-btn--active]="currentMessage"
+      [disabled]="!currentMessage.trim() || isSending"
+      [class.sp-send-btn--active]="currentMessage.trim() && !isSending"
       [attr.aria-label]="t('Hantar', 'Send')"
     >
       <ion-icon name="send"></ion-icon>

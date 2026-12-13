@@ -1,6 +1,6 @@
 import { Injectable } from '@angular/core';
 import { HttpClient, HttpHeaders } from '@angular/common/http';
-import { Observable } from 'rxjs';
+import { Observable, timeout } from 'rxjs';
 import { environment } from 'src/environments/environment';
 
 /** Data muatan yang dihantar ke titik akhir /analyze-image. */
@@ -72,6 +72,12 @@ export interface SpectraV2Telemetry {
   banner_threshold_pneumo_pct?: number;
   tb_threshold_pct?: number;
   tb_flag?: boolean;
+  neural_tb_pct?: number;
+  headline_priority_tier?: number | null;
+  top_class?: string;
+  top_class_en?: string;
+  top_class_ms?: string;
+  top_class_pct?: number;
   ptx_banner?: boolean;
   unilateral_whiteout_detected?: boolean;
   unilateral_whiteout_side?: string;
@@ -146,7 +152,7 @@ export class ImageService {
    */
   sendImage(payload: AnalyzePayload): Observable<AnalyzeResponse> {
     const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
-    return this.http.post<AnalyzeResponse>(this.apiUrl, payload, { headers });
+    return this.http.post<AnalyzeResponse>(this.apiUrl, payload, { headers }).pipe(timeout(90_000));
   }
 
   downloadOfficialReportPdf(payload: {
@@ -158,6 +164,6 @@ export class ImageService {
     return this.http.post(`${environment.cnnApiUrl}/report-pdf`, payload, {
       headers,
       responseType: 'blob',
-    });
+    }).pipe(timeout(60_000));
   }
 }

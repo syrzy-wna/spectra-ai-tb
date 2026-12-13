@@ -175,33 +175,38 @@ export class AuthService {
     }
     this.initPromise = (async () => {
       try {
-        const cfg = await firstValueFrom(
-          this.http.get<AuthPublicConfig>(`${this.baseUrl}/auth/config`)
-        );
-        if (cfg?.ok) {
-          this.configSubject.next(cfg);
-        }
-      } catch {
-        // Kekalkan konfigurasi lalai jika luar talian sementara
-      }
-
-      // Semak jika pengguna baru kembali daripada Google signInWithRedirect
-      if (this.googleEnabled) {
         try {
-          const { auth, getRedirectResult } = await this.getFirebaseAuthClient();
-          const redirectRes = await getRedirectResult(auth);
-          if (redirectRes?.user) {
-            const idToken = await redirectRes.user.getIdToken();
-            this.redirectCompleted = true;
-            await this.exchangeGoogleIdToken(idToken);
-            return;
+          const cfg = await firstValueFrom(
+            this.http.get<AuthPublicConfig>(`${this.baseUrl}/auth/config`)
+          );
+          if (cfg?.ok) {
+            this.configSubject.next(cfg);
           }
         } catch {
-          // Tiada redirect aktif
+          // Kekalkan konfigurasi lalai jika luar talian sementara
         }
-      }
 
-      await this.refreshMe();
+        // Semak jika pengguna baru kembali daripada Google signInWithRedirect
+        if (this.googleEnabled) {
+          try {
+            const { auth, getRedirectResult } = await this.getFirebaseAuthClient();
+            const redirectRes = await getRedirectResult(auth);
+            if (redirectRes?.user) {
+              const idToken = await redirectRes.user.getIdToken();
+              this.redirectCompleted = true;
+              await this.exchangeGoogleIdToken(idToken);
+              return;
+            }
+          } catch {
+            // Tiada redirect aktif
+          }
+        }
+
+        await this.refreshMe();
+      } catch (err) {
+        this.initPromise = null;
+        throw err;
+      }
     })();
     return this.initPromise;
   }
@@ -258,24 +263,29 @@ export class AuthService {
   private async getFirebaseAuthClient(): Promise<any> {
     if (!this.firebaseInitPromise) {
       this.firebaseInitPromise = (async () => {
-        const fbCfg = this.configSubject.value?.firebase;
-        if (!fbCfg?.apiKey || !fbCfg?.projectId) {
-          throw new Error('Konfigurasi Google Sign-In tidak tersedia.');
+        try {
+          const fbCfg = this.configSubject.value?.firebase;
+          if (!fbCfg?.apiKey || !fbCfg?.projectId) {
+            throw new Error('Konfigurasi Google Sign-In tidak tersedia.');
+          }
+          const [{ initializeApp, getApps }, authMod] = await Promise.all([
+            import('firebase/app'),
+            import('firebase/auth'),
+          ]);
+          const app = getApps().length ? getApps()[0] : initializeApp(fbCfg);
+          const auth = authMod.getAuth(app);
+          return {
+            auth,
+            GoogleAuthProvider: authMod.GoogleAuthProvider,
+            signInWithPopup: authMod.signInWithPopup,
+            signInWithRedirect: authMod.signInWithRedirect,
+            getRedirectResult: authMod.getRedirectResult,
+            signOut: authMod.signOut,
+          };
+        } catch (err) {
+          this.firebaseInitPromise = null;
+          throw err;
         }
-        const [{ initializeApp, getApps }, authMod] = await Promise.all([
-          import('firebase/app'),
-          import('firebase/auth'),
-        ]);
-        const app = getApps().length ? getApps()[0] : initializeApp(fbCfg);
-        const auth = authMod.getAuth(app);
-        return {
-          auth,
-          GoogleAuthProvider: authMod.GoogleAuthProvider,
-          signInWithPopup: authMod.signInWithPopup,
-          signInWithRedirect: authMod.signInWithRedirect,
-          getRedirectResult: authMod.getRedirectResult,
-          signOut: authMod.signOut,
-        };
       })();
     }
     return this.firebaseInitPromise;
@@ -337,13 +347,13 @@ export class AuthService {
   }
 
   async logout(): Promise<void> {
-    this.saveToken(null);
-    this.userSubject.next(null);
     try {
       await firstValueFrom(this.http.post(`${this.baseUrl}/auth/logout`, {}));
     } catch {
       // Abaikan ralat rangkaian semasa log keluar
     }
+    this.saveToken(null);
+    this.userSubject.next(null);
     if (this.firebaseInitPromise) {
       try {
         const { auth, signOut } = await this.firebaseInitPromise;

@@ -183,6 +183,13 @@ export class HomePage implements OnInit, OnDestroy {
   // Keputusan Diagnosis & Telemetri SPECTRA-LHI v2
   showResults = false;
   tbProbability = 0;
+  neuralTbPct = 0;
+  topClassEn = '';
+  topClassMs = '';
+  topClassPct = 0;
+  patientDetailsDirty = false;
+  isExportingPdf = false;
+  isAuthenticating = false;
   diagnosisLabel = '';
   headlineEn = '';
   headlineMs = '';
@@ -207,6 +214,14 @@ export class HomePage implements OnInit, OnDestroy {
   isXrayInverted = false;
   isHighContrast = false;
   xrayZoomLevel = 1;
+  xrayPanX = 0;
+  xrayPanY = 0;
+  private isDraggingPan = false;
+  private panStartX = 0;
+  private panStartY = 0;
+  private panOriginX = 0;
+  private panOriginY = 0;
+  private dicomPreviewSub?: Subscription;
 
   detectedZones: DetectedZone[] = [];
   detailScores: Record<string, number> | null = null;
@@ -360,6 +375,7 @@ export class HomePage implements OnInit, OnDestroy {
   ngOnDestroy(): void {
     this.langSub?.unsubscribe();
     this.userSub?.unsubscribe();
+    this.dicomPreviewSub?.unsubscribe();
     if (this.splashDismissedListener) {
       window.removeEventListener('spectra:splash-dismissed', this.splashDismissedListener);
       this.splashDismissedListener = undefined;
@@ -373,7 +389,6 @@ export class HomePage implements OnInit, OnDestroy {
   setLanguage(lang: AppLang): void {
     if (lang === this.currentLang) return;
     this.langSvc.setLang(lang);
-    this.applyLanguageChange(lang);
     this.presentToast(
       lang === 'en'
         ? 'Language switched to Medical English.'
@@ -465,6 +480,17 @@ export class HomePage implements OnInit, OnDestroy {
         : this.cleanOriginalImageUrl || this.imageDataUrl || undefined;
     this.chatContext.setDiagnosisContext({
       probability: Math.max(0, Math.min(1, this.tbProbability / 100)),
+      neuralTbPct: this.neuralTbPct,
+      tbFlag: Boolean(this.spectraV2?.tb_flag),
+      headlinePriorityTier: this.headlinePriorityTier ?? undefined,
+      topClassEn: this.topClassEn || this.headlineEn || this.diagnosisLabel || undefined,
+      topClassMs: this.topClassMs || this.headlineMs || this.diagnosisLabel || undefined,
+      topClassPct: this.topClassPct || undefined,
+      patientAge: this.patientAge.trim() || undefined,
+      patientGender: this.patientGender || undefined,
+      patientCategory: this.patientCategory || undefined,
+      safetyBanners: [...(this.safetyBanners || [])],
+      triggeredRules: [...(this.triggeredRules || [])],
       imageUrl: activeImage,
       diagnosis: this.diagnosisLabel || undefined,
       modelVersion: this.modelVersion || undefined,
@@ -480,6 +506,12 @@ export class HomePage implements OnInit, OnDestroy {
       spirometryStatus: this.spirometryStatus,
       lang: this.currentLang,
     });
+  }
+
+  markPatientDetailsDirty(): void {
+    if (this.isInferenceLocked) {
+      this.patientDetailsDirty = true;
+    }
   }
 
   displayRiskFactor(rf: string): string {
@@ -520,14 +552,16 @@ export class HomePage implements OnInit, OnDestroy {
   }
 
   displayPatientGender(genderRaw: string): string {
-    const low = (genderRaw || '').toLowerCase();
+    const low = (genderRaw || '').trim().toLowerCase();
+    const isFemale = low === 'f' || low.includes('female') || low.includes('perempuan');
+    const isMale = !isFemale && (low === 'm' || low === 'male' || low.includes('lelaki'));
     if (this.currentLang === 'en') {
-      if (low.includes('lelaki') || low === 'male' || low === 'm') return 'Male';
-      if (low.includes('perempuan') || low === 'female' || low === 'f') return 'Female';
+      if (isFemale) return 'Female';
+      if (isMale) return 'Male';
       return 'Not Specified';
     }
-    if (low.includes('male') || low.includes('lelaki')) return 'Lelaki';
-    if (low.includes('female') || low.includes('perempuan')) return 'Perempuan';
+    if (isFemale) return 'Perempuan';
+    if (isMale) return 'Lelaki';
     return 'Tidak Dinyatakan';
   }
 
@@ -688,7 +722,8 @@ export class HomePage implements OnInit, OnDestroy {
 
       if (this.isDicomSelected) {
         this.dicomSelectedName = file.name;
-        this.validatorService.getPreview(this.payloadBase64!).subscribe({
+        this.dicomPreviewSub?.unsubscribe();
+        this.dicomPreviewSub = this.validatorService.getPreview(this.payloadBase64!).subscribe({
           next: (dataUrl) => (this.imageDataUrl = dataUrl),
           error: (err) => {
             this.imageDataUrl = null;
@@ -949,7 +984,8 @@ export class HomePage implements OnInit, OnDestroy {
     this.hideTip();
   }
   @HostListener('window:keydown', ['$event']) onKeyDown(event: KeyboardEvent) {
-    if (!this.showResults || this.isAuthModalOpen) return;
+    if (!this.showResults || this.isAuthModalOpen || this.isVersionModalOpen) return;
+    if (typeof document !== 'undefined' && document.querySelector('ion-modal')) return;
     if (event.ctrlKey || event.metaKey || event.altKey) return;
     const target = event.target as HTMLElement | null;
     const tag = target?.tagName?.toUpperCase() || '';
@@ -1159,76 +1195,43 @@ export class HomePage implements OnInit, OnDestroy {
   }
 
   private async ensureSignedInForAnalyze(): Promise<boolean> {
-    await this.authService.initSession();
-    if (this.authService.isAuthenticated) {
-      await this.pendingAnalysis.clearPendingAnalysis();
-      return true;
-    }
-
-    await this.pendingAnalysis.savePendingAnalysis({
-      payloadBase64: this.payloadBase64 || '',
-      imageDataUrl: this.imageDataUrl ?? null,
-      isDicomSelected: this.isDicomSelected,
-      dicomSelectedName: this.dicomSelectedName,
-      patientName: this.patientName,
-      patientAge: this.patientAge,
-      patientGender: this.patientGender,
-      patientCategory: this.patientCategory,
-      lhiSetting: this.lhiSetting,
-      spirometryStatus: this.spirometryStatus,
-      selectedRiskFactors: [...this.selectedRiskFactors],
-      selectedSymptoms: [...this.selectedSymptoms],
-      currentLang: this.currentLang,
-      autoResume: true,
-      savedAt: Date.now(),
-    });
-
-    await this.presentToast(
-      this.t(
-        'Sila log masuk menggunakan akaun Google untuk meneruskan analisis X-Ray AI.',
-        'Please sign in with your Google account to run AI X-Ray analysis.'
-      )
-    );
-
-    if (this.authService.googleEnabled) {
-      try {
-        await this.authService.loginWithGoogle();
+    if (this.isAuthenticating) return false;
+    this.isAuthenticating = true;
+    try {
+      await this.authService.initSession();
+      if (this.authService.isAuthenticated) {
         await this.pendingAnalysis.clearPendingAnalysis();
-        return this.authService.isAuthenticated;
-      } catch (err: any) {
-        const msg = String(err?.message || '');
-        if (msg === 'REDIRECT_STARTED') {
-          // Biarkan PendingAnalysisService kekal untuk disambung semula apabila pengguna kembali daripada redirect
-          return false;
-        }
-        this.pendingAnalysis.markAutoResumeDisabled();
-        const code = String(err?.code || '');
-        if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
-          await this.presentToast(
-            this.t(
-              'Log masuk Google dibatalkan. Fail X-Ray dan borang anda masih disimpan — klik Analisa untuk cuba semula.',
-              'Google Sign-In was cancelled. Your uploaded CXR and form remain preserved — click Analyze to retry.'
-            )
-          );
-          return false;
-        }
-        // Jika Google Sign-In terhalang oleh ralat selain batal pengguna, tawarkan modal log masuk sebagai sandaran
-        const modalUser = await this.openAuthModal('analyze', 'login');
-        if (modalUser) {
-          await this.pendingAnalysis.clearPendingAnalysis();
-          return true;
-        }
-        return false;
+        return true;
       }
-    }
 
-    const signedIn = await this.openAuthModal('analyze', 'login');
-    if (signedIn) {
-      await this.pendingAnalysis.clearPendingAnalysis();
-      return true;
+      await this.pendingAnalysis.savePendingAnalysis({
+        payloadBase64: this.payloadBase64 || '',
+        imageDataUrl: this.imageDataUrl ?? null,
+        isDicomSelected: this.isDicomSelected,
+        dicomSelectedName: this.dicomSelectedName,
+        patientName: this.patientName,
+        patientAge: this.patientAge,
+        patientGender: this.patientGender,
+        patientCategory: this.patientCategory,
+        lhiSetting: this.lhiSetting,
+        spirometryStatus: this.spirometryStatus,
+        selectedRiskFactors: [...this.selectedRiskFactors],
+        selectedSymptoms: [...this.selectedSymptoms],
+        currentLang: this.currentLang,
+        autoResume: true,
+        savedAt: Date.now(),
+      });
+
+      const signedIn = await this.openAuthModal('analyze', 'login');
+      if (signedIn) {
+        await this.pendingAnalysis.clearPendingAnalysis();
+        return true;
+      }
+      this.pendingAnalysis.markAutoResumeDisabled();
+      return false;
+    } finally {
+      this.isAuthenticating = false;
     }
-    this.pendingAnalysis.markAutoResumeDisabled();
-    return false;
   }
 
   async analyzeImage() {
@@ -1275,7 +1278,6 @@ export class HomePage implements OnInit, OnDestroy {
 
       this.imageService.sendImage({
         image: this.payloadBase64,
-        xray_image_b64: this.imageDataUrl ?? undefined,
         patient_name: this.patientName.trim() || this.t('Tidak Dinyatakan', 'Not Provided'),
         patient_age: this.patientAge.trim() || '—',
         patient_gender: this.patientGender || '—',
@@ -1293,14 +1295,24 @@ export class HomePage implements OnInit, OnDestroy {
           }
 
           this.analysisLang = res.lang || this.currentLang;
-          this.tbProbability = Math.max(0.1, +Number(res.probability || 0).toFixed(1));
+          this.tbProbability = +Number(res.probability || 0).toFixed(1);
+          const sv2: any = res.spectra_v2 || {};
+          this.neuralTbPct = +(
+            sv2.neural_tb_pct != null
+              ? Number(sv2.neural_tb_pct)
+              : Number(sv2.supported_classes_pct?.['TB_ACT_INFILTRATE'] ?? res.probability ?? 0)
+          ).toFixed(1);
+          this.topClassEn = sv2.top_class_en || res.headline_en || res.diagnosis || '';
+          this.topClassMs = sv2.top_class_ms || res.headline_ms || res.diagnosis || '';
+          this.topClassPct = sv2.top_class_pct != null ? +Number(sv2.top_class_pct).toFixed(1) : this.tbProbability;
+          this.patientDetailsDirty = false;
           this.diagnosisLabel = res.diagnosis || '';
           this.headlineEn = res.headline_en || res.diagnosis || '';
           this.headlineMs = res.headline_ms || res.diagnosis || '';
-          this.headlinePriorityTier = res.headline_priority_tier ?? null;
+          this.headlinePriorityTier = res.headline_priority_tier ?? sv2.headline_priority_tier ?? null;
           this.reportRefId = res.ref_id || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.6.2';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.2 (RAD-DINO ViT-B/14 518px)';
+          this.schemaVersion = res.schema_version || 'spectra-v2.6.3';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.3 (RAD-DINO ViT-B/14 518px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -1353,7 +1365,8 @@ export class HomePage implements OnInit, OnDestroy {
           this.isValidating = false;
           this.currentStep = '';
           this.analysisPhase = 0;
-          if (Number(err?.status || 0) === 401) {
+          const st = Number(err?.status || 0);
+          if (st === 401) {
             void this.authService.logout();
             this.presentToast(
               this.t(
@@ -1363,12 +1376,21 @@ export class HomePage implements OnInit, OnDestroy {
             );
             return;
           }
-          this.presentToast(
-            this.t(
-              'Ralat semasa menganalisis imej X-Ray Dada.',
-              'An error occurred while analysing the Chest X-Ray image.'
-            )
+          let errText = this.t(
+            'Ralat semasa menganalisis imej X-Ray Dada.',
+            'An error occurred while analysing the Chest X-Ray image.'
           );
+          if (st === 413) {
+            errText = this.t('Saiz fail terlalu besar (had maksimum pelayan 75 MB).', 'File payload exceeds the 75 MB upload limit.');
+          } else if (st === 415 || st === 422) {
+            errText = err?.error?.error || this.t('Format fail imej atau DICOM tidak sah / rosak.', 'Invalid or unreadable image / DICOM format.');
+          } else if (st === 503 || st === 504 || err?.name === 'TimeoutError') {
+            errText = this.t('Pelayan AI sibuk atau tamat masa (90s). Sila cuba sebentar lagi.', 'AI server busy or timed out (90s). Please retry shortly.');
+          } else if (err?.error?.error) {
+            errText = String(err.error.error);
+          }
+          this.errorMsg = errText;
+          this.presentToast(errText);
         }
       );
     } catch (err) {
@@ -1444,6 +1466,11 @@ export class HomePage implements OnInit, OnDestroy {
     this.showAdvancedLhiForm = false;
     this.activeResultTab = 'metrics';
     this.tbProbability = 0;
+    this.neuralTbPct = 0;
+    this.topClassEn = '';
+    this.topClassMs = '';
+    this.topClassPct = 0;
+    this.patientDetailsDirty = false;
     this.diagnosisLabel = '';
     this.headlineEn = '';
     this.headlineMs = '';
@@ -1498,28 +1525,81 @@ export class HomePage implements OnInit, OnDestroy {
     return this.selectedSymptoms.includes(sym);
   }
 
+  getGaugeTitle(): string {
+    return this.tbProbability < 0.1 && this.tbProbability > 0
+      ? '< 0.1'
+      : `${this.tbProbability.toFixed(1)}`;
+  }
+
+  getGaugeSubtitle(): string {
+    if (this.isV26Engine()) {
+      if (this.headlinePriorityTier === 1 || this.headlinePriorityTier === 3) {
+        const clsName = this.currentLang === 'en' ? (this.topClassEn || 'Non-TB Thoracic Signal') : (this.topClassMs || 'Isyarat Toraks Bukan TB');
+        return `${clsName} · ${this.t('TB:', 'TB:')} ${this.neuralTbPct.toFixed(1)}%`;
+      }
+      return this.t(
+        `Skor TB Dikalibrasi (Platt): ${this.neuralTbPct.toFixed(1)}%`,
+        `Calibrated TB (Platt): ${this.neuralTbPct.toFixed(1)}%`
+      );
+    }
+    return this.t('Kebarangkalian TB AI', 'AI TB Triage Prob.');
+  }
+
   getMetricScore(key: string): string {
+    if (this.isV26Engine() && key === 'fibrosis') {
+      const fib = this.detailScores?.['fibrosis'];
+      const ild = this.spectraV2?.supported_classes_pct?.['ILD_RETICULAR'];
+      const nums = [fib, ild].filter((v): v is number => v != null && !Number.isNaN(v));
+      if (nums.length > 0) return `${Math.max(...nums).toFixed(1)}%`;
+    }
     const val = this.detailScores?.[key];
+    if (this.isV26Engine() && key === 'cavitation' && val == null) {
+      return this.t('Tidak Dinilai (v2.6)', 'Not Evaluated (v2.6)');
+    }
     return val != null ? `${val.toFixed(1)}%` : '—';
   }
 
   getMetricNumeric(key: string): number {
+    if (this.isV26Engine() && key === 'fibrosis') {
+      const fib = this.detailScores?.['fibrosis'];
+      const ild = this.spectraV2?.supported_classes_pct?.['ILD_RETICULAR'];
+      const nums = [fib, ild].filter((v): v is number => v != null && !Number.isNaN(v));
+      if (nums.length > 0) return Math.max(0, Math.min(100, Math.max(...nums)));
+    }
     const val = this.detailScores?.[key];
-    return val != null ? Math.max(0.5, Math.min(100, val)) : 0;
+    return val != null ? Math.max(0, Math.min(100, val)) : 0;
   }
 
   getMetricStatusLabel(key: string): string {
-    const val = this.detailScores?.[key] ?? 0;
+    const val = this.getMetricNumeric(key);
+    if (this.isV26Engine() && key === 'cavitation' && this.detailScores?.[key] == null) {
+      return this.t('Ditinggalkan (v2.6)', 'Withheld (v2.6)');
+    }
     if (val >= 45) return this.t('Tinggi', 'High');
     if (val >= 15) return this.t('Sederhana', 'Moderate');
     return this.t('Rendah / Tiada', 'Low / Minimal');
   }
 
   getMetricStatusClass(key: string): string {
-    const val = this.detailScores?.[key] ?? 0;
+    if (this.isV26Engine() && key === 'cavitation' && this.detailScores?.[key] == null) {
+      return 'metric-clear';
+    }
+    const val = this.getMetricNumeric(key);
     if (val >= 45) return 'metric-high';
     if (val >= 15) return 'metric-mod';
     return 'metric-clear';
+  }
+
+  getV26AdditionalChips(): Array<{ label: string; pct: number; high: boolean }> {
+    const sup = this.spectraV2?.supported_classes_pct;
+    if (!this.isV26Engine() || !sup) return [];
+    const items: Array<{ label: string; pct: number; high: boolean }> = [
+      { label: this.t('Pneumotoraks (PTX)', 'Pneumothorax (PTX)'), pct: Number(sup['CRIT_PNEUMOTHORAX'] ?? 0), high: Number(sup['CRIT_PNEUMOTHORAX'] ?? 0) >= 40 },
+      { label: this.t('Ketulan / Massa', 'Lung Mass'), pct: Number(sup['CA_MASS'] ?? 0), high: Number(sup['CA_MASS'] ?? 0) >= 40 },
+      { label: this.t('Kardiomegali', 'Cardiomegaly'), pct: Number(sup['CARDIO_CARDIOMEGALY'] ?? 0), high: Number(sup['CARDIO_CARDIOMEGALY'] ?? 0) >= 50 },
+      { label: this.t('Hiperinflasi (COPD)', 'Hyperinflation'), pct: Number(sup['AIR_HYPERINFLATION'] ?? 0), high: Number(sup['AIR_HYPERINFLATION'] ?? 0) >= 40 },
+    ];
+    return items.filter((x) => !Number.isNaN(x.pct));
   }
 
   isLdctRecommended(): boolean {
@@ -1608,13 +1688,18 @@ export class HomePage implements OnInit, OnDestroy {
   }
 
   isEffusionDominant(): boolean {
+    if (this.headlinePriorityTier === 1) return false;
+    const ptx = this.spectraV2?.supported_classes_pct?.['CRIT_PNEUMOTHORAX'] ?? 0;
+    if (ptx >= this.getPneumoBannerThresholdPct()) return false;
     if (this.spectraV2?.primary_risk_driver === 'non_tb_effusion') {
       return true;
     }
     const eff = this.detailScores?.['effusion'] ?? 0;
     const cav = this.detailScores?.['cavitation'] ?? 0;
     const nod = this.detailScores?.['nodules'] ?? 0;
-    return eff >= 35 && cav < 50 && nod < 25 && this.tbProbability > 30;
+    const effMin = this.isV26Engine() ? 40 : 35;
+    const nodMax = this.isV26Engine() ? 35 : 25;
+    return eff >= effMin && cav < 50 && nod < nodMax && (this.isV26Engine() || this.tbProbability > 30);
   }
 
   getProbabilityDescription(): string {
@@ -1629,6 +1714,28 @@ export class HomePage implements OnInit, OnDestroy {
         `EMERGENCY ALERT [BS-1] (Pneumothorax ${ptx.toFixed(1)}%): Acute pleural abnormality suspected. Obtain immediate bedside Medical Officer (MO) assessment.`
       );
     }
+    if (this.isV26Engine()) {
+      const tbNeural = this.neuralTbPct;
+      if (this.headlinePriorityTier === 2 || tbNeural >= 30) {
+        return this.t(
+          `Risiko tinggi Tibi Paru-paru (PTB) aktif (Skor TB ${tbNeural.toFixed(1)}%). Rujuk segera Pegawai Perubatan (MO) untuk ujian Kahak AFB x3 & GeneXpert MTB/RIF.`,
+          `High probability of active Pulmonary TB (TB score ${tbNeural.toFixed(1)}%). Refer urgently to a Medical Officer (MO) for Sputum AFB ×3 & GeneXpert MTB/RIF.`
+        );
+      }
+      if (this.headlinePriorityTier === 3) {
+        return this.t(
+          `Kelainan toraks bukan-TB utama dikesan (${this.topClassMs || this.diagnosisLabel}; TB Dikalibrasi ${tbNeural.toFixed(1)}%). Rujuk segera Pegawai Perubatan (MO) untuk penilaian lanjut dan tangguhkan spirometri jika kelainan pleura akut disyaki.`,
+          `Significant non-TB thoracic abnormality detected (${this.topClassEn || this.diagnosisLabel}; Calibrated TB ${tbNeural.toFixed(1)}%). Refer urgently to a Medical Officer (MO) and defer spirometry if acute pleural pathology is suspected.`
+        );
+      }
+      if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag || tbNeural >= 3.6) {
+        return this.t(
+          `Skor TB berkalibrasi (${tbNeural.toFixed(1)}%) melepasi ambang saringan sensitif 3.6%. Padankan dengan gejala pesakit dan dapatkan semakan Pegawai Perubatan (MO) untuk ujian Kahak AFB / GeneXpert.`,
+          `Calibrated TB score (${tbNeural.toFixed(1)}%) exceeds the sensitive 3.6% triage cutoff. Correlate clinically and obtain Medical Officer (MO) review for Sputum AFB / GeneXpert.`
+        );
+      }
+    }
+
     if (this.isEffusionDominant()) {
       return this.t(
         'Tanda cecair pleura / Efusi Pleura ketara dikesan. Rujuk segera Pegawai Perubatan (MO) untuk ultrasound pleura bagi membezakan jangkitan bakteria (Parapneumonic) atau TB Pleuritis.',
@@ -1716,6 +1823,16 @@ export class HomePage implements OnInit, OnDestroy {
             ? 'MODERATE RISK (Indeterminate/moderate CXR abnormality — correlate clinically & consider Sputum AFB / GeneXpert or repeat CXR)'
             : 'LOW RISK (Low AI probability of active TB — routine surveillance)';
       const extraEn: string[] = [];
+      if (this.isV26Engine()) {
+        const ptxEn = this.spectraV2?.supported_classes_pct?.['CRIT_PNEUMOTHORAX'] ?? 0;
+        if (this.headlinePriorityTier === 1 || ptxEn >= this.getPneumoBannerThresholdPct()) {
+          extraEn.push(`CRITICAL EMERGENCY [BS-1]: Acute Pneumothorax (${ptxEn.toFixed(1)}%). Emphasise urgent bedside MO assessment and strict spirometry contraindication.`);
+        } else if (this.headlinePriorityTier === 3) {
+          extraEn.push(`PRIMARY NON-TB FINDING: ${this.topClassEn || this.diagnosisLabel} (${this.topClassPct.toFixed(1)}%), calibrated TB ${this.neuralTbPct.toFixed(1)}%.`);
+        } else if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag) {
+          extraEn.push(`SENSITIVE TB SCREEN POSITIVE: Calibrated TB ${this.neuralTbPct.toFixed(1)}% (>=3.6% threshold).`);
+        }
+      }
       if (this.isEffusionDominant()) {
         extraEn.push(
           `CLINICAL PRIORITY: Dominant Pleural Effusion / Basal Opacity (${eff.toFixed(1)}%). Highlight urgent MO assessment & pleural ultrasound.`
@@ -1737,6 +1854,16 @@ Provide ONLY one concise clinical sentence in Medical English (using standard cl
             ? 'RISIKO SEDERHANA (Kelainan CXR sederhana — padankan dengan gejala & pertimbang ujian Kahak AFB / GeneXpert atau ulang CXR)'
             : 'RISIKO RENDAH (Tiada tanda TB aktif dalam skop AI — pantau rutin)';
       const extraFindings: string[] = [];
+      if (this.isV26Engine()) {
+        const ptxMs = this.spectraV2?.supported_classes_pct?.['CRIT_PNEUMOTHORAX'] ?? 0;
+        if (this.headlinePriorityTier === 1 || ptxMs >= this.getPneumoBannerThresholdPct()) {
+          extraFindings.push(`KECEMASAN KRITIKAL [BS-1]: Pneumotoraks (${ptxMs.toFixed(1)}%). Tekankan semakan segera MO dan JANGAN lakukan spirometri.`);
+        } else if (this.headlinePriorityTier === 3) {
+          extraFindings.push(`KELAINAN UTAMA BUKAN-TB: ${this.topClassMs || this.diagnosisLabel} (${this.topClassPct.toFixed(1)}%), skor TB berkalibrasi ${this.neuralTbPct.toFixed(1)}%.`);
+        } else if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag) {
+          extraFindings.push(`SARINGAN TB SENSITIF POSITIF: Skor TB berkalibrasi ${this.neuralTbPct.toFixed(1)}% (melepasi ambang 3.6%).`);
+        }
+      }
       if (this.isEffusionDominant()) {
         extraFindings.push(
           `KEUTAMAAN KLINIKAL: Efusi Pleura / Cecair Pleura dominan (${eff.toFixed(1)}%). Tekankan semakan segera Pegawai Perubatan & ultrasound pleura untuk membezakan punca Parapneumonic atau TB Pleuritis.`
@@ -1806,12 +1933,50 @@ Jawapan anda mestilah:
   }
 
   getFallbackRecommendation(prob: number): string {
+    const ptx = this.spectraV2?.supported_classes_pct?.['CRIT_PNEUMOTHORAX'] ?? 0;
+    const ptxThr = this.getPneumoBannerThresholdPct();
+    const hasJs5 = this.safetyBanners.some((b) => b?.rule_id === 'JS-5') || Boolean(this.spectraV2?.unilateral_whiteout_detected);
+    if (this.headlinePriorityTier === 1 || ptx >= ptxThr) {
+      return this.t(
+        `AMARAN KECEMASAN PNEUMOTORAKS (${ptx.toFixed(1)}%): Penilaian serta-merta Pegawai Perubatan (MO), pemantauan tanda vital/SpO2 dan pertimbangan dekompresi / tiub dada BTS 2023. JANGAN lakukan ujian spirometri.`,
+        `EMERGENCY PNEUMOTHORAX ALERT (${ptx.toFixed(1)}%): Arrange immediate bedside Medical Officer (MO) assessment, vitals/SpO2, and BTS 2023 pleural intervention. DO NOT perform spirometry.`
+      );
+    }
+    if (hasJs5 || (this.isV26Engine() && ptx >= 40)) {
+      return this.t(
+        'Semakan SEGERA Pegawai Perubatan (MO) diperlukan bagi kelegapan hemitoraks / kelainan pleura bukan-TB. Tangguhkan spirometri sehingga kecemasan toraks dan pneumotoraks diketepikan.',
+        'Urgent Medical Officer (MO) assessment is required for hemithorax white-out / elevated pleural signal. Defer spirometry until acute thoracic emergency and pneumothorax are excluded.'
+      );
+    }
+
     const ldctSuffix = this.isLdctRecommended()
       ? this.t(
           ' Pertimbangkan rujukan imbasan Low-Dose CT (LDCT) bagi menilai risiko kanser paru-paru mengikut LHI Malaysia 2025–2030.',
           ' Consider Low-Dose CT (LDCT) evaluation for lung cancer screening under LHI Malaysia 2025–2030.'
         )
       : '';
+
+    if (this.isV26Engine()) {
+      const tbNeural = this.neuralTbPct;
+      if (this.headlinePriorityTier === 2 || tbNeural >= 30) {
+        return this.t(
+          `Rujuk segera kepada Pegawai Perubatan (MO) untuk penilaian klinikal serta ujian pengesahan Kahak AFB x3 dan GeneXpert MTB/RIF mengikut garis panduan CPG TB KKM.${ldctSuffix}`,
+          `Refer urgently to a Medical Officer (MO) for clinical assessment, Sputum AFB ×3, and GeneXpert MTB/RIF confirmation per MOH TB CPG.${ldctSuffix}`
+        );
+      }
+      if (this.headlinePriorityTier === 3) {
+        return this.t(
+          `Kelainan bukan-TB utama dikesan (${this.topClassMs || this.diagnosisLabel}). Dapatkan semakan segera Pegawai Perubatan (MO), ultrasound/imej sasaran, dan ujian kahak jika terdapat gejala pernafasan.${ldctSuffix}`,
+          `Significant non-TB thoracic finding detected (${this.topClassEn || this.diagnosisLabel}). Obtain urgent Medical Officer (MO) review, targeted imaging, and sputum workup if symptomatic.${ldctSuffix}`
+        );
+      }
+      if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag || tbNeural >= 3.6) {
+        return this.t(
+          `Skor TB berkalibrasi melepasi ambang saringan sensitif 3.6% (${tbNeural.toFixed(1)}%). Dapatkan pengesahan Pegawai Perubatan (MO), padankan dengan gejala, dan pertimbangkan ujian Kahak AFB / GeneXpert MTB/RIF.${ldctSuffix}`,
+          `Calibrated TB score exceeds the 3.6% triage threshold (${tbNeural.toFixed(1)}%). Obtain Medical Officer (MO) correlation and consider Sputum AFB / GeneXpert MTB/RIF per clinical indication.${ldctSuffix}`
+        );
+      }
+    }
 
     if (this.isEffusionDominant()) {
       return this.t(
@@ -1955,6 +2120,8 @@ Jawapan anda mestilah:
       this.xrayZoomLevel = 2.2;
     } else {
       this.xrayZoomLevel = 1;
+      this.xrayPanX = 0;
+      this.xrayPanY = 0;
     }
   }
 
@@ -1962,6 +2129,31 @@ Jawapan anda mestilah:
     this.isXrayInverted = false;
     this.isHighContrast = false;
     this.xrayZoomLevel = 1;
+    this.xrayPanX = 0;
+    this.xrayPanY = 0;
+    this.isDraggingPan = false;
+  }
+
+  onXrayPointerDown(ev: PointerEvent): void {
+    if (this.xrayZoomLevel <= 1) return;
+    this.isDraggingPan = true;
+    this.panStartX = ev.clientX;
+    this.panStartY = ev.clientY;
+    this.panOriginX = this.xrayPanX;
+    this.panOriginY = this.xrayPanY;
+  }
+
+  onXrayPointerMove(ev: PointerEvent): void {
+    if (!this.isDraggingPan || this.xrayZoomLevel <= 1) return;
+    const maxPan = 160 * (this.xrayZoomLevel - 1);
+    const dx = ev.clientX - this.panStartX;
+    const dy = ev.clientY - this.panStartY;
+    this.xrayPanX = Math.max(-maxPan, Math.min(maxPan, this.panOriginX + dx));
+    this.xrayPanY = Math.max(-maxPan, Math.min(maxPan, this.panOriginY + dy));
+  }
+
+  onXrayPointerUp(): void {
+    this.isDraggingPan = false;
   }
 
   getXrayImageStyle(): Record<string, string> {
@@ -1974,8 +2166,9 @@ Jawapan anda mestilah:
     }
     return {
       filter: filters.length > 0 ? filters.join(' ') : 'none',
-      transform: `scale(${this.xrayZoomLevel})`,
+      transform: `translate(${this.xrayPanX}px, ${this.xrayPanY}px) scale(${this.xrayZoomLevel})`,
       transformOrigin: 'center center',
+      cursor: this.xrayZoomLevel > 1 ? (this.isDraggingPan ? 'grabbing' : 'grab') : 'default',
     };
   }
 
@@ -2229,11 +2422,13 @@ Jawapan anda mestilah:
     const lokasi = this.displaySettingLabel(this.lhiSetting);
 
     const riskTier =
-      this.tbProbability > 70
-        ? this.t('RISIKO TINGGI', 'HIGH RISK')
-        : this.tbProbability > 30
-          ? this.t('RISIKO SEDERHANA', 'MODERATE RISK')
-          : this.t('RISIKO RENDAH', 'LOW RISK');
+      this.headlinePriorityTier === 1
+        ? this.t('KECEMASAN [BS-1]', 'EMERGENCY [BS-1]')
+        : this.headlinePriorityTier === 2 || this.tbProbability > 70
+          ? this.t('RISIKO TINGGI', 'HIGH RISK')
+          : this.headlinePriorityTier === 3 || this.headlinePriorityTier === 4 || this.tbProbability > 30 || this.isV26HighFindingDetected()
+            ? this.t('SEMAKAN MO / SEDERHANA', 'MO REVIEW / MODERATE')
+            : this.t('RISIKO RENDAH', 'LOW RISK');
 
     const zonesText =
       this.detectedZones
@@ -2252,15 +2447,16 @@ Jawapan anda mestilah:
       const bayesText = this.calibrationBayes
         ? `Bayes PPV: ${this.calibrationBayes.posterior_ppv_pct.toFixed(1)}% (Prior ${this.calibrationBayes.assumed_prevalence_pct.toFixed(1)}%)`
         : 'Bayes PPV: —';
-      const ctrText =
-        this.spectraV2?.ctr != null
+      const ctrText = this.isRadDinoCtrNotApplicable()
+        ? 'CTR: Not Computed (RAD-DINO Mode — Visual MO Check)'
+        : this.spectraV2?.ctr != null
           ? `CTR ${this.spectraV2.ctr.toFixed(2)} (${this.getCtrStatus().label})`
           : 'CTR: Manual MO review';
       const lines = [
         '[CLINICAL SBAR HANDOVER NOTE — SPECTRA AI-TB (MOH MALAYSIA)]',
         `S (Situation): ${nama} (${umur} / ${jantina}) | Indication: ${kategori}`,
         `B (Background): Setting ${lokasi} | Risk Exposures: ${riskStr} | Symptoms: ${symStr}`,
-        `A (Assessment): ${this.diagnosisLabel || riskTier} — TB Score ${this.getDisplayedProbability()}% (${riskTier}) | ${bayesText} | ${ctrText}`,
+        `A (Assessment): ${this.getPrimaryHeadline() || riskTier} — Primary Score ${this.getDisplayedProbability()}% | Calibrated TB ${this.neuralTbPct.toFixed(1)}% (${riskTier}) | ${bayesText} | ${ctrText}`,
         `   Engine: ${this.modelVersion || 'SPECTRA-LHI'} | Flagged Zones: ${zonesText}`,
         `R (Recommendation): ${this.generatedRecommendation || this.getFallbackRecommendation(this.tbProbability)}`,
         ...this.getAlertSbarLines(),
@@ -2272,8 +2468,9 @@ Jawapan anda mestilah:
     const bayesText = this.calibrationBayes
       ? `Anggaran PPV: ${this.calibrationBayes.posterior_ppv_pct.toFixed(1)}% (Prevalens ${this.calibrationBayes.assumed_prevalence_pct.toFixed(1)}%)`
       : 'Anggaran PPV: —';
-    const ctrText =
-      this.spectraV2?.ctr != null
+    const ctrText = this.isRadDinoCtrNotApplicable()
+      ? 'CTR: Tidak Dikira (Mod RAD-DINO — Semakan Visual MO)'
+      : this.spectraV2?.ctr != null
         ? `CTR ${this.spectraV2.ctr.toFixed(2)} (${this.getCtrStatus().label})`
         : 'CTR: Perlu semakan MO';
 
@@ -2281,7 +2478,7 @@ Jawapan anda mestilah:
       '[NOTA RUJUKAN SBAR KLINIKAL — SPECTRA AI-TB KKM]',
       `S (Situation): ${nama} (${umur} / ${jantina}) | Kategori: ${kategori}`,
       `B (Background): Lokasi Saringan: ${lokasi} | Faktor Risiko: ${riskStr} | Gejala: ${symStr}`,
-      `A (Assessment): ${this.diagnosisLabel || riskTier} — Skor TB ${this.getDisplayedProbability()}% (${riskTier}) | ${bayesText} | ${ctrText}`,
+      `A (Assessment): ${this.getPrimaryHeadline() || riskTier} — Skor Utama ${this.getDisplayedProbability()}% | TB Dikalibrasi ${this.neuralTbPct.toFixed(1)}% (${riskTier}) | ${bayesText} | ${ctrText}`,
       `   Model AI: ${this.modelVersion || 'SPECTRA-LHI'} | Zon Dikesan: ${zonesText}`,
       `R (Recommendation): ${this.generatedRecommendation || this.getFallbackRecommendation(this.tbProbability)}`,
       ...this.getAlertSbarLines(),
@@ -2305,7 +2502,12 @@ Jawapan anda mestilah:
         );
       }
     }
-    if (this.failSafeDiscrepancyReason) {
+    for (const b of this.safetyBanners || []) {
+      const title = this.currentLang === 'en' ? (b.title_en || b.title_ms) : (b.title_ms || b.title_en);
+      const body = this.currentLang === 'en' ? (b.text_en || b.text_ms) : (b.text_ms || b.text_en);
+      alerts.push(`[${b.rule_id}] ${title}: ${body}`);
+    }
+    if (this.failSafeDiscrepancyReason && (this.safetyBanners || []).length === 0) {
       alerts.push(this.failSafeDiscrepancyReason);
     }
     return alerts;
@@ -2352,9 +2554,14 @@ Jawapan anda mestilah:
 
   getUserShortName(): string {
     const name = (this.currentUser?.full_name || '').trim();
-    if (name) return name;
+    if (name) {
+      const parts = name.split(/\s+/).filter(Boolean);
+      const compact = parts.slice(0, 2).join(' ');
+      return compact.length > 22 ? `${compact.slice(0, 21)}…` : compact;
+    }
     const email = (this.currentUser?.email || '').trim();
-    return email.includes('@') ? email.split('@')[0] : email;
+    const local = email.includes('@') ? email.split('@')[0] : email;
+    return local.length > 22 ? `${local.slice(0, 21)}…` : local;
   }
 
   async openAuthModal(
@@ -2795,23 +3002,20 @@ Jawapan anda mestilah:
   }
 
   async viewReport() {
-    if (!this.hasReportAvailable) return;
+    if (!this.hasReportAvailable || this.isExportingPdf) return;
     const failSafe = this.evaluateClinicalFailSafe();
     if (failSafe.blocked && failSafe.reason) {
       await this.presentToast(failSafe.reason);
       return;
     }
-    const canPreOpen = Boolean(this.currentUser && !this.isReportLocked && this.generatedReportHtml);
-    const preWin = canPreOpen ? window.open('', '_blank') : null;
     if (!(await this.ensureAuthenticatedForReport('view'))) {
-      if (preWin && !preWin.closed) preWin.close();
       return;
     }
     if (!this.generatedReportHtml) {
-      if (preWin && !preWin.closed) preWin.close();
       return;
     }
 
+    this.isExportingPdf = true;
     const safeRef = (this.reportRefId || 'REF-00000000').replace(/[^A-Za-z0-9_-]/g, '');
     const pdfFilename = `SPECTRA_Report_${safeRef}.pdf`;
     try {
@@ -2822,52 +3026,40 @@ Jawapan anda mestilah:
           lang: this.currentLang,
         })
       );
-      if (pdfBlob && pdfBlob.size > 0) {
-        const pdfUrl = URL.createObjectURL(pdfBlob);
-        this.triggerBlobUrlDownload(pdfUrl, pdfFilename);
-        if (preWin && !preWin.closed) {
-          preWin.location.href = pdfUrl;
+      if (pdfBlob && pdfBlob.size >= 5) {
+        const magic = new Uint8Array(await pdfBlob.slice(0, 5).arrayBuffer());
+        const isPdf = magic[0] === 0x25 && magic[1] === 0x50 && magic[2] === 0x44 && magic[3] === 0x46 && magic[4] === 0x2d;
+        if (isPdf) {
+          const pdfUrl = URL.createObjectURL(pdfBlob);
+          this.triggerBlobUrlDownload(pdfUrl, pdfFilename);
+          await this.presentToast(
+            failSafe.reason
+              ? this.t(
+                  `Laporan PDF rasmi dimuat turun (${pdfFilename}). Semakan MO wajib kerana amaran keselamatan.`,
+                  `Official PDF report downloaded (${pdfFilename}). Direct MO review required per safety notice.`
+                )
+              : this.t(
+                  `Laporan PDF rasmi dimuat turun: ${pdfFilename}.`,
+                  `Official PDF report downloaded: ${pdfFilename}.`
+                )
+          );
+          setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
+          return;
         }
-        await this.presentToast(
-          failSafe.reason
-            ? this.t(
-                `Laporan PDF rasmi dimuat turun (${pdfFilename}). Semakan MO wajib kerana amaran keselamatan.`,
-                `Official PDF report downloaded (${pdfFilename}). Direct MO review required per safety notice.`
-              )
-            : this.t(
-                `Laporan PDF rasmi dimuat turun: ${pdfFilename}.`,
-                `Official PDF report downloaded: ${pdfFilename}.`
-              )
-        );
-        setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
-        return;
       }
+      throw new Error('Invalid PDF magic header');
     } catch (pdfErr) {
       console.warn('PDF export fallback to HTML report:', pdfErr);
-    }
-
-    // Safe fallback if /report-pdf is unreachable
-    const blob = new Blob([this.generatedReportHtml], {
-      type: 'text/html;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    if (preWin && !preWin.closed) {
-      preWin.location.href = url;
-    } else {
       const filename = this.getReportFilename();
       this.triggerHtmlBlobDownload(this.generatedReportHtml, filename);
       await this.presentToast(
         this.t(
-          `Pop-up disekat oleh pelayar — laporan dimuat turun terus sebagai ${filename}.`,
-          `Browser pop-up blocked — official report downloaded directly as ${filename}.`
+          `Eksport PDF gagal sementara — laporan rasmi HTML dimuat turun sebagai ${filename}.`,
+          `PDF export temporarily unavailable — official HTML report downloaded as ${filename}.`
         )
       );
-      URL.revokeObjectURL(url);
-      return;
+    } finally {
+      this.isExportingPdf = false;
     }
-    if (failSafe.reason) {
-      await this.presentToast(failSafe.reason);
-    }
-    setTimeout(() => URL.revokeObjectURL(url), 60000);
   }
 }
