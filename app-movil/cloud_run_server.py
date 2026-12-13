@@ -177,6 +177,10 @@ app.add_url_rule("/analyze-image", "root_cnn_analyze", analyze_image_gateway, me
 app.add_url_rule("/api/cnn/ping", "api_cnn_ping", cnn_mod.ping, methods=["GET"])
 app.add_url_rule("/api/reports/<ref_id>", "api_get_stored_report", cnn_mod.get_stored_report, methods=["GET"])
 app.add_url_rule("/reports/<ref_id>", "root_get_stored_report", cnn_mod.get_stored_report, methods=["GET"])
+app.add_url_rule("/api/cnn/report-pdf", "api_cnn_report_pdf", cnn_mod.export_report_pdf, methods=["POST"])
+app.add_url_rule("/report-pdf", "root_cnn_report_pdf", cnn_mod.export_report_pdf, methods=["POST"])
+app.add_url_rule("/api/reports/<ref_id>/pdf", "api_get_stored_report_pdf", cnn_mod.get_stored_report_pdf, methods=["GET"])
+app.add_url_rule("/reports/<ref_id>/pdf", "root_get_stored_report_pdf", cnn_mod.get_stored_report_pdf, methods=["GET"])
 
 # ── 2. Backend Pengesahan X-Ray (OpenAI CLIP ViT-B/32 + Pratonton DICOM) ─────────────
 app.add_url_rule("/api/validate/validate-xray", "api_val_xray", validate_mod.validate_xray, methods=["POST"])
@@ -219,9 +223,11 @@ def unified_ping():
         },
     }
     if cnn_v2_ready:
+        resp["app_version"] = getattr(v2_eng, "app_version", "v2.6.2")
         resp["model_version"] = getattr(v2_eng, "model_display_name", "SPECTRA-LHI v2")
         resp["schema_version"] = getattr(v2_eng, "schema_version", "spectra-v2.0")
         resp["input_size"] = getattr(v2_eng, "input_size", 384)
+        resp["weights_sha256_short"] = getattr(v2_eng, "model_sha256_short", None)
     return jsonify(resp), 200
 
 

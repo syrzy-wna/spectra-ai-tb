@@ -184,6 +184,10 @@ export class HomePage implements OnInit, OnDestroy {
   showResults = false;
   tbProbability = 0;
   diagnosisLabel = '';
+  headlineEn = '';
+  headlineMs = '';
+  headlinePriorityTier: number | null = null;
+  reportRefId = '';
   schemaVersion = '';
   modelVersion = '';
   circleKey = true;
@@ -403,13 +407,17 @@ export class HomePage implements OnInit, OnDestroy {
     const cav = this.detailScores?.['cavitation'] ?? 0;
     const nod = this.detailScores?.['nodules'] ?? 0;
 
-    this.diagnosisLabel = this.langSvc.translateDiagnosisLabel(
-      this.tbProbability,
-      eff,
-      cav,
-      nod,
-      lang
-    );
+    if (this.isV26Engine() && (this.headlineEn || this.headlineMs)) {
+      this.diagnosisLabel = lang === 'en' ? (this.headlineEn || this.diagnosisLabel) : (this.headlineMs || this.diagnosisLabel);
+    } else {
+      this.diagnosisLabel = this.langSvc.translateDiagnosisLabel(
+        this.tbProbability,
+        eff,
+        cav,
+        nod,
+        lang
+      );
+    }
 
     if (this.detectedZones?.length) {
       this.detectedZones = Object.freeze(
@@ -1009,9 +1017,73 @@ export class HomePage implements OnInit, OnDestroy {
     const mass = cls['CA_MASS'] ?? 0;
     const spn = cls['CA_SPN_NODULE'] ?? 0;
     const ptx = cls['CRIT_PNEUMOTHORAX'] ?? 0;
+    const ptxThr = this.getPneumoBannerThresholdPct();
     const age = this.parsePatientAgeYears();
     const spnThresh = this.hasSmokeOrOccRisk() || (age !== null && age >= 40) ? 22.0 : 28.0;
-    return fib >= 35.0 || mass >= 20.0 || ptx >= 20.0 || spn >= spnThresh;
+    return fib >= 35.0 || mass >= 20.0 || ptx >= ptxThr || spn >= spnThresh;
+  }
+
+  isV26Engine(): boolean {
+    return (
+      Boolean(this.spectraV2?.is_v2_6) ||
+      (this.schemaVersion || '').toLowerCase().includes('v2.6') ||
+      (this.modelVersion || '').toLowerCase().includes('v2.6') ||
+      this.isRadDinoCtrNotApplicable()
+    );
+  }
+
+  getPneumoBannerThresholdPct(): number {
+    if (typeof this.spectraV2?.banner_threshold_pneumo_pct === 'number') {
+      return this.spectraV2.banner_threshold_pneumo_pct;
+    }
+    return this.isV26Engine() ? 89.9 : 20.0;
+  }
+
+  isRadDinoCtrNotApplicable(): boolean {
+    return (this.spectraV2?.ctr_reason || '').trim().toLowerCase() === 'not_applicable_raddino';
+  }
+
+  hasValidSegCoverage(): boolean {
+    if (this.isRadDinoCtrNotApplicable() || this.isV26Engine()) {
+      return false;
+    }
+    const seg = this.spectraV2?.seg_coverage;
+    if (!seg) return false;
+    return (seg.right_lung ?? 0) > 0 || (seg.left_lung ?? 0) > 0 || (seg.heart ?? 0) > 0;
+  }
+
+  isV26HighFindingDetected(): boolean {
+    const cls = this.spectraV2?.supported_classes_pct;
+    if (!cls) return false;
+    const maxCal = Object.values(cls).reduce((acc, v) => Math.max(acc, typeof v === 'number' ? v : 0), 0);
+    return maxCal >= 40 || Boolean(this.spectraV2?.tb_flag) || Boolean(this.spectraV2?.unilateral_whiteout_detected);
+  }
+
+  getPrimaryHeadline(): string {
+    if (this.isV26Engine() && (this.headlineEn || this.headlineMs)) {
+      return this.currentLang === 'en'
+        ? (this.headlineEn || this.diagnosisLabel)
+        : (this.headlineMs || this.diagnosisLabel);
+    }
+    if (this.failSafeDiscrepancyReason) {
+      return this.t('Amaran Semakan Keselamatan (Semakan MO Diperlukan)', 'Discrepancy Alert (MO Review Mandatory)');
+    }
+    if (this.isEffusionDominant()) {
+      return this.t('Tanda Cecair Pleura / Efusi Pleura Ketara (Semakan MO)', 'Significant Pleural Effusion / Basal Opacity (MO Review)');
+    }
+    if (this.tbProbability > 70) {
+      return this.t('Risiko Tinggi Tibi Paru-paru (PTB) Aktif', 'High Probability of Active Pulmonary TB');
+    }
+    if (this.tbProbability > 30) {
+      return this.t('Risiko Sederhana Kelainan X-Ray Dada', 'Indeterminate / Moderate Probability CXR Finding');
+    }
+    if (this.isNonTbSafetyNetTriggered()) {
+      return this.t('Perubahan Radiologi Bukan-TB Dikesan — Semakan MO Diperlukan', 'Non-TB Radiographic Change Detected — MO Review Required');
+    }
+    if (this.isHyperinflationFlagged()) {
+      return this.t('Tanda Hiperinflasi / COPD Dikesan — Semakan MO & Spirometri', 'Hyperinflation / COPD Signal Detected — MO & Spirometry Review');
+    }
+    return this.t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB');
   }
 
   isHyperinflationFlagged(): boolean {
@@ -1024,8 +1096,14 @@ export class HomePage implements OnInit, OnDestroy {
 
   getRiskClass(prob: number): string {
     const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
-    if (prob > 70) return 'high-risk';
-    if (prob > 30 || this.isNonTbSafetyNetTriggered() || (this.isHyperinflationFlagged() && hyper >= 20)) {
+    const hasEmg = this.safetyBanners.some((b) => b?.severity === 'EMERGENCY');
+    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1) return 'high-risk';
+    if (
+      prob > 30 ||
+      this.isNonTbSafetyNetTriggered() ||
+      this.isV26HighFindingDetected() ||
+      (this.isHyperinflationFlagged() && hyper >= 20)
+    ) {
       return 'medium-risk';
     }
     return 'low-risk';
@@ -1033,8 +1111,14 @@ export class HomePage implements OnInit, OnDestroy {
 
   getRiskColor(prob: number): string {
     const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
-    if (prob > 70) return '#dc2626';
-    if (prob > 30 || this.isNonTbSafetyNetTriggered() || (this.isHyperinflationFlagged() && hyper >= 20)) {
+    const hasEmg = this.safetyBanners.some((b) => b?.severity === 'EMERGENCY');
+    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1) return '#dc2626';
+    if (
+      prob > 30 ||
+      this.isNonTbSafetyNetTriggered() ||
+      this.isV26HighFindingDetected() ||
+      (this.isHyperinflationFlagged() && hyper >= 20)
+    ) {
       return '#d97706';
     }
     return '#16a34a';
@@ -1211,8 +1295,12 @@ export class HomePage implements OnInit, OnDestroy {
           this.analysisLang = res.lang || this.currentLang;
           this.tbProbability = Math.max(0.1, +Number(res.probability || 0).toFixed(1));
           this.diagnosisLabel = res.diagnosis || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.6.1';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 518px)';
+          this.headlineEn = res.headline_en || res.diagnosis || '';
+          this.headlineMs = res.headline_ms || res.diagnosis || '';
+          this.headlinePriorityTier = res.headline_priority_tier ?? null;
+          this.reportRefId = res.ref_id || '';
+          this.schemaVersion = res.schema_version || 'spectra-v2.6.2';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.2 (RAD-DINO ViT-B/14 518px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -1325,6 +1413,10 @@ export class HomePage implements OnInit, OnDestroy {
     this.spectraV2 = null;
     this.schemaVersion = '';
     this.modelVersion = '';
+    this.headlineEn = '';
+    this.headlineMs = '';
+    this.headlinePriorityTier = null;
+    this.reportRefId = '';
     this.qualityAssessment = null;
     this.lhiTriage = null;
     this.safetyBanners = [];
@@ -1353,12 +1445,20 @@ export class HomePage implements OnInit, OnDestroy {
     this.activeResultTab = 'metrics';
     this.tbProbability = 0;
     this.diagnosisLabel = '';
+    this.headlineEn = '';
+    this.headlineMs = '';
+    this.headlinePriorityTier = null;
+    this.reportRefId = '';
     this.failSafeDiscrepancyReason = null;
     this.detailScores = null;
     this.calibrationBayes = null;
     this.spectraV2 = null;
     this.schemaVersion = '';
     this.modelVersion = '';
+    this.headlineEn = '';
+    this.headlineMs = '';
+    this.headlinePriorityTier = null;
+    this.reportRefId = '';
     this.detectedZones = [];
     this.qualityAssessment = null;
     this.lhiTriage = null;
@@ -1519,10 +1619,11 @@ export class HomePage implements OnInit, OnDestroy {
 
   getProbabilityDescription(): string {
     const ptx = this.spectraV2?.supported_classes_pct?.['CRIT_PNEUMOTHORAX'] ?? 0;
+    const ptxThr = this.getPneumoBannerThresholdPct();
     const spn = this.spectraV2?.supported_classes_pct?.['CA_SPN_NODULE'] ?? 0;
     const mass = this.spectraV2?.supported_classes_pct?.['CA_MASS'] ?? 0;
 
-    if (ptx >= 20) {
+    if (ptx >= ptxThr) {
       return this.t(
         `AMARAN KECEMASAN [BS-1] (Pneumotoraks ${ptx.toFixed(1)}%): Dikesan tanda kecemasan pada ruang pleura. Sila dapatkan semakan segera Pegawai Perubatan (MO) sekarang.`,
         `EMERGENCY ALERT [BS-1] (Pneumothorax ${ptx.toFixed(1)}%): Acute pleural abnormality suspected. Obtain immediate bedside Medical Officer (MO) assessment.`
@@ -1792,12 +1893,12 @@ Jawapan anda mestilah:
       return {
         blocked: false,
         reason: this.t(
-          `AMARAN SEMAKAN KESELAMATAN: Terdapat percanggahan antara skor risiko TB (${this.tbProbability.toFixed(
+          `[FS-1] AMARAN SEMAKAN KESELAMATAN: Terdapat percanggahan antara skor risiko TB (${this.tbProbability.toFixed(
             1
           )}%) dan petunjuk radiologi lain (Efusi: ${eff.toFixed(1)}%, Konsolidasi: ${con.toFixed(
             1
           )}%). Wajib disemak oleh Pegawai Perubatan (MO).`,
-          `CLINICAL SAFETY REVIEW ALERT: Discrepancy detected between overall TB score (${this.tbProbability.toFixed(
+          `[FS-1] CLINICAL SAFETY REVIEW ALERT: Discrepancy detected between overall TB score (${this.tbProbability.toFixed(
             1
           )}%) and elevated sub-scores (Effusion: ${eff.toFixed(1)}%, Consolidation: ${con.toFixed(
             1
@@ -1806,15 +1907,22 @@ Jawapan anda mestilah:
       };
     }
 
-    // Percanggahan 2: Peta haba Grad-CAM mengesan aktiviti tinggi (>= 50%) tetapi Skor TB rendah (<= 30%)
-    if (this.tbProbability <= 30 && maxZoneCam >= 50) {
+    // Percanggahan 2: Peta haba / perhatian spatial tinggi (>= 50%) tetapi Skor TB rendah (<= 30%)
+    const clsMap = this.spectraV2?.supported_classes_pct;
+    const maxCalClass = clsMap
+      ? Object.values(clsMap).reduce((acc, v) => Math.max(acc, typeof v === 'number' ? v : 0), 0)
+      : 100;
+    const allowSaliencyAlert = !this.isV26Engine() || maxCalClass >= 35;
+    if (this.tbProbability <= 30 && maxZoneCam >= 50 && allowSaliencyAlert) {
+      const salLabelMs = this.isV26Engine() ? 'Peta Perhatian Ruang RAD-DINO' : 'Peta haba AI';
+      const salLabelEn = this.isV26Engine() ? 'RAD-DINO Spatial Attention' : 'High spatial saliency activity';
       return {
         blocked: false,
         reason: this.t(
-          `AMARAN SEMAKAN KESELAMATAN: Peta haba AI mengesan kawasan mencurigakan tinggi (${maxZoneCam.toFixed(
+          `[FS-1] AMARAN SEMAKAN KESELAMATAN: ${salLabelMs} mengesan kawasan mencurigakan tinggi (${maxZoneCam.toFixed(
             1
           )}%) walaupun skor TB keseluruhan rendah (${this.tbProbability.toFixed(1)}%). Sila semak manual oleh Pegawai Perubatan.`,
-          `CLINICAL SAFETY REVIEW ALERT: High spatial saliency activity (${maxZoneCam.toFixed(
+          `[FS-1] CLINICAL SAFETY REVIEW ALERT: ${salLabelEn} (${maxZoneCam.toFixed(
             1
           )}%) despite a low overall score (${this.tbProbability.toFixed(1)}%). Manual Medical Officer review required.`
         ),
@@ -1888,6 +1996,9 @@ Jawapan anda mestilah:
   }
 
   getCtrDisplay(): string {
+    if (this.isRadDinoCtrNotApplicable()) {
+      return this.t('Tidak Dikira', 'Not Computed');
+    }
     if (!this.spectraV2 || this.spectraV2.ctr == null || this.spectraV2.ctr_valid === false) {
       return this.t('T/D', 'N/A');
     }
@@ -1896,6 +2007,16 @@ Jawapan anda mestilah:
 
   getCtrStatus(): { label: string; cssClass: string; note: string } {
     const v2 = this.spectraV2;
+    if (this.isRadDinoCtrNotApplicable()) {
+      return {
+        label: this.t('Mod RAD-DINO — Semakan Visual MO', 'RAD-DINO Mode — Visual MO Check'),
+        cssClass: 'ctr-neutral',
+        note: this.t(
+          'Tidak Dikira (Mod RAD-DINO — Semakan Visual MO). Pengukuran CTR automatik dikecualikan bagi enjin RAD-DINO.',
+          'Not Computed (RAD-DINO Mode — Visual MO Check). Automated CTR biometry is excluded on RAD-DINO.'
+        ),
+      };
+    }
     if (!v2 || v2.ctr == null || v2.ctr_valid === false) {
       return {
         label: this.t('Tidak Dapat Diukur (Sempadan Terlindung)', 'Not Measurable (Border Obscured)'),
@@ -1984,12 +2105,13 @@ Jawapan anda mestilah:
       this.spectraV2?.mass_anatomical_compartment === 'MEDIASTINAL_HILAR' ||
       (supported['TB_ACT_HILAR_ADENOPATHY'] ?? 0) >= 20 ||
       (supported['CA_MEDIASTINAL_WIDENING'] ?? 0) >= 25;
+    const isV26 = this.isV26Engine();
     const labelMap: Record<string, string> =
       this.currentLang === 'en'
         ? {
             TB_ACT_INFILTRATE: 'Active Parenchymal Infiltrate',
             TB_ACT_CONSOLIDATION: 'Alveolar / Lobar Consolidation',
-            TB_INACT_FIBROSIS: 'Fibrotic Scarring / Apical Cap',
+            TB_INACT_FIBROSIS: isV26 ? 'Fibrosis / Reticular Scarring' : 'Fibrotic Scarring / Apical Cap',
             CA_SPN_NODULE: 'Solitary Pulmonary Nodule (SPN)',
             CA_MASS: isMedMass ? 'Mediastinal / Hilar Mass — MO Review' : 'Parenchymal Lung Mass',
             AIR_HYPERINFLATION: 'Pulmonary Hyperinflation (COPD)',
@@ -2004,7 +2126,7 @@ Jawapan anda mestilah:
         : {
             TB_ACT_INFILTRATE: 'Tompokan / Infiltrat PTB Aktif',
             TB_ACT_CONSOLIDATION: 'Konsolidasi Paru-paru',
-            TB_INACT_FIBROSIS: 'Parut Lama / Fibrosis',
+            TB_INACT_FIBROSIS: isV26 ? 'Fibrosis / Parut Retikular' : 'Parut Lama / Fibrosis',
             CA_SPN_NODULE: 'Nodul Paru-paru Tunggal (SPN)',
             CA_MASS: isMedMass ? 'Massa Mediastinum / Hilar — Semakan MO' : 'Ketulan / Massa Parenkim Paru-paru',
             AIR_HYPERINFLATION: 'Paru-paru Mengembang (COPD)',
@@ -2017,13 +2139,14 @@ Jawapan anda mestilah:
             ILD_RETICULAR: 'Corak Retikular / ILD',
           };
 
-    const isV26 =
-      (this.schemaVersion || '').toLowerCase().includes('v2.6') ||
-      (this.modelVersion || '').toLowerCase().includes('v2.6');
+    const entries = Object.entries(supported).filter(([code]) => !(isV26 && code === 'ILD_RETICULAR'));
+    const fibRaw = typeof supported['TB_INACT_FIBROSIS'] === 'number' ? supported['TB_INACT_FIBROSIS'] : 0;
+    const ildRaw = typeof supported['ILD_RETICULAR'] === 'number' ? supported['ILD_RETICULAR'] : 0;
 
-    return Object.entries(supported)
+    return entries
       .map(([code, pct]) => {
-        const val = typeof pct === 'number' ? pct : 0;
+        const rawVal = typeof pct === 'number' ? pct : 0;
+        const val = isV26 && code === 'TB_INACT_FIBROSIS' ? Math.max(fibRaw, ildRaw) : rawVal;
         const statusClass =
           val >= 45 ? 'chip-high' : val >= 15 ? 'chip-mod' : 'chip-clear';
         return {
@@ -2202,13 +2325,17 @@ Jawapan anda mestilah:
   private triggerHtmlBlobDownload(html: string, filename: string): void {
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
     const url = URL.createObjectURL(blob);
+    this.triggerBlobUrlDownload(url, filename);
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+  }
+
+  private triggerBlobUrlDownload(url: string, filename: string): void {
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = filename;
     document.body.appendChild(anchor);
     anchor.click();
     document.body.removeChild(anchor);
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
   }
 
   // ==========================================================
@@ -2674,15 +2801,59 @@ Jawapan anda mestilah:
       await this.presentToast(failSafe.reason);
       return;
     }
-    if (!(await this.ensureAuthenticatedForReport('view'))) return;
-    if (!this.generatedReportHtml) return;
+    const canPreOpen = Boolean(this.currentUser && !this.isReportLocked && this.generatedReportHtml);
+    const preWin = canPreOpen ? window.open('', '_blank') : null;
+    if (!(await this.ensureAuthenticatedForReport('view'))) {
+      if (preWin && !preWin.closed) preWin.close();
+      return;
+    }
+    if (!this.generatedReportHtml) {
+      if (preWin && !preWin.closed) preWin.close();
+      return;
+    }
+
+    const safeRef = (this.reportRefId || 'REF-00000000').replace(/[^A-Za-z0-9_-]/g, '');
+    const pdfFilename = `SPECTRA_Report_${safeRef}.pdf`;
+    try {
+      const pdfBlob = await lastValueFrom(
+        this.imageService.downloadOfficialReportPdf({
+          ref_id: this.reportRefId || undefined,
+          report_html: this.generatedReportHtml,
+          lang: this.currentLang,
+        })
+      );
+      if (pdfBlob && pdfBlob.size > 0) {
+        const pdfUrl = URL.createObjectURL(pdfBlob);
+        this.triggerBlobUrlDownload(pdfUrl, pdfFilename);
+        if (preWin && !preWin.closed) {
+          preWin.location.href = pdfUrl;
+        }
+        await this.presentToast(
+          failSafe.reason
+            ? this.t(
+                `Laporan PDF rasmi dimuat turun (${pdfFilename}). Semakan MO wajib kerana amaran keselamatan.`,
+                `Official PDF report downloaded (${pdfFilename}). Direct MO review required per safety notice.`
+              )
+            : this.t(
+                `Laporan PDF rasmi dimuat turun: ${pdfFilename}.`,
+                `Official PDF report downloaded: ${pdfFilename}.`
+              )
+        );
+        setTimeout(() => URL.revokeObjectURL(pdfUrl), 60000);
+        return;
+      }
+    } catch (pdfErr) {
+      console.warn('PDF export fallback to HTML report:', pdfErr);
+    }
+
+    // Safe fallback if /report-pdf is unreachable
     const blob = new Blob([this.generatedReportHtml], {
       type: 'text/html;charset=utf-8',
     });
     const url = URL.createObjectURL(blob);
-    const win = window.open(url, '_blank');
-    if (!win || win.closed || typeof win.closed === 'undefined') {
-      URL.revokeObjectURL(url);
+    if (preWin && !preWin.closed) {
+      preWin.location.href = url;
+    } else {
       const filename = this.getReportFilename();
       this.triggerHtmlBlobDownload(this.generatedReportHtml, filename);
       await this.presentToast(
@@ -2691,6 +2862,7 @@ Jawapan anda mestilah:
           `Browser pop-up blocked — official report downloaded directly as ${filename}.`
         )
       );
+      URL.revokeObjectURL(url);
       return;
     }
     if (failSafe.reason) {

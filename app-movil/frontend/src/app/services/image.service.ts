@@ -65,6 +65,17 @@ export interface SafetyBanner {
 }
 
 export interface SpectraV2Telemetry {
+  app_version?: string;
+  model_version?: string;
+  schema_version?: string;
+  is_v2_6?: boolean;
+  banner_threshold_pneumo_pct?: number;
+  tb_threshold_pct?: number;
+  tb_flag?: boolean;
+  ptx_banner?: boolean;
+  unilateral_whiteout_detected?: boolean;
+  unilateral_whiteout_side?: string;
+  unilateral_whiteout_pct?: number;
   ctr: number | null;
   ctr_valid: boolean;
   ctr_reason?: string;
@@ -90,12 +101,16 @@ export interface SpectraV2Telemetry {
 /** Respons yang dikembalikan oleh titik akhir /analyze-image. */
 export interface AnalyzeResponse {
   schema_version?: string;
+  app_version?: string;
   lang?: 'ms' | 'en';
   model_version?: string;
   ref_id?: string;
   probability: number;         // Nilai peratusan 0–100 (1 titik perpuluhan)
   raw_probability?: number;    // Kebarangkalian sigmoid mentah [0..1]
   diagnosis: string;
+  headline_en?: string;
+  headline_ms?: string;
+  headline_priority_tier?: number | null;
   report: string | null;       // Rentetan HTML laporan penuh (atau null jika dikunci sebelum log masuk)
   report_locked?: boolean;     // True jika laporan ditahan di pelayan sehingga pengguna log masuk
   report_token?: string | null; // Token sekali guna untuk menuntut laporan selepas log masuk
@@ -132,5 +147,17 @@ export class ImageService {
   sendImage(payload: AnalyzePayload): Observable<AnalyzeResponse> {
     const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
     return this.http.post<AnalyzeResponse>(this.apiUrl, payload, { headers });
+  }
+
+  downloadOfficialReportPdf(payload: {
+    ref_id?: string;
+    report_html?: string;
+    lang?: 'ms' | 'en';
+  }): Observable<Blob> {
+    const headers = new HttpHeaders({ 'Content-Type': 'application/json' });
+    return this.http.post(`${environment.cnnApiUrl}/report-pdf`, payload, {
+      headers,
+      responseType: 'blob',
+    });
   }
 }

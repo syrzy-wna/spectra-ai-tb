@@ -398,6 +398,102 @@ def _resolve_lhi_profile(lhi_setting: str) -> Tuple[str, float, str]:
     return "Klinik Kesihatan / Hospital (NHSI)", 0.080, "health_facility"
 
 
+def detect_unilateral_whiteout_asymmetry(raw_img: np.ndarray) -> Dict[str, Any]:
+    """Detect massive unilateral thoracic white-out on the uncropped chest field (JS-5 safety net)."""
+    if raw_img is None or raw_img.size == 0:
+        return {"detected": False, "side": "None", "asymmetry_pct": 0.0, "diff_med": 0.0}
+    work = cv2.cvtColor(raw_img, cv2.COLOR_RGB2GRAY) if raw_img.ndim == 3 else raw_img
+    if work.dtype != np.uint8:
+        lo, hi = np.percentile(work.astype(np.float32), [0.1, 99.9])
+        denom = max(float(hi - lo), 1e-6)
+        work = np.clip((work.astype(np.float32) - float(lo)) / denom * 255.0, 0, 255).astype(np.uint8)
+
+    trimmed, *_ = _trim_dark_borders_with_coords(work, dark_thresh=0.03, max_trim_frac=0.14, safety_margin_px=4)
+    small = cv2.resize(trimmed, (256, 256), interpolation=cv2.INTER_AREA).astype(np.float32)
+    p1, p99 = np.percentile(small, [1.0, 99.0])
+    denom_c = max(float(p99 - p1), 1e-6)
+    norm = np.clip((small - float(p1)) / denom_c, 0.0, 1.0)
+
+    r_roi = norm[46:210, 31:108]
+    l_roi = norm[46:210, 148:225]
+    r_med = float(np.median(r_roi))
+    l_med = float(np.median(l_roi))
+    diff_med = abs(r_med - l_med)
+    hi_med = max(r_med, l_med)
+    lo_med = min(r_med, l_med)
+
+    hi_roi, lo_roi = (r_roi, l_roi) if r_med >= l_med else (l_roi, r_roi)
+    h_third = hi_roi.shape[0] // 3
+    hi_thirds = [
+        float(np.median(hi_roi[:h_third, :])),
+        float(np.median(hi_roi[h_third : 2 * h_third, :])),
+        float(np.median(hi_roi[2 * h_third :, :])),
+    ]
+    lo_thirds = [
+        float(np.median(lo_roi[:h_third, :])),
+        float(np.median(lo_roi[h_third : 2 * h_third, :])),
+        float(np.median(lo_roi[2 * h_third :, :])),
+    ]
+    hi_bright_frac = float(np.mean(hi_roi >= 0.65))
+    lo_dark_frac = float(np.mean(lo_roi <= 0.48))
+
+    detected = bool(
+        diff_med >= 0.25
+        and hi_med >= 0.62
+        and lo_med <= 0.52
+        and all(v >= 0.58 for v in hi_thirds)
+        and (hi_thirds[0] - lo_thirds[0]) >= 0.20
+        and (hi_thirds[1] - lo_thirds[1]) >= 0.22
+        and (hi_thirds[2] - lo_thirds[2]) >= 0.16
+        and hi_bright_frac >= 0.60
+        and lo_dark_frac >= 0.45
+    )
+    asym_pct = round(min(99.0, max(0.0, diff_med * 140.0)), 1) if detected else round(min(30.0, max(0.0, diff_med * 60.0)), 1)
+    side = ("Right (Kanan)" if r_med >= l_med else "Left (Kiri)") if detected else "None"
+    return {
+        "detected": detected,
+        "side": side,
+        "asymmetry_pct": asym_pct,
+        "diff_med": round(float(diff_med), 4),
+    }
+
+
+def _extract_unique_zones(
+    norm_cam: np.ndarray,
+    lung_soft: np.ndarray,
+    right_lung: np.ndarray,
+    ch: int,
+    cw: int,
+    hot_thr: float,
+    min_area: int,
+) -> List[Tuple[float, int, int, int, int, int, str]]:
+    """Extract deduplicated anatomical heatmap zones, retaining highest confidence per zone name."""
+    hot_u8 = ((norm_cam >= hot_thr) & (lung_soft >= 0.25)).astype(np.uint8) * 255
+    num_l, _, stats, _ = cv2.connectedComponentsWithStats(hot_u8)
+    best_by_zone: Dict[str, Tuple[float, int, int, int, int, int, str]] = {}
+    for i in range(1, num_l):
+        x, y, w, h, area = [
+            int(stats[i, k])
+            for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT, cv2.CC_STAT_AREA)
+        ]
+        if area < min_area:
+            continue
+        cx, cy = x + w // 2, y + h // 2
+        if right_lung[min(ch - 1, cy), min(cw - 1, cx)] or cx < cw * 0.5:
+            side_txt = "Paru-paru Kanan"
+        else:
+            side_txt = "Paru-paru Kiri"
+        vert_txt = "Zon Atas/Apikal" if cy < ch * 0.38 else ("Zon Tengah" if cy < ch * 0.68 else "Zon Bawah/Basal")
+        zname = f"{side_txt} ({vert_txt})"
+        conf = round(float(np.mean(norm_cam[y : y + h, x : x + w]) * 100.0), 1)
+        cand = (conf, area, x, y, x + w, y + h, zname)
+        prev = best_by_zone.get(zname)
+        if prev is None or (cand[0], cand[1]) > (prev[0], prev[1]):
+            best_by_zone[zname] = cand
+    ranked = sorted(best_by_zone.values(), key=lambda t: (t[0], t[1]), reverse=True)
+    return ranked[:3]
+
+
 class RadDinoV26Engine:
     """Single-primary SPECTRA-LHI v2.6.1 CPU engine (`SpectraV2Engine`-compatible API)."""
 
@@ -502,15 +598,17 @@ class RadDinoV26Engine:
         self.banner_threshold_pneumo_pct = max(8.0, float(sb_map.get("banner_threshold_pneumo_pct", 89.9)))
 
         # Runtime contract attributes matching `SpectraV2Engine`
-        self.model_version = "v2_6_1"
+        self.app_version = "v2.6.2"
+        self.weights_version = "v2.6.1"
+        self.model_version = "v2_6_2"
         self.is_v2_1 = True
         self.is_v2_2 = True
         self.is_v2_6 = True
-        self.schema_version = "spectra-v2.6.1"
-        self.engine_id = "spectra-lhi-v2.6.1"
+        self.schema_version = "spectra-v2.6.2"
+        self.engine_id = "spectra-lhi-v2.6.2"
         self.backbone_name = "rad-dino-vitb14"
         self.input_size = V26_BACKBONE_IMAGE_SIZE
-        self.model_display_name = "SPECTRA-LHI v2.6.1 (RAD-DINO ViT-B/14 518px)"
+        self.model_display_name = "SPECTRA-LHI v2.6.2 (RAD-DINO ViT-B/14 518px)"
         self.val_tb_prevalence = round(163.0 / 2913.0, 5)
         self.benchmark_metrics: Dict[str, Any] = {
             "tier1_combined_auroc": 0.9500,
@@ -576,8 +674,10 @@ class RadDinoV26Engine:
         has_smoke_or_occ: bool = False,
         has_symptoms: bool = False,
     ) -> Dict[str, Any]:
-        """Run deterministic v2.6.1 forward inference + calibration + inverse-aligned heatmap."""
-        del clean_full_rgb, crop_did, is_monitor_photo, basal_eff_pct
+        """Run deterministic v2.6.2 forward inference (frozen v2.6.1 weights) + JS-5 white-out safety net."""
+        del crop_did, is_monitor_photo, basal_eff_pct
+        wo_source = clean_full_rgb if clean_full_rgb is not None else clean_thorax_rgb
+        wo_info = detect_unilateral_whiteout_asymmetry(wo_source)
         t0 = time.perf_counter()
         tensor, geom = preprocess_gray_to_v26_tensor_with_geom(clean_thorax_rgb)
         with self._lock, torch.inference_mode():
@@ -642,8 +742,12 @@ class RadDinoV26Engine:
             non_tb_safety_reasons.append("CA_SPN_NODULE")
         if ptx_banner_triggered:
             non_tb_safety_reasons.append("CRIT_PNEUMOTHORAX")
+        elif pneumo_pct >= 40.0:
+            non_tb_safety_reasons.append("CRIT_PNEUMOTHORAX_REVIEW")
         if ild_pct >= 30.0 or (ild_pct >= 20.0 and spn_pct >= 15.0):
             non_tb_safety_reasons.append("ILD_RETICULAR")
+        if wo_info["detected"]:
+            non_tb_safety_reasons.append("UNILATERAL_WHITEOUT")
         non_tb_safety_net = len(non_tb_safety_reasons) > 0
 
         detail_scores: Dict[str, Optional[float]] = {
@@ -673,6 +777,8 @@ class RadDinoV26Engine:
         }
 
         return {
+            "app_version": self.app_version,
+            "weights_version": self.weights_version,
             "model_version": self.model_version,
             "schema_version": self.schema_version,
             "engine_id": self.engine_id,
@@ -700,6 +806,9 @@ class RadDinoV26Engine:
             "left_effusion_pct": eff_l_pct,
             "v2_effusion_pct": eff_pct,
             "v2_effusion_side": eff_side,
+            "unilateral_whiteout_detected": bool(wo_info["detected"]),
+            "unilateral_whiteout_side": str(wo_info["side"]),
+            "unilateral_whiteout_pct": float(wo_info["asymmetry_pct"]),
             "hemithorax_asymmetry_detected": False,
             "hemithorax_asymmetry_pct": 0.0,
             "hemithorax_asymmetry_side": "None",
@@ -753,10 +862,13 @@ class RadDinoV26Engine:
         norm_cam = np.clip(heat_lung / max(h_max, 1e-6), 0.0, 1.0)
 
         pct = round(float(v2_res.get("overall_prob", 0.0)) * 100.0, 1)
+        sup_pct_map = v2_res.get("supported_classes_pct") or {}
+        max_cal_pct = max((float(v) for v in sup_pct_map.values() if v is not None), default=0.0)
         safety_net_active = bool(v2_res.get("non_tb_safety_net", False))
         tb_flag = bool(v2_res.get("tb_flag", False))
-        show_cam = (pct > 30.0) or tb_flag or safety_net_active
-        eff_cam_pct = max(pct, 42.0) if (show_cam and pct <= 30.0) else pct
+        wo_detected = bool(v2_res.get("unilateral_whiteout_detected", False))
+        show_cam = (pct > 30.0) or tb_flag or safety_net_active or (max_cal_pct >= 40.0) or wo_detected
+        eff_cam_pct = max(pct, max_cal_pct, 42.0) if (show_cam and pct <= 30.0) else pct
 
         canvas_bgr = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2BGR)
         if show_cam:
@@ -783,32 +895,33 @@ class RadDinoV26Engine:
 
         detected_zones: List[Dict[str, Any]] = []
         if show_cam:
-            hot_thr = 0.58 if eff_cam_pct < 45.0 else 0.48
-            hot_u8 = ((norm_cam >= hot_thr) & (lung_soft >= 0.25)).astype(np.uint8) * 255
-            num_l, _, stats, _ = cv2.connectedComponentsWithStats(hot_u8)
-            box_color = (60, 75, 255) if (pct >= 55.0 or tb_flag) else (0, 215, 255)
-            comps = []
-            for i in range(1, num_l):
-                x, y, w, h, area = [
-                    int(stats[i, k])
-                    for k in (cv2.CC_STAT_LEFT, cv2.CC_STAT_TOP, cv2.CC_STAT_WIDTH, cv2.CC_STAT_HEIGHT, cv2.CC_STAT_AREA)
-                ]
-                if area < max(100, int(ch * cw * 0.0018)):
-                    continue
-                cx, cy = x + w // 2, y + h // 2
-                compartment = "PARENCHYMAL"
-                if right_lung[min(ch - 1, cy), min(cw - 1, cx)] or cx < cw * 0.5:
-                    side_txt = "Paru-paru Kanan"
-                else:
-                    side_txt = "Paru-paru Kiri"
-                vert_txt = "Zon Atas/Apikal" if cy < ch * 0.38 else ("Zon Tengah" if cy < ch * 0.68 else "Zon Bawah/Basal")
-                zname = f"{side_txt} ({vert_txt})"
-                conf = round(float(np.mean(norm_cam[y : y + h, x : x + w]) * 100.0), 1)
-                comps.append((area, x, y, x + w, y + h, zname, conf, compartment))
-            comps.sort(reverse=True)
-            for _, x0, y0, x1, y1, zname, conf, compartment in comps[:3]:
+            default_thr = 0.58 if eff_cam_pct < 45.0 else 0.48
+            default_min_area = max(100, int(ch * cw * 0.0018))
+            comps = _extract_unique_zones(norm_cam, lung_soft, right_lung, ch, cw, default_thr, default_min_area)
+            if (not comps) and (max_cal_pct >= 50.0 or wo_detected):
+                relaxed_min_area = max(36, int(ch * cw * 0.0005))
+                for fallback_thr in (0.38, 0.28, 0.18):
+                    comps = _extract_unique_zones(norm_cam, lung_soft, right_lung, ch, cw, fallback_thr, relaxed_min_area)
+                    if comps:
+                        break
+                if not comps:
+                    weighted = norm_cam * np.maximum(lung_soft, 0.25)
+                    py, px = np.unravel_index(int(np.argmax(weighted)), norm_cam.shape)
+                    half_w = max(18, int(cw * 0.06))
+                    half_h = max(18, int(ch * 0.06))
+                    x0_f = max(0, int(px) - half_w)
+                    y0_f = max(0, int(py) - half_h)
+                    x1_f = min(cw, int(px) + half_w)
+                    y1_f = min(ch, int(py) + half_h)
+                    side_txt = "Paru-paru Kanan" if (right_lung[min(ch - 1, int(py)), min(cw - 1, int(px))] or px < cw * 0.5) else "Paru-paru Kiri"
+                    vert_txt = "Zon Atas/Apikal" if py < ch * 0.38 else ("Zon Tengah" if py < ch * 0.68 else "Zon Bawah/Basal")
+                    conf_f = round(float(np.mean(norm_cam[y0_f:y1_f, x0_f:x1_f]) * 100.0), 1)
+                    comps = [(conf_f, (x1_f - x0_f) * (y1_f - y0_f), x0_f, y0_f, x1_f, y1_f, f"{side_txt} ({vert_txt})")]
+
+            box_color = (60, 75, 255) if (pct >= 55.0 or max_cal_pct >= 70.0 or tb_flag or wo_detected) else (0, 215, 255)
+            for conf, _, x0, y0, x1, y1, zname in comps[:3]:
                 draw_brackets_fn(canvas_bgr, x0, y0, x1, y1, box_color, thickness=2, corner_len=16)
-                detected_zones.append({"zone": zname, "confidence": conf, "compartment": compartment})
+                detected_zones.append({"zone": zname, "confidence": conf, "compartment": "PARENCHYMAL"})
 
         if quality_info.get("has_artifact"):
             for ax0, ay0, ax1, ay1 in quality_info.get("boxes", [])[:2]:
@@ -818,7 +931,7 @@ class RadDinoV26Engine:
         overlay_top[:] = (22, 34, 52)
         canvas_bgr[:38, :] = cv2.addWeighted(canvas_bgr[:38, :], 0.25, overlay_top, 0.75, 0.0)
         is_en = str(lang or "ms").strip().lower().startswith("en")
-        hud_left = f"SPECTRA-LHI v2.6.1 | RAD-DINO 518px"
+        hud_left = f"SPECTRA-LHI v2.6.2 | RAD-DINO 518px"
         hud_right = f"RISK: {pct:.1f}%" if is_en else f"RISIKO: {pct:.1f}%"
         pill_col = (76, 60, 231) if pct > 70 else ((18, 156, 243) if (pct > 30 or tb_flag or safety_net_active) else (113, 204, 46))
         cv2.putText(canvas_bgr, hud_left, (12, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 244, 255), 1, cv2.LINE_AA)

@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_cors import CORS
 import numpy as np
 import base64
@@ -21,12 +21,16 @@ try:
         evaluate_clinical_safety_rules,
         generate_tb_report,
         get_report_by_ref,
+        render_official_report_pdf_bytes,
+        resolve_v2_6_headline,
     )
 except ImportError:
     generate_tb_report = None
     evaluate_clinical_safety_rules = None
     get_report_by_ref = None
     _generate_unique_ref_id = None
+    render_official_report_pdf_bytes = None
+    resolve_v2_6_headline = None
     EffusionConsistencyError = ValueError
     CDSS_DISCLAIMER_MS = "SPECTRA ialah alat sokongan saringan (CDSS), bukan alat diagnostik. Keputusan klinikal muktamad ialah tanggungjawab Pegawai Perubatan yang menyemak."
     CDSS_DISCLAIMER_EN = "SPECTRA is a clinical decision support screening tool (CDSS), not a diagnostic device. Final clinical decisions remain the responsibility of the reviewing Medical Officer."
@@ -83,7 +87,7 @@ CORS(app)
 #  Konfigurasi Enjin CXR Utama (`CXR_ENGINE_VERSION=v2.6.1` lalai)
 # =========================
 CXR_ENGINE_VERSION = os.getenv("CXR_ENGINE_VERSION", "v2.6.1").strip().lower()
-_IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {"v2.6.1", "v2_6_1", "v2.6", "v2_6", "raddino", "v26"}
+_IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {"v2.6.2", "v2_6_2", "v2.6.1", "v2_6_1", "v2.6", "v2_6", "raddino", "v26"}
 
 interpreter = None
 MODEL_AVAILABLE = False
@@ -1401,6 +1405,12 @@ def _localize_detected_zones(zones: list, lang: str) -> list:
     if not isinstance(zones, list):
         return zones
     _en_map = {
+        "paru-paru kanan (zon atas/apikal)": "Right Lung (Upper/Apical Zone)",
+        "paru-paru kanan (zon tengah)": "Right Lung (Mid Zone)",
+        "paru-paru kanan (zon bawah/basal)": "Right Lung (Lower/Basal Zone)",
+        "paru-paru kiri (zon atas/apikal)": "Left Lung (Upper/Apical Zone)",
+        "paru-paru kiri (zon tengah)": "Left Lung (Mid Zone)",
+        "paru-paru kiri (zon bawah/basal)": "Left Lung (Lower/Basal Zone)",
         "r upper zone": "Right Upper Zone (Apical)",
         "r mid zone": "Right Mid Zone",
         "r lower zone": "Right Lower Zone",
@@ -1412,6 +1422,12 @@ def _localize_detected_zones(zones: list, lang: str) -> list:
         "efusi pleura": "Pleural Effusion / Costophrenic Blunting",
     }
     _ms_map = {
+        "paru-paru kanan (zon atas/apikal)": "Paru-paru Kanan (Zon Atas/Apikal)",
+        "paru-paru kanan (zon tengah)": "Paru-paru Kanan (Zon Tengah)",
+        "paru-paru kanan (zon bawah/basal)": "Paru-paru Kanan (Zon Bawah/Basal)",
+        "paru-paru kiri (zon atas/apikal)": "Paru-paru Kiri (Zon Atas/Apikal)",
+        "paru-paru kiri (zon tengah)": "Paru-paru Kiri (Zon Tengah)",
+        "paru-paru kiri (zon bawah/basal)": "Paru-paru Kiri (Zon Bawah/Basal)",
         "r upper zone": "Paru-paru Kanan Atas (RUZ)",
         "r mid zone": "Paru-paru Kanan Tengah (RMZ)",
         "r lower zone": "Paru-paru Kanan Bawah (RLZ)",
@@ -1421,10 +1437,11 @@ def _localize_detected_zones(zones: list, lang: str) -> list:
         "kedua-dua medan paru-paru bersih": "Kedua-dua Medan Paru-paru Bersih (Dalam Skop AI)",
     }
     target_map = _en_map if lang == "en" else _ms_map
-    out = []
+    dedup_by_zone: dict[str, dict] = {}
+    passthrough: list = []
     for item in zones:
         if not isinstance(item, dict):
-            out.append(item)
+            passthrough.append(item)
             continue
         z_name = str(item.get("zone", ""))
         low_z = z_name.lower()
@@ -1433,8 +1450,13 @@ def _localize_detected_zones(zones: list, lang: str) -> list:
             if k in low_z:
                 mapped = v
                 break
-        out.append({**item, "zone": mapped})
-    return out
+        conf = float(item.get("confidence", 0.0) or 0.0)
+        cand = {**item, "zone": mapped, "confidence": round(conf, 1)}
+        prev = dedup_by_zone.get(mapped)
+        if prev is None or float(cand["confidence"]) > float(prev.get("confidence", 0.0) or 0.0):
+            dedup_by_zone[mapped] = cand
+    ranked = sorted(dedup_by_zone.values(), key=lambda d: float(d.get("confidence", 0.0) or 0.0), reverse=True)
+    return passthrough + ranked
 
 
 # =========================
@@ -1645,11 +1667,30 @@ def analyze_image():
                     f"High spatial saliency activity ({max_cam_val:.1f}% on {_sal_w_en}) despite a low overall TB probability "
                     f"({pct:.1f}%). Manual Medical Officer review of the native radiograph is required."
                 )
-        has_safety_warning = bool(safety_warning_ms) or has_rule_banner
+            if safety_warning_ms:
+                if "FS-1" not in triggered_rules:
+                    triggered_rules.append("FS-1")
+                safety_banners.append(
+                    {
+                        "rule_id": "FS-1",
+                        "severity": "SAFETY_REVIEW",
+                        "title_ms": "AMARAN SEMAKAN KESELAMATAN (Semakan MO Wajib)",
+                        "title_en": "CLINICAL SAFETY ALERT (MO Review Required)",
+                        "text_ms": safety_warning_ms,
+                        "text_en": safety_warning_en,
+                    }
+                )
+                safety_warning_ms = " | ".join(f"[{b['rule_id']}] {b['text_ms']}" for b in safety_banners)
+                safety_warning_en = " | ".join(f"[{b['rule_id']}] {b['text_en']}" for b in safety_banners)
+        has_safety_warning = bool(safety_warning_ms) or has_rule_banner or bool(safety_banners)
 
         # Label tatasusunan risiko mengikut pemacu sebenar + BS-4 (amaran aktif menyekat pelepasan LOW RISK)
+        _hl_v26 = None
         is_eff_dom = (risk_driver == "non_tb_effusion") and (tb_cal_pct < 50.0) and (tb_cal_pct < eff_val)
-        if pct > 70:
+        if _is_v26_active_warn and resolve_v2_6_headline is not None:
+            _hl_v26 = resolve_v2_6_headline(v2_res, detail_scores, rule_eval, pct)
+            diagnosis = _hl_v26["headline_en"] if lang == "en" else _hl_v26["headline_ms"]
+        elif pct > 70:
             if is_eff_dom:
                 diagnosis = (
                     "High CXR Abnormality — Marked Pleural Effusion / Opacity (Non-TB / Evaluate TB Pleurisy)"
@@ -1863,7 +1904,16 @@ def analyze_image():
         report_ref_id = _generate_unique_ref_id()[1] if _generate_unique_ref_id is not None else "REF-00000001"
         spectra_v2_meta = (
             {
+                "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", SPECTRA_V2_ENGINE.model_version),
+                "model_version": SPECTRA_V2_ENGINE.model_version,
                 "model_version_key": SPECTRA_V2_ENGINE.model_version,
+                "schema_version": SPECTRA_V2_ENGINE.schema_version,
+                "engine_id": SPECTRA_V2_ENGINE.engine_id,
+                "is_v2_6": bool(getattr(SPECTRA_V2_ENGINE, "is_v2_6", False)),
+                "banner_threshold_pneumo_pct": v2_res.get("banner_threshold_pneumo_pct"),
+                "tb_threshold_pct": v2_res.get("tb_threshold_pct"),
+                "tb_flag": bool(v2_res.get("tb_flag", False)),
+                "ptx_banner": bool(v2_res.get("ptx_banner", False)),
                 "input_size": SPECTRA_V2_ENGINE.input_size,
                 "benchmark_metrics": SPECTRA_V2_ENGINE.benchmark_metrics,
                 "ctr": v2_res["ctr"],
@@ -1877,6 +1927,9 @@ def analyze_image():
                 "safety_banners": safety_banners,
                 "right_effusion_pct": float(v2_res.get("right_effusion_pct") or 0.0),
                 "left_effusion_pct": float(v2_res.get("left_effusion_pct") or 0.0),
+                "unilateral_whiteout_detected": bool(v2_res.get("unilateral_whiteout_detected", False)),
+                "unilateral_whiteout_side": str(v2_res.get("unilateral_whiteout_side") or "None"),
+                "unilateral_whiteout_pct": float(v2_res.get("unilateral_whiteout_pct") or 0.0),
                 "hemithorax_asymmetry_detected": bool(v2_res.get("hemithorax_asymmetry_detected", False)),
                 "hemithorax_asymmetry_pct": float(v2_res.get("hemithorax_asymmetry_pct") or 0.0),
                 "mass_anatomical_compartment": mass_compartment,
@@ -1932,12 +1985,16 @@ def analyze_image():
         _is_v26_active = bool(v2_res is not None and str(v2_res.get("model_version", "")).startswith("v2_6"))
         resp_payload = {
             "schema_version": SPECTRA_V2_ENGINE.schema_version if v2_res is not None else "spectra-v1.1-fasa0",
+            "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.2") if _is_v26_active else "v2.1.1",
             "lang": lang,
             "model_version": model_version_used,
             "ref_id": report_ref_id,
             "probability": pct,
             "raw_probability": round(float(raw_probability), 4),
             "diagnosis": diagnosis,
+            "headline_en": _hl_v26["headline_en"] if _hl_v26 is not None else diagnosis,
+            "headline_ms": _hl_v26["headline_ms"] if _hl_v26 is not None else diagnosis,
+            "headline_priority_tier": int(_hl_v26["priority_tier"]) if _hl_v26 is not None else None,
             "annotated_image": annotated_b64,
             "original_image": clean_orig_b64,
             "detected_zones": localized_zones,
@@ -1999,7 +2056,7 @@ def analyze_image():
                         "spn_prob": round(float(v26_sup.get("CA_SPN_NODULE", 0.0)), 6),
                         "outer12_attn_share": (v2_res or {}).get("outer12_attn_share"),
                         "latency_ms": (v2_res or {}).get("latency_ms"),
-                        "model_version": "v2.6.1",
+                        "model_version": str(getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.2")),
                         "model_sha256_short": (v2_res or {}).get("model_sha256_short", "unknown"),
                     }
                 )
@@ -2052,6 +2109,72 @@ def get_stored_report(ref_id: str):
     return jsonify(rec), 200
 
 
+@app.route('/api/cnn/report-pdf', methods=['POST'])
+@app.route('/report-pdf', methods=['POST'])
+def export_report_pdf():
+    """Render official clinical report HTML or stored REF record directly as downloadable PDF bytes."""
+    if get_authenticated_user is not None and is_analyze_auth_enabled():
+        if get_authenticated_user(request) is None:
+            return jsonify({
+                "ok": False,
+                "code": "AUTH_REQUIRED",
+                "error": "Sila log masuk untuk memuat turun laporan PDF rasmi.",
+                "error_en": "Please sign in to download the official PDF report.",
+            }), 401
+    if render_official_report_pdf_bytes is None:
+        return jsonify({"error": "PDF renderer unavailable"}), 503
+    body = request.get_json(silent=True) or {}
+    ref_id = str(body.get("ref_id") or "").strip()
+    lang = "en" if str(body.get("lang") or "en").strip().lower().startswith("en") else "ms"
+    report_html = str(body.get("report_html") or "")
+    if (not report_html.strip()) and ref_id and get_report_by_ref is not None:
+        rec = get_report_by_ref(ref_id)
+        if rec is not None:
+            report_html = str(rec.get("report_html") or "")
+    if not report_html.strip():
+        return jsonify({"error": "Missing report_html or valid ref_id"}), 400
+    pdf_bytes = render_official_report_pdf_bytes(report_html=report_html, ref_id=ref_id, lang=lang)
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]", "", ref_id or "REF-00000000") or "REF-00000000"
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="SPECTRA_Report_{safe_ref}.pdf"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
+@app.route('/api/reports/<ref_id>/pdf', methods=['GET'])
+@app.route('/reports/<ref_id>/pdf', methods=['GET'])
+def get_stored_report_pdf(ref_id: str):
+    """Serve stored clinical report directly as downloadable PDF bytes by Reference ID."""
+    if get_authenticated_user is not None and is_analyze_auth_enabled():
+        if get_authenticated_user(request) is None:
+            return jsonify({
+                "ok": False,
+                "code": "AUTH_REQUIRED",
+                "error": "Sila log masuk untuk memuat turun laporan PDF rasmi.",
+                "error_en": "Please sign in to download the official PDF report.",
+            }), 401
+    if get_report_by_ref is None or render_official_report_pdf_bytes is None:
+        return jsonify({"error": "Report PDF store unavailable"}), 503
+    rec = get_report_by_ref(ref_id)
+    if rec is None:
+        return jsonify({"error": f"Laporan tidak ditemui: {ref_id}"}), 404
+    lang = "en" if str(request.args.get("lang") or rec.get("lang") or "en").strip().lower().startswith("en") else "ms"
+    pdf_bytes = render_official_report_pdf_bytes(report_html=str(rec.get("report_html") or ""), ref_id=ref_id, lang=lang)
+    safe_ref = re.sub(r"[^A-Za-z0-9_-]", "", ref_id or "REF-00000000") or "REF-00000000"
+    return Response(
+        pdf_bytes,
+        mimetype="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="SPECTRA_Report_{safe_ref}.pdf"',
+            "Cache-Control": "no-store, max-age=0",
+        },
+    )
+
+
 @app.route('/ping', methods=['GET'])
 def ping():
     """Titik akhir semakan kesihatan pelayan."""
@@ -2061,9 +2184,11 @@ def ping():
         "model_available": bool(MODEL_AVAILABLE),
     }
     if SPECTRA_V2_ENGINE is not None:
+        payload["app_version"] = getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.2")
         payload["model_version"] = SPECTRA_V2_ENGINE.model_display_name
         payload["schema_version"] = SPECTRA_V2_ENGINE.schema_version
         payload["input_size"] = SPECTRA_V2_ENGINE.input_size
+        payload["weights_sha256_short"] = getattr(SPECTRA_V2_ENGINE, "model_sha256_short", None)
         payload["benchmark_metrics"] = SPECTRA_V2_ENGINE.benchmark_metrics
     return jsonify(payload), 200
 

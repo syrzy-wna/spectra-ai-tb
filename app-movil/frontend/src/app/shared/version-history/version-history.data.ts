@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = 'v2.6.1';
+export const CURRENT_APP_VERSION = 'v2.6.2';
 export const VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version';
 
 export interface VersionReleaseEntry {
@@ -12,16 +12,28 @@ export interface VersionReleaseEntry {
 
 export const VERSION_HISTORY_ENTRIES: VersionReleaseEntry[] = [
   {
-    version: 'v2.6.1',
-    date: '2026-12-12',
+    version: 'v2.6.2',
+    date: '2026-12-13',
     isLatest: true,
     badge: 'LATEST',
+    title: 'Clinical Safety Alignment, Deterministic Headline & PDF Delivery Upgrade',
+    highlights: [
+      'Official Pilot Scope: PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory).',
+      'Added JS-5 Unilateral Hemithorax White-Out safety net, strict 89.9% BS-1 Pneumothorax alignment, and 100% consistent JS-3 escalation for non-TB findings >= 40%.',
+      'Deterministic 5-tier headline priority across Screen and PDF, deduplicated RAD-DINO attention zones, consolidated Fibrosis/ILD display, and popup-blocker-proof direct PDF download.',
+      'Synchronized Not Computed (RAD-DINO Mode — Visual MO Check) CTR display across Web UI, Tab 3 Telemetry, and 2-page PDF reports.',
+    ],
+  },
+  {
+    version: 'v2.6.1',
+    date: '2026-12-12',
+    badge: 'RAD-DINO Engine',
     title: 'Single-Engine RAD-DINO ViT-B/14 (Cross-Hospital Generalization)',
     highlights: [
       'New microsoft/rad-dino (ViT-B/14, 518px) + Patch Attention Pooling and Lung-ROI preprocessing replacing ConvNeXt-Tiny v2.1.1 as the sole primary CXR engine.',
       'Zero-leakage Tier-1 external validation (N=800): AUROC 0.9500, Sensitivity 89.1%, Specificity 91.6%, and PPV 91.2%.',
       'Restored calibrated Pneumothorax (PTX, ECE 0.0174, normal FP <= 0.5%, alert threshold 89.9%) and Solitary Pulmonary Nodule (SPN, ECE 0.0389).',
-      'Inverse-projected 37x37 lung-parenchyma attention heatmap, anti-saturation guard (4.75%), and zero-cost Verified CPG Q&A (99) drawer.',
+      'Anti-Saturation Guard: Max 1-d.p. score bin clustering reduced to 4.75% (<= 5% target), with inverse-projected 37x37 lung-parenchyma attention and Verified CPG Q&A (99) drawer.',
     ],
   },
   {

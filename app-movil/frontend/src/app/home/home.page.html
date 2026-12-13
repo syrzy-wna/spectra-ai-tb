@@ -658,12 +658,12 @@
       </div>
 
       <!-- Amaran Semakan Keselamatan Klinikal Tambahan (Jika Tiada Banner Enjin) -->
-      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="safetyBanners.length === 0 && failSafeDiscrepancyReason" role="alert">
+      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="safetyBanners.length === 0 && failSafeDiscrepancyReason" data-rule-id="FS-1" role="alert">
         <div class="sp-artifact-banner__icon">
           <ion-icon name="warning-outline"></ion-icon>
         </div>
         <div class="sp-artifact-banner__body">
-          <h4>{{ t('Amaran Semakan Keselamatan (Perlu Semakan Pegawai Perubatan)', 'Clinical Safety Alert (Medical Officer Review Required)') }}</h4>
+          <h4>[FS-1] {{ t('Amaran Semakan Keselamatan (Perlu Semakan Pegawai Perubatan)', 'Clinical Safety Alert (Medical Officer Review Required)') }}</h4>
           <p>{{ failSafeDiscrepancyReason }}</p>
         </div>
       </div>
@@ -773,7 +773,7 @@
           <!-- Paparan Split-View Bersebelahan (AI CAD vs Asal) -->
           <div class="sp-xray-split-grid" *ngIf="xrayViewMode === 'split'">
             <div class="sp-xray-split-pane">
-              <span class="sp-xray-split-pane__tag">{{ t('Saringan AI / Grad-CAM', 'AI CAD / Grad-CAM') }}</span>
+              <span class="sp-xray-split-pane__tag">{{ isV26Engine() ? t('Saringan AI / RAD-DINO', 'AI CAD / RAD-DINO') : t('Saringan AI / Grad-CAM', 'AI CAD / Grad-CAM') }}</span>
               <img
                 [src]="annotatedImageDataUrl || imageDataUrl"
                 [alt]="t('Paparan AI CAD', 'AI CAD View')"
@@ -795,9 +795,9 @@
           <div class="sp-xray-card__footer" *ngIf="annotatedImageDataUrl">
             <div class="sp-xray-zones" *ngIf="detectedZones.length > 0">
               <span class="sp-xray-zones__title">
-                {{ (tbProbability > 30 || failSafeDiscrepancyReason || isEffusionDominant()) ? t('Zon Dikesan AI:', 'AI Flagged Zones:') : t('Status Medan Paru-paru:', 'Lung Field Status:') }}
+                {{ (tbProbability > 30 || failSafeDiscrepancyReason || isEffusionDominant() || isNonTbSafetyNetTriggered() || isV26HighFindingDetected()) ? t('Zon Dikesan AI:', 'AI Flagged Zones:') : t('Status Medan Paru-paru:', 'Lung Field Status:') }}
               </span>
-              <ng-container *ngIf="(tbProbability > 30 || failSafeDiscrepancyReason) && detectedZones.length > 0; else clearZonesTpl">
+              <ng-container *ngIf="(tbProbability > 30 || failSafeDiscrepancyReason || isNonTbSafetyNetTriggered() || isV26HighFindingDetected()) && detectedZones.length > 0; else clearZonesTpl">
                 <span
                   class="sp-xray-zone-pill"
                   *ngFor="let z of detectedZones"
@@ -854,34 +854,22 @@
               <div>
                 <span class="sp-summary-card__eyebrow">{{ t('KEPUTUSAN SARINGAN AI', 'AI TRIAGE IMPRESSION') }}</span>
                 <h2 class="sp-summary-card__heading">
-                  {{
-                    failSafeDiscrepancyReason
-                      ? t('Amaran Semakan Keselamatan (Semakan MO Diperlukan)', 'Discrepancy Alert (MO Review Mandatory)')
-                      : isEffusionDominant()
-                        ? t('Tanda Cecair Pleura / Efusi Pleura Ketara (Semakan MO)', 'Significant Pleural Effusion / Basal Opacity (MO Review)')
-                        : tbProbability > 70
-                          ? t('Risiko Tinggi Tibi Paru-paru (PTB) Aktif', 'High Probability of Active Pulmonary TB')
-                          : tbProbability > 30
-                            ? t('Risiko Sederhana Kelainan X-Ray Dada', 'Indeterminate / Moderate Probability CXR Finding')
-                            : isNonTbSafetyNetTriggered()
-                              ? t('Perubahan Radiologi Bukan-TB Dikesan — Semakan MO Diperlukan', 'Non-TB Radiographic Change Detected — MO Review Required')
-                              : isHyperinflationFlagged()
-                                ? t('Tanda Hiperinflasi / COPD Dikesan — Semakan MO & Spirometri', 'Hyperinflation / COPD Signal Detected — MO & Spirometry Review')
-                                : t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB')
-                  }}
+                  {{ getPrimaryHeadline() }}
                 </h2>
               </div>
               <span class="sp-risk-tag" [ngClass]="getRiskClass(tbProbability)">
                 {{
-                  tbProbability > 70
-                    ? t('Risiko Tinggi', 'High Risk')
-                    : tbProbability > 30
-                      ? t('Risiko Sederhana', 'Moderate Risk')
-                      : isNonTbSafetyNetTriggered()
-                        ? t('Semakan MO (Bukan-TB)', 'MO Review (Non-TB)')
-                        : isHyperinflationFlagged()
-                          ? t('Semakan MO (Saluran Udara)', 'MO Review (Airway)')
-                          : t('Risiko Rendah / Normal', 'Low Risk / Normal')
+                  headlinePriorityTier === 1
+                    ? t('Kecemasan [BS-1]', 'EMERGENCY [BS-1]')
+                    : (tbProbability > 70 || (isV26Engine() && spectraV2?.tb_flag))
+                      ? t('Risiko Tinggi / Positif PTB', 'High Risk / Active PTB')
+                      : (tbProbability > 30 || isV26HighFindingDetected())
+                        ? t('Semakan MO (Ketara)', 'MO Review (Elevated)')
+                        : isNonTbSafetyNetTriggered()
+                          ? t('Semakan MO (Bukan-TB)', 'MO Review (Non-TB)')
+                          : isHyperinflationFlagged()
+                            ? t('Semakan MO (Saluran Udara)', 'MO Review (Airway)')
+                            : t('Risiko Rendah / Normal', 'Low Risk / Normal')
                 }}
               </span>
             </div>
@@ -916,7 +904,7 @@
               </div>
               <div class="sp-bio-chip sp-bio-chip--engine">
                 <span class="sp-bio-chip__label">{{ t('Versi Model AI', 'AI Engine & Scope') }}</span>
-                <strong class="sp-bio-chip__val">{{ modelVersion ? (modelVersion.includes('v2.1.1') ? 'LHI v2.1.1' : (modelVersion.includes('v2') || modelVersion.includes('ConvNeXt') ? 'LHI v2' : 'Legacy v1')) : 'v2.1.1 Ready' }}</strong>
+                <strong class="sp-bio-chip__val">{{ isV26Engine() ? 'LHI ' + currentAppVersion : (modelVersion ? (modelVersion.includes('v2.1.1') ? 'LHI v2.1.1' : (modelVersion.includes('v2') || modelVersion.includes('ConvNeXt') ? 'LHI v2' : 'Legacy v1')) : 'v2.1.1 Ready') }}</strong>
                 <span class="sp-bio-chip__sub">{{ detectedZones.length }} {{ t('Zon / Rekod', 'Zones / Items') }}</span>
               </div>
             </div>
@@ -1064,7 +1052,7 @@
 
                 <div class="sp-metric-row">
                   <div class="sp-metric-row__top">
-                    <span class="sp-metric-row__name">{{ t('Bintik / Nodul Paru-paru', 'Pulmonary Nodules / SPN') }} <small style="color:#92400e;font-weight:700;">[{{ t('EKSPERIMEN', 'EXPERIMENTAL') }}]</small></span>
+                    <span class="sp-metric-row__name">{{ t('Bintik / Nodul Paru-paru', 'Pulmonary Nodules / SPN') }} <small *ngIf="!isV26Engine()" style="color:#92400e;font-weight:700;">[{{ t('EKSPERIMEN', 'EXPERIMENTAL') }}]</small></span>
                     <div class="sp-metric-row__right">
                       <span class="sp-metric-status" [ngClass]="getMetricStatusClass('nodules')">{{ getMetricStatusLabel('nodules') }}</span>
                       <span class="sp-metric-row__val">{{ getMetricScore('nodules') }}</span>
@@ -1073,7 +1061,7 @@
                   <div class="sp-metric-row__track">
                     <div class="sp-metric-row__fill" [ngClass]="getMetricStatusClass('nodules')" [style.width.%]="getMetricNumeric('nodules')"></div>
                   </div>
-                  <p class="sp-tel-footnote" style="margin:3px 0 0;color:#92400e;">{{ currentLang === 'en' ? experimentalWarningEn : experimentalWarningMs }}</p>
+                  <p class="sp-tel-footnote" *ngIf="!isV26Engine()" style="margin:3px 0 0;color:#92400e;">{{ currentLang === 'en' ? experimentalWarningEn : experimentalWarningMs }}</p>
                 </div>
 
                 <div class="sp-metric-row">
@@ -1172,7 +1160,7 @@
                     <strong>{{ getBayesianSummary().prevalence }}</strong>
                   </div>
                   <div class="sp-tel-kv">
-                    <span>{{ t('Skor Dikalibrasi (Platt)', 'Platt Score (Balanced)') }}</span>
+                    <span>{{ isV26Engine() ? t('Skor TB Dikalibrasi (Suhu)', 'Calibrated TB (Temp)') : t('Skor Dikalibrasi (Platt)', 'Platt Score (Balanced)') }}</span>
                     <strong>{{ getBayesianSummary().platt }}</strong>
                   </div>
                   <div class="sp-tel-kv sp-tel-kv--accent">
@@ -1191,7 +1179,7 @@
                   </span>
                 </div>
                 <p class="sp-tel-sub">{{ getCtrStatus().note }}</p>
-                <div class="sp-seg-bars" *ngIf="spectraV2?.seg_coverage; else noSegTpl">
+                <div class="sp-seg-bars" *ngIf="hasValidSegCoverage(); else noSegTpl">
                   <div class="sp-seg-row">
                     <span>{{ t('Liputan Paru-paru Kanan', 'Right Lung Coverage') }}</span>
                     <div class="sp-seg-track">
@@ -1217,8 +1205,8 @@
                 <ng-template #noSegTpl>
                   <p class="sp-tel-empty">
                     {{
-                      (schemaVersion || '').includes('v2.6')
-                        ? t('Enjin RAD-DINO ViT-B/14 (518px) menumpu pada peta perhatian spatial paru-paru; sempadan paru-paru dipaparkan tanpa metrik CTR.', 'RAD-DINO ViT-B/14 (518px) focuses on lung-parenchyma attention maps; CTR biometry is excluded on this architecture.')
+                      isV26Engine()
+                        ? t('Not Computed (Mod RAD-DINO — Semakan Visual MO): RAD-DINO ViT-B/14 (518px) menumpu pada peta perhatian spatial paru-paru tanpa metrik CTR.', 'Not Computed (RAD-DINO Mode — Visual MO Check): RAD-DINO ViT-B/14 (518px) focuses on lung-parenchyma attention maps.')
                         : t('Data segmentasi U-Net terperinci tidak disertakan bagi mod model asas.', 'Detailed U-Net segmentation telemetry is unavailable in legacy TFLite mode.')
                     }}
                   </p>
@@ -1232,7 +1220,7 @@
               <div class="sp-tel-card" *ngIf="getSupportedPathologyList().length > 0">
                 <div class="sp-tel-card__head">
                   <h4>{{ t('Saringan Kelas Patologi Paru-paru & Dada', 'Calibrated Thoracic Pathology Matrix') }}</h4>
-                  <span class="sp-tel-badge">{{ (schemaVersion || '').includes('v2.6') ? t('11 Kelas Tertentukur ECE < 0.05', '11 Heads Calibrated ECE < 0.05') : t('Disokong ≥ 15 Kes Latihan', '≥ 15 Positive Support') }}</span>
+                  <span class="sp-tel-badge">{{ isV26Engine() ? t('Kelas Tertentukur (ECE < 0.05)', 'Calibrated Classes (ECE < 0.05)') : t('Disokong ≥ 15 Kes Latihan', '≥ 15 Positive Support') }}</span>
                 </div>
                 <div class="sp-lhi8-grid">
                   <div class="sp-lhi8-chip" *ngFor="let item of getSupportedPathologyList()" [ngClass]="item.statusClass">
