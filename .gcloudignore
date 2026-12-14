@@ -33,6 +33,7 @@ deep-learning/spectra-lhi-v2/artifacts_v2*/
 deep-learning/spectra-lhi-v2_2/
 deep-learning/spectra-lhi-v2_6/artifacts_v2_6/
 deep-learning/spectra-lhi-v2_6/local_release_v2_6_1/
+deep-learning/spectra-lhi-v2_6/local_release_v2_6_5/
 deep-learning/**/*.ts
 
 **/*.h5

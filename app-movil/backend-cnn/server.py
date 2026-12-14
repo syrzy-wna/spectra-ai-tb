@@ -94,6 +94,7 @@ _TFLITE_LOCK = threading.Lock()
 # =========================
 CXR_ENGINE_VERSION = os.getenv("CXR_ENGINE_VERSION", "v2.6.1").strip().lower()
 _IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {
+    "v2.6.5", "v2_6_5",
     "v2.6.4", "v2_6_4",
     "v2.6.3", "v2_6_3",
     "v2.6.2", "v2_6_2",
@@ -482,12 +483,24 @@ def _assess_cxr_quality_and_artifacts(
     y_diaph: int,
     x_spine: int,
     thorax_mask_600: np.ndarray | None = None,
+    is_partial_view: bool = False,
 ) -> dict:
     """
     Menganalisis kualiti imej Chest X-Ray (CXR) dan mengesan kehadiran artifak perubatan luaran
     (seperti wayar / elektrod ECG, tiub perubatan, atau objek radiopak / Foreign Body)
-    pada medan toraks dan sub-diafragma secara bebas skala (scale-invariant 360x360).
+    secara ketat di dalam medan toraks (mengelakkan bahu/humerus/klavikel dan pandangan separa).
     """
+    if is_partial_view:
+        return {
+            "has_artifact": False,
+            "wire_score": 0,
+            "status": "Kualiti Radiograf Memuaskan (Imbasan ECG Dilangkau untuk Pandangan Separa)",
+            "artifact_type": "Tiada",
+            "warning_title": "",
+            "warning_message": "",
+            "boxes": [],
+        }
+
     # Analisis kebolehcapaian wayar ECG / kateter merentasi kedua-dua hemitoraks pada grid 600x720
     bh, bw_im = base_rgb.shape[:2]
     gray_600 = cv2.resize(cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY), (600, 720), interpolation=cv2.INTER_AREA)
@@ -501,7 +514,12 @@ def _assess_cxr_quality_and_artifacts(
     xs_s = int(round((x_spine / float(max(1, bw_im))) * 600))
 
     mask_600 = np.zeros_like(th7, dtype=np.uint8)
-    mask_600[max(16, ya_s - 180):min(660, yd_s + 70), 60:540] = 255
+    mask_600[max(24, ya_s - 10):min(660, yd_s + 50), 75:525] = 255
+    inner_thorax_600 = None
+    if thorax_mask_600 is not None and np.any(thorax_mask_600):
+        inner_thorax_600 = cv2.erode(thorax_mask_600.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        if np.any(inner_thorax_600):
+            mask_600 = cv2.bitwise_and(mask_600, inner_thorax_600.astype(np.uint8) * 255)
     if os.getenv("SPECTRA_LEGACY_ARTIFACT_QA", "0") == "1":
         mask_600[:, max(0, xs_s - 38):min(600, xs_s + 38)] = 0  # kecualikan tulang belakang tengah
 
@@ -511,6 +529,7 @@ def _assess_cxr_quality_and_artifacts(
 
     long_wires = 0
     med_wires = 0
+    metal_or_tube_hits = 0
     artifact_boxes = []
     for i in range(1, num_l):
         x_b = int(stats[i, cv2.CC_STAT_LEFT])
@@ -525,8 +544,7 @@ def _assess_cxr_quality_and_artifacts(
         if diag < 34.0 or area < 28 or fill_ratio >= 0.36:
             continue
 
-        # Penapis kontras sebenar: tepi korteks rusuk/klavikel pada CXR bersih mempunyai top-hat mentah rendah,
-        # manakala wayar/tiub tengah/klip logam mempunyai kontras tinggi. (SPECTRA_LEGACY_ARTIFACT_QA=1 = tingkah laku lama)
+        # Penapis kontras sebenar: tepi korteks rusuk/klavikel/bahu pada CXR bersih dikecualikan
         if os.getenv("SPECTRA_LEGACY_ARTIFACT_QA", "0") != "1":
             comp_m = (labels_cc == i)
             raw_p90 = float(np.percentile(th7_raw[comp_m], 90))
@@ -549,31 +567,47 @@ def _assess_cxr_quality_and_artifacts(
                     continue
                 is_long_cable = True
                 is_med_lead = False
+                metal_or_tube_hits += 1
             else:
-                # Singkirkan tulang klavikel / humerus bahu atas-luar (di atas garis apeks paru-paru)
+                # Singkirkan tulang klavikel / humerus bahu atas-luar & memerlukan >=55% di dalam medan toraks
                 y_end = y_b + h_b
                 if y_end <= max(40, ya_s + 15):
                     continue
-                if thorax_mask_600 is not None and float(np.mean(thorax_mask_600[comp_m])) < 0.05 and y_end <= (ya_s + 45):
+                if inner_thorax_600 is not None and float(np.mean(inner_thorax_600[comp_m])) < 0.55:
                     continue
                 if w_b > int(h_b * 1.25):
                     continue
-                is_vertical_wire = (h_b >= int(w_b * 1.25)) and raw_p90 >= 32.0 and raw_max >= 42.0 and clahe_max >= 90.0
-                is_dense_hw = raw_p90 >= 44.0 and raw_max >= 65.0 and clahe_max >= 105.0 and area >= 150
+                is_vertical_wire = (
+                    (h_b >= int(w_b * 1.4))
+                    and aspect >= 2.6
+                    and fill_ratio < 0.28
+                    and raw_p90 >= 46.0
+                    and raw_max >= 64.0
+                    and clahe_max >= 105.0
+                )
+                is_dense_hw = (
+                    raw_p90 >= 54.0
+                    and raw_max >= 72.0
+                    and clahe_max >= 110.0
+                    and area >= 150
+                    and fill_ratio < 0.30
+                )
                 is_metal_clip = (
                     w_b <= int(h_b * 1.35)
                     and fill_ratio >= 0.22
-                    and raw_p90 >= 60.0
-                    and raw_max >= 78.0
-                    and clahe_max >= 115.0
-                    and g_p90 >= 185.0
+                    and raw_p90 >= 66.0
+                    and raw_max >= 82.0
+                    and clahe_max >= 120.0
+                    and g_p90 >= 200.0
                     and area >= 180
                     and diag >= 36.0
                 )
                 if not (is_vertical_wire or is_dense_hw or is_metal_clip):
                     continue
-                is_long_cable = (diag >= 58.0 and area >= 80 and fill_ratio < 0.36) or is_metal_clip
-                is_med_lead = (diag >= 34.0 and area >= 40 and fill_ratio < 0.32 and aspect >= 2.2)
+                is_long_cable = (diag >= 58.0 and area >= 80 and fill_ratio < 0.36) or is_metal_clip or is_dense_hw
+                is_med_lead = (diag >= 34.0 and area >= 40 and fill_ratio < 0.30 and aspect >= 2.6)
+                if is_metal_clip or is_dense_hw:
+                    metal_or_tube_hits += 1
         else:
             is_long_cable = diag >= 58.0 and area >= 40 and fill_ratio < 0.36
             is_med_lead = diag >= 34.0 and area >= 28 and fill_ratio < 0.30 and aspect >= 2.2
@@ -589,7 +623,12 @@ def _assess_cxr_quality_and_artifacts(
             artifact_boxes.append((ax0, ay0, ax1, ay1))
 
     wire_segments = long_wires * 3 + med_wires
-    has_artifact = (long_wires >= 1) or (med_wires >= 3)
+    has_artifact = (
+        (long_wires >= 2)
+        or (long_wires >= 1 and med_wires >= 1)
+        or (metal_or_tube_hits >= 1)
+        or (med_wires >= 3)
+    )
     if has_artifact:
         return {
             "has_artifact": True,
@@ -1320,6 +1359,20 @@ def _localize_quality_info(q_info: dict, lang: str) -> tuple[dict, str]:
             "warning_message": "",
         }, "Valid CXR — Adequate Diagnostic Quality"
 
+    if bool(q_info.get("partial_view")):
+        return {
+            "has_artifact": True,
+            "partial_view": True,
+            "status": "Suboptimal / Partial View (Limited Thoracic Coverage)",
+            "artifact_type": "Partial / Non-Standard Radiograph Coverage",
+            "warning_title": "Partial / Non-Standard CXR View Detected — Limited Thoracic Coverage",
+            "warning_message": (
+                "Partial / Non-Standard CXR View Detected — Limited Thoracic Coverage. "
+                "Only one hemithorax or cropped anatomy is visible; CTR and bilateral anatomical contours "
+                "are withheld. Medical Officer (MO) review or repeat standard PA/AP CXR is advised."
+            ),
+        }, "Suboptimal CXR — Partial / Non-Standard View"
+
     low_st = (raw_status + " " + raw_type).lower()
     if "moiré" in low_st or "moire" in low_st or "monitor" in low_st:
         if "ecg" in low_st or "wayar" in low_st:
@@ -1435,6 +1488,29 @@ def _localize_detected_zones(zones: list, lang: str) -> list:
             dedup_by_zone[mapped] = cand
     ranked = sorted(dedup_by_zone.values(), key=lambda d: float(d.get("confidence", 0.0) or 0.0), reverse=True)
     return passthrough + ranked
+
+
+def _merge_partial_view_qa(quality_info: dict, v2_res: dict | None) -> dict:
+    """Suntik amaran pandangan separa/tidak piawai daripada AnatomySegV265 tanpa amaran ECG palsu."""
+    if not isinstance(v2_res, dict) or not bool(v2_res.get("partial_view_detected")):
+        return quality_info
+    return {
+        "has_artifact": True,
+        "partial_view": True,
+        "wire_score": 0,
+        "status": "Kualiti Suboptimum (Pandangan Separa / Tidak Piawai)",
+        "artifact_type": "Pandangan CXR Separa / Liputan Toraks Terhad",
+        "warning_title": str(
+            v2_res.get("partial_view_warning_ms")
+            or "Pandangan CXR Separa / Tidak Piawai Dikesan — Liputan Toraks Terhad"
+        ),
+        "warning_message": (
+            f"{v2_res.get('partial_view_warning_ms') or 'Pandangan CXR Separa / Tidak Piawai Dikesan — Liputan Toraks Terhad'}. "
+            "Hanya sebahagian hemitoraks atau struktur bukan dada dikesan; kontur anatomi dan ukuran CTR "
+            "tidak dipaparkan bagi mengelakkan bacaan palsu. Semakan Pegawai Perubatan (MO) atau ulangan filem CXR PA/AP penuh disyorkan."
+        ),
+        "boxes": [],
+    }
 
 
 def _merge_monitor_photo_qa(quality_info: dict, is_monitor_photo: bool) -> dict:
@@ -1557,10 +1633,15 @@ def analyze_image():
                     has_symptoms=has_symptoms,
                 )
 
-                # Bina topeng toraks 600x720 daripada segmen U-Net atau paru-paru fallback bagi menyaring artifak bahu/penanda luar
+                # Bina topeng toraks 600x720 daripada segmen anatomi sebenar v2.6.5, v2, atau fallback paru-paru
+                anat_masks = v2_res.get("anatomy_masks") if isinstance(v2_res.get("anatomy_masks"), dict) else None
                 seg_raw = v2_res.get("seg_probs")
                 thorax_mask_600 = None
-                if seg_raw is not None and len(seg_raw) >= 3:
+                if anat_masks is not None and anat_masks.get("thorax_mask_full") is not None:
+                    tm_full = np.asarray(anat_masks["thorax_mask_full"], dtype=np.uint8)
+                    if np.any(tm_full):
+                        thorax_mask_600 = cv2.resize(tm_full, (600, 720), interpolation=cv2.INTER_NEAREST) > 0
+                elif seg_raw is not None and len(seg_raw) >= 3:
                     uni96 = ((seg_raw[0] >= 0.45) | (seg_raw[1] >= 0.45) | (seg_raw[2] >= 0.45)).astype(np.uint8)
                     if np.any(uni96):
                         in_sz = int(SPECTRA_V2_ENGINE.input_size)
@@ -1580,8 +1661,14 @@ def analyze_image():
                         thorax_mask_600 = cv2.dilate(uni_600, np.ones((25, 25), np.uint8)) > 0
 
                 quality_info = _assess_cxr_quality_and_artifacts(
-                    base_rgb, y_apex, y_diaph, x_spine, thorax_mask_600=thorax_mask_600
+                    base_rgb,
+                    y_apex,
+                    y_diaph,
+                    x_spine,
+                    thorax_mask_600=thorax_mask_600,
+                    is_partial_view=bool(v2_res.get("partial_view_detected", False)),
                 )
+                quality_info = _merge_partial_view_qa(quality_info, v2_res)
                 quality_info = _merge_monitor_photo_qa(quality_info, is_mon)
                 probability = v2_res["overall_prob"]
                 raw_probability = v2_res["raw_infiltrate_prob"]
@@ -1989,6 +2076,7 @@ def analyze_image():
                 "ctr": v2_res["ctr"],
                 "ctr_valid": v2_res["ctr_valid"],
                 "ctr_reason": v2_res.get("ctr_reason", "valid" if v2_res["ctr_valid"] else "obscured_silhouette"),
+                "partial_view_detected": bool(v2_res.get("partial_view_detected", False)),
                 "neural_tb_pct": tb_cal_pct,
                 "primary_risk_driver": risk_driver,
                 "non_tb_safety_net": non_tb_safety_net or has_rule_banner,
@@ -2067,7 +2155,7 @@ def analyze_image():
         _is_v26_active = bool(v2_res is not None and str(v2_res.get("model_version", "")).startswith("v2_6"))
         resp_payload = {
             "schema_version": SPECTRA_V2_ENGINE.schema_version if v2_res is not None else "spectra-v1.1-fasa0",
-            "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4") if _is_v26_active else "v2.1.1",
+            "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.5") if _is_v26_active else "v2.1.1",
             "lang": lang,
             "model_version": model_version_used,
             "ref_id": report_ref_id,
@@ -2140,7 +2228,7 @@ def analyze_image():
                         "spn_prob": round(float(v26_sup.get("CA_SPN_NODULE", 0.0)), 6),
                         "outer12_attn_share": (v2_res or {}).get("outer12_attn_share"),
                         "latency_ms": (v2_res or {}).get("latency_ms"),
-                        "model_version": str(getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4")),
+                        "model_version": str(getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.5")),
                         "model_sha256_short": (v2_res or {}).get("model_sha256_short", "unknown"),
                     }
                 )
@@ -2292,7 +2380,7 @@ def ping():
         "model_available": bool(MODEL_AVAILABLE),
     }
     if SPECTRA_V2_ENGINE is not None:
-        payload["app_version"] = getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4")
+        payload["app_version"] = getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.5")
         payload["model_version"] = SPECTRA_V2_ENGINE.model_display_name
         payload["schema_version"] = SPECTRA_V2_ENGINE.schema_version
         payload["input_size"] = SPECTRA_V2_ENGINE.input_size

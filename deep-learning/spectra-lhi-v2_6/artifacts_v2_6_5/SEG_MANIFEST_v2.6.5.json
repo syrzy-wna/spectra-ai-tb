@@ -1,0 +1,24 @@
+{
+  "version": "v2.6.5",
+  "source_checkpoint": "spectra_lhi_v2_1.ts",
+  "input_size": 384,
+  "channels": [
+    "right_lung",
+    "left_lung",
+    "heart",
+    "mediastinum",
+    "right_costophrenic",
+    "left_costophrenic"
+  ],
+  "files": {
+    "spectra_anatomy_seg_v2_6_5.ts": {
+      "sha256": "db11a59a6bd44b4451ca21324b6613e3249f8d064fd5dfee82ab1227e638fcf2",
+      "size_bytes": 122771035
+    }
+  },
+  "equivalence_max_abs_diff": 0.0,
+  "v21_seg_logit_max_abs_diff": 0.0,
+  "warm_cpu_ms": 258.3,
+  "standalone_rss_delta_mb": 129.1,
+  "export_rss_delta_mb": 619.86
+}

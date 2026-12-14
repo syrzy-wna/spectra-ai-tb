@@ -328,7 +328,7 @@ class TestV263WholeAppFixes(unittest.TestCase):
 
     def test_07_frontend_v263_contracts_and_packaging(self) -> None:
         vh = (FRONTEND_APP / "shared" / "version-history" / "version-history.data.ts").read_text(encoding="utf-8")
-        self.assertIn("CURRENT_APP_VERSION = 'v2.6.4'", vh)
+        self.assertIn("CURRENT_APP_VERSION = 'v2.6.5'", vh)
         home_ts = (FRONTEND_APP / "home" / "home.page.ts").read_text(encoding="utf-8")
         self.assertIn("isExportingPdf", home_ts)
         self.assertIn("patientDetailsDirty", home_ts)

@@ -27,15 +27,22 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     SENTENCE_TRANSFORMERS_HOME=/app/.cache/huggingface \
     CXR_ENGINE_VERSION=v2.6.1 \
     SPECTRA_V26_GCS_URI=gs://spectrapkdkn-dev-archive/models/spectra-lhi-v2.6.1 \
+    SPECTRA_SEG_GCS_URI=gs://spectrapkdkn-dev-archive/models/spectra-lhi-v2.6.5 \
     SPECTRA_MODEL_VERSION=v2_1
 
 WORKDIR /app
 
-# Pakej sistem minimum untuk OpenCV-headless, FAISS/PyTorch (libgomp1), dan git (OpenAI CLIP)
+# Pakej sistem untuk OpenCV-headless, FAISS/PyTorch (libgomp1), git (OpenAI CLIP), dan WeasyPrint (Pango/Cairo/GDK-PixBuf)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     libgomp1 \
     libglib2.0-0 \
+    libpango-1.0-0 \
+    libpangocairo-1.0-0 \
+    libgdk-pixbuf-2.0-0 \
+    libcairo2 \
+    libffi-dev \
+    fonts-dejavu-core \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
@@ -63,6 +70,8 @@ COPY config/thresholds_v2.6.yaml /app/config/thresholds_v2.6.yaml
 COPY deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/RELEASE_MANIFEST_v2.6.1.json \
      deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/calibration_report_v2.6.csv \
      /app/deep-learning/spectra-lhi-v2_6/artifacts_v2_6_1/
+COPY deep-learning/spectra-lhi-v2_6/artifacts_v2_6_5/SEG_MANIFEST_v2.6.5.json \
+     /app/deep-learning/spectra-lhi-v2_6/artifacts_v2_6_5/
 
 # 2. Salin ketiga-tiga backend, modul teras, data CPG, dan pintu masuk WSGI Cloud Run
 COPY app-movil/report_generator.py /app/app-movil/report_generator.py

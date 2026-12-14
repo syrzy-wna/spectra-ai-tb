@@ -113,9 +113,9 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
         r_ping = client.get("/ping")
         self.assertEqual(r_ping.status_code, 200)
         ping_j = r_ping.get_json()
-        self.assertEqual(ping_j["engine"], "spectra-lhi-v2.6.4")
-        self.assertEqual(ping_j["schema_version"], "spectra-v2.6.4")
-        self.assertEqual(ping_j["app_version"], "v2.6.4")
+        self.assertEqual(ping_j["engine"], "spectra-lhi-v2.6.5")
+        self.assertEqual(ping_j["schema_version"], "spectra-v2.6.5")
+        self.assertEqual(ping_j["app_version"], "v2.6.5")
         self.assertEqual(ping_j["input_size"], 518)
 
         # Build realistic non-square synthetic radiograph
@@ -177,9 +177,9 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
         ):
             self.assertIn(req_key, res)
 
-        self.assertEqual(res["schema_version"], "spectra-v2.6.4")
-        self.assertEqual(res["app_version"], "v2.6.4")
-        self.assertIn("v2.6.4", res["model_version"])
+        self.assertEqual(res["schema_version"], "spectra-v2.6.5")
+        self.assertEqual(res["app_version"], "v2.6.5")
+        self.assertIn("v2.6.5", res["model_version"])
         self.assertEqual(res["experimental_warnings"], {})
         self.assertNotIn("JS-4", res["triggered_rules"])
         self.assertIn("<html", str(res["report"]).lower())
@@ -202,7 +202,7 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
         t_rec = captured_telemetry[0]
         self.assertTrue(r26.validate_zero_pii_primary_telemetry(t_rec))
         self.assertEqual(t_rec["event"], "spectra_v26_eval")
-        self.assertEqual(t_rec["model_version"], "v2.6.4")
+        self.assertEqual(t_rec["model_version"], "v2.6.5")
         self.assertEqual(t_rec["age_bucket"], "40-59")
         self.assertEqual(t_rec["gender"], "M")
         self.assertNotIn("PII", json.dumps(t_rec))
@@ -235,10 +235,10 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
         home_ts = (FRONTEND_APP / "home" / "home.page.ts").read_text(encoding="utf-8")
         home_html = (FRONTEND_APP / "home" / "home.page.html").read_text(encoding="utf-8")
 
-        self.assertIn("CURRENT_APP_VERSION = 'v2.6.4'", data_ts)
+        self.assertIn("CURRENT_APP_VERSION = 'v2.6.5'", data_ts)
         self.assertIn("VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version'", data_ts)
         versions = re.findall(r"version:\s*'([^']+)'", data_ts)
-        self.assertEqual(versions, ["v2.6.4", "v2.6.3", "v2.6.2", "v2.6.1", "v2.5", "v2.4", "v2.3", "v2.2", "v2.1.1", "v2.1", "v2.0", "v1.x"])
+        self.assertEqual(versions, ["v2.6.5", "v2.6.4", "v2.6.3", "v2.6.2", "v2.6.1", "v2.5", "v2.4", "v2.3", "v2.2", "v2.1.1", "v2.1", "v2.0", "v1.x"])
         # Version History UI must be plain KKM Clinical English only
         for forbidden_bm in ("Apa Yang Baharu", "Sejarah Versi", "Faham & Teruskan", "LanguageService"):
             self.assertNotIn(forbidden_bm, data_ts)
@@ -250,8 +250,8 @@ class TestSpectraV261PrimaryCutover(unittest.TestCase):
 
         self.assertIn("maybeAutoOpenVersionHistory", home_ts)
         self.assertIn("openVersionHistoryModal", home_html)
-        self.assertIn("v2.6.4 · Version History", home_html.replace("{{ currentAppVersion }}", "v2.6.4"))
-        self.assertIn("v2.6.4 · What's New", home_html.replace("{{ currentAppVersion }}", "v2.6.4"))
+        self.assertIn("v2.6.5 · Version History", home_html.replace("{{ currentAppVersion }}", "v2.6.5"))
+        self.assertIn("v2.6.5 · What's New", home_html.replace("{{ currentAppVersion }}", "v2.6.5"))
 
     def test_05_v2_6_1_pdf_report_ctr_js1_js2_and_no_experimental(self) -> None:
         import hashlib

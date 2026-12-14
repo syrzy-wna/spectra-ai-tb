@@ -1082,8 +1082,12 @@ export class HomePage implements OnInit, OnDestroy {
     return (this.spectraV2?.ctr_reason || '').trim().toLowerCase() === 'not_applicable_raddino';
   }
 
+  isPartialViewCtr(): boolean {
+    return (this.spectraV2?.ctr_reason || '').trim().toLowerCase() === 'partial_view';
+  }
+
   hasValidSegCoverage(): boolean {
-    if (this.isRadDinoCtrNotApplicable() || this.isV26Engine()) {
+    if (this.isRadDinoCtrNotApplicable() || this.isPartialViewCtr()) {
       return false;
     }
     const seg = this.spectraV2?.seg_coverage;
@@ -1332,8 +1336,8 @@ export class HomePage implements OnInit, OnDestroy {
           this.headlinePriorityTier = res.headline_priority_tier ?? sv2.headline_priority_tier ?? null;
           this.headlinePrioritySubtier = res.headline_priority_subtier || sv2.headline_priority_subtier || '';
           this.reportRefId = res.ref_id || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.6.4';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.4 (RAD-DINO ViT-B/14 518px)';
+          this.schemaVersion = res.schema_version || 'spectra-v2.6.5';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.5 (RAD-DINO ViT-B/14 518px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -2225,8 +2229,11 @@ Jawapan anda mestilah:
     if (this.isRadDinoCtrNotApplicable()) {
       return this.t('Tidak Dikira', 'Not Computed');
     }
+    if (this.isPartialViewCtr()) {
+      return this.t('Tidak Dapat Diukur', 'Not Measurable');
+    }
     if (!this.spectraV2 || this.spectraV2.ctr == null || this.spectraV2.ctr_valid === false) {
-      return this.t('T/D', 'N/A');
+      return this.t('Tidak Dapat Diukur', 'Not Measurable');
     }
     return this.spectraV2.ctr.toFixed(2);
   }
@@ -2238,14 +2245,24 @@ Jawapan anda mestilah:
         label: this.t('Mod RAD-DINO — Semakan Visual MO', 'RAD-DINO Mode — Visual MO Check'),
         cssClass: 'ctr-neutral',
         note: this.t(
-          'Tidak Dikira (Mod RAD-DINO — Semakan Visual MO). Pengukuran CTR automatik dikecualikan bagi enjin RAD-DINO.',
-          'Not Computed (RAD-DINO Mode — Visual MO Check). Automated CTR biometry is excluded on RAD-DINO.'
+          'Tidak Dikira (Mod RAD-DINO — Semakan Visual MO). Pengukuran CTR automatik tidak tersedia.',
+          'Not Computed (RAD-DINO Mode — Visual MO Check). Automated CTR biometry unavailable.'
+        ),
+      };
+    }
+    if (this.isPartialViewCtr()) {
+      return {
+        label: this.t('Pandangan Separa / Tidak Piawai', 'Partial / Non-Standard View'),
+        cssClass: 'ctr-warn',
+        note: this.t(
+          'CTR Tidak Dapat Diukur (Pandangan Separa / Tidak Piawai) — hanya sebahagian medan toraks dikesan.',
+          'Not Measurable (Partial / Non-Standard View) — incomplete thoracic coverage detected.'
         ),
       };
     }
     if (!v2 || v2.ctr == null || v2.ctr_valid === false) {
       return {
-        label: this.t('Tidak Dapat Diukur (Sempadan Terlindung)', 'Not Measurable (Border Obscured)'),
+        label: this.t('Siluet Jantung Kabur — Semakan MO', 'Cardiac Silhouette Obscured — MO Review'),
         cssClass: 'ctr-warn',
         note: this.t(
           'Sempadan jantung atau hemidiafragma terlindung oleh kelegapan atau projeksi AP — sila sahkan saiz jantung secara manual oleh Pegawai Perubatan (MO).',

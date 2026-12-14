@@ -65,6 +65,14 @@ except ImportError:  # pragma: no cover
         sha256_file,
     )
 
+try:
+    from anatomy_seg_v2_6_5 import AnatomySegV265
+except ImportError:  # pragma: no cover
+    try:
+        from .anatomy_seg_v2_6_5 import AnatomySegV265
+    except ImportError:
+        AnatomySegV265 = None  # type: ignore[assignment]
+
 _THIS_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _THIS_DIR.parents[1]
 _DEFAULT_LOCAL_BUNDLE_DIR = _REPO_ROOT / "deep-learning" / "spectra-lhi-v2_6" / "local_release_v2_6_1"
@@ -504,6 +512,7 @@ class RadDinoV26Engine:
         cache_dir: Path | str = "/tmp/spectra_v2_6_1",
         thresholds_yaml_path: Optional[Path | str] = None,
         manifest_path: Optional[Path | str] = None,
+        anatomy_seg: Optional[Any] = None,
     ) -> None:
         env_local = os.getenv("SPECTRA_V26_LOCAL_DIR", "").strip()
         env_gcs = os.getenv("SPECTRA_V26_GCS_URI", "").strip()
@@ -604,17 +613,24 @@ class RadDinoV26Engine:
         self.banner_threshold_pneumo_pct = max(8.0, float(sb_map.get("banner_threshold_pneumo_pct", 89.9)))
 
         # Runtime contract attributes matching `SpectraV2Engine`
-        self.app_version = "v2.6.4"
+        self.app_version = "v2.6.5"
         self.weights_version = "v2.6.1"
-        self.model_version = "v2_6_4"
+        self.model_version = "v2_6_5"
         self.is_v2_1 = True
         self.is_v2_2 = True
         self.is_v2_6 = True
-        self.schema_version = "spectra-v2.6.4"
-        self.engine_id = "spectra-lhi-v2.6.4"
+        self.schema_version = "spectra-v2.6.5"
+        self.engine_id = "spectra-lhi-v2.6.5"
         self.backbone_name = "rad-dino-vitb14"
         self.input_size = V26_BACKBONE_IMAGE_SIZE
-        self.model_display_name = "SPECTRA-LHI v2.6.4 (RAD-DINO ViT-B/14 518px)"
+        self.model_display_name = "SPECTRA-LHI v2.6.5 (RAD-DINO ViT-B/14 518px)"
+        self.anatomy_seg: Optional[Any] = anatomy_seg
+        if self.anatomy_seg is None and AnatomySegV265 is not None:
+            try:
+                self.anatomy_seg = AnatomySegV265()
+            except Exception as seg_init_err:
+                print(f"[RadDinoV26Engine] AnatomySegV265 skipped cleanly: {seg_init_err}", flush=True)
+                self.anatomy_seg = None
         self.val_tb_prevalence = round(163.0 / 2913.0, 5)
         self.benchmark_metrics: Dict[str, Any] = {
             "tier1_combined_auroc": 0.9500,
@@ -800,6 +816,26 @@ class RadDinoV26Engine:
             if lbl not in sup_set
         }
 
+        seg_res: Dict[str, Any] = {
+            "ctr": None,
+            "ctr_valid": False,
+            "ctr_reason": "not_applicable_raddino",
+            "seg_coverage": {"right_lung": 0.0, "left_lung": 0.0, "heart": 0.0},
+            "seg_latency_ms": 0.0,
+            "partial_view_detected": False,
+            "partial_view_warning_en": "",
+            "partial_view_warning_ms": "",
+            "anatomy_masks": None,
+        }
+        if self.anatomy_seg is not None:
+            try:
+                seg_res = self.anatomy_seg.segment_and_measure(
+                    clean_thorax_rgb,
+                    wo_detected=bool(wo_info["detected"]),
+                )
+            except Exception as seg_err:
+                print(f"[RadDinoV26Engine] Anatomy seg runtime fallback: {seg_err}", flush=True)
+
         return {
             "app_version": self.app_version,
             "weights_version": self.weights_version,
@@ -817,6 +853,7 @@ class RadDinoV26Engine:
             "ptx_banner": ptx_banner_triggered,
             "outer12_attn_share": outer12_share,
             "latency_ms": latency_ms,
+            "seg_latency_ms": float(seg_res.get("seg_latency_ms") or 0.0),
             "model_sha256_short": self.model_sha256_short,
             "primary_risk_driver": primary_risk_driver,
             "non_tb_safety_net": non_tb_safety_net,
@@ -850,10 +887,14 @@ class RadDinoV26Engine:
             "heatmap_orig": heatmap_orig,
             "attn_map_37x37": attn_37x37,
             "geom": geom,
-            "ctr": None,
-            "ctr_valid": False,
-            "ctr_reason": "not_applicable_raddino",
-            "seg_coverage": {"right_lung": 0.0, "left_lung": 0.0, "heart": 0.0},
+            "ctr": seg_res.get("ctr"),
+            "ctr_valid": bool(seg_res.get("ctr_valid", False)),
+            "ctr_reason": str(seg_res.get("ctr_reason") or "not_applicable_raddino"),
+            "seg_coverage": dict(seg_res.get("seg_coverage") or {"right_lung": 0.0, "left_lung": 0.0, "heart": 0.0}),
+            "partial_view_detected": bool(seg_res.get("partial_view_detected", False)),
+            "partial_view_warning_en": str(seg_res.get("partial_view_warning_en") or ""),
+            "partial_view_warning_ms": str(seg_res.get("partial_view_warning_ms") or ""),
+            "anatomy_masks": seg_res.get("anatomy_masks"),
             "supported_classes_pct": supported_classes_pct,
             "untrained_classes_excluded": sorted(sup_set),
         }
@@ -871,7 +912,26 @@ class RadDinoV26Engine:
         """Render inverse-aligned RAD-DINO 37x37 attention heatmap & ROI brackets on `base_rgb`."""
         del basal_info
         ch, cw = base_rgb.shape[:2]
-        right_lung, left_lung, *_ = fallback_seg_fn(base_rgb)
+        anat = v2_res.get("anatomy_masks") if isinstance(v2_res.get("anatomy_masks"), dict) else None
+        draw_contours = bool(anat and anat.get("draw_contours"))
+        heart_mask_draw = None
+        right_lung_draw = None
+        left_lung_draw = None
+
+        if anat and anat.get("right_lung") is not None and anat.get("left_lung") is not None:
+            right_lung = cv2.resize(
+                np.asarray(anat["right_lung"], dtype=np.uint8), (cw, ch), interpolation=cv2.INTER_NEAREST
+            ) > 0
+            left_lung = cv2.resize(
+                np.asarray(anat["left_lung"], dtype=np.uint8), (cw, ch), interpolation=cv2.INTER_NEAREST
+            ) > 0
+            right_lung_draw, left_lung_draw = right_lung, left_lung
+            if anat.get("heart") is not None:
+                heart_mask_draw = cv2.resize(
+                    np.asarray(anat["heart"], dtype=np.uint8), (cw, ch), interpolation=cv2.INTER_NEAREST
+                ) > 0
+        else:
+            right_lung, left_lung, *_ = fallback_seg_fn(base_rgb)
 
         parenchyma = right_lung | left_lung
         k_blur = max(13, int(min(ch, cw) * 0.04) | 1)
@@ -945,10 +1005,26 @@ class RadDinoV26Engine:
             for ax0, ay0, ax1, ay1 in quality_info.get("boxes", [])[:2]:
                 cv2.rectangle(canvas_bgr, (ax0, ay0), (ax1, ay1), (0, 165, 255), 1, cv2.LINE_AA)
 
+        # Draw crisp per-image anatomical contours ONLY on validated bilateral CXRs (zero fake polygons)
+        if draw_contours and right_lung_draw is not None and left_lung_draw is not None:
+            contour_pairs = [(right_lung_draw, (120, 215, 145)), (left_lung_draw, (120, 215, 145))]
+            if heart_mask_draw is not None:
+                contour_pairs.append((heart_mask_draw, (235, 185, 110)))
+            for m_bool, col in contour_pairs:
+                if np.any(m_bool):
+                    cnts, _ = cv2.findContours(m_bool.astype(np.uint8) * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                    smooth = [
+                        cv2.approxPolyDP(c, 0.0015 * cv2.arcLength(c, True), True)
+                        for c in cnts
+                        if cv2.contourArea(c) >= 25.0
+                    ]
+                    if smooth:
+                        cv2.drawContours(canvas_bgr, smooth, -1, col, 1, cv2.LINE_AA)
+
         # Stack dedicated 38px HUD header ABOVE radiograph so orientation markers ('L'/'R') are never occluded
         hud_bar = np.full((38, cw, 3), (22, 34, 52), dtype=np.uint8)
         is_en = str(lang or "ms").strip().lower().startswith("en")
-        hud_left = "SPECTRA-LHI v2.6.4 | RAD-DINO 518px"
+        hud_left = "SPECTRA-LHI v2.6.5 | RAD-DINO 518px"
         if ptx_banner:
             hud_right = f"PTX: {round(float(sup_pct_map.get('CRIT_PNEUMOTHORAX', 0.0)), 1):.1f}%"
             pill_col = (60, 60, 235)

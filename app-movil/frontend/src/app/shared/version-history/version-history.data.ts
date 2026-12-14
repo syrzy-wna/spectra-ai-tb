@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = 'v2.6.4';
+export const CURRENT_APP_VERSION = 'v2.6.5';
 export const VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version';
 
 export interface VersionReleaseEntry {
@@ -12,10 +12,22 @@ export interface VersionReleaseEntry {
 
 export const VERSION_HISTORY_ENTRIES: VersionReleaseEntry[] = [
   {
-    version: 'v2.6.4',
+    version: 'v2.6.5',
     date: '2026-12-14',
     isLatest: true,
     badge: 'LATEST',
+    title: 'Hospital-Grade WeasyPrint PDF, Anatomical Lung/Heart CTR Contours & QA Hardening',
+    highlights: [
+      'Upgraded official PDF generation from PyMuPDF Story to WeasyPrint full-CSS rendering, restoring a crisp 2-page A4 KKM/PKDKN clinical layout with clean SVG icons and aligned Page 2 MO verification checkboxes.',
+      'Restored genuine per-image Right Lung, Left Lung, and Heart anatomical contours with automatic Cardiothoracic Ratio (CTR) measurement for bilateral frontal CXRs.',
+      'Added a dedicated Partial / Non-Standard CXR View quality gate that withholds CTR and contours on shoulder or single-hemithorax radiographs while eliminating false external ECG lead alerts.',
+      'Deduplicated overlapping [JS-2]/[JS-3] safety banners and aligned Low-Risk AI CAD captions cleanly when zero suspicious heatmap zones are active.',
+    ],
+  },
+  {
+    version: 'v2.6.4',
+    date: '2026-12-14',
+    badge: 'Clinical Priority & Parity',
     title: '5-Level Clinical Triage Priority, Score Parity & PDF Integrity Hardening',
     highlights: [
       'Replaced blunt 3.6% headline anchoring with a deterministic 5-level clinical priority waterfall, highlighting dominant malignancy/pneumonia findings alongside an explicit Borderline TB Signal sub-note.',

@@ -432,7 +432,7 @@
                     analysisPhase === 1
                       ? t('Langkah 1/2: Menyemak Imej X-Ray Dada (CXR)', 'Phase 1/2: Thoracic Modality Verification (CLIP)')
                       : isV26Engine()
-                        ? t('Langkah 2/2: Analisis RAD-DINO (518px) & Peta Perhatian', 'Phase 2/2: SPECTRA-LHI v2.6.4 RAD-DINO Inference & Attention')
+                        ? t('Langkah 2/2: Analisis RAD-DINO (518px) & Kontur Anatomi', 'Phase 2/2: SPECTRA-LHI v2.6.5 RAD-DINO & Anatomy')
                         : t('Langkah 2/2: Menganalisis Paru-paru & Saiz Jantung (CTR)', 'Phase 2/2: SPECTRA-LHI Inference & Spatial Attention')
                   }}
                 </strong>
@@ -446,7 +446,7 @@
               </div>
               <div class="sp-scan-overlay__steps">
                 <span [class.active]="analysisPhase >= 1" [class.done]="analysisPhase > 1">{{ t('1. Semakan Imej', '1. CXR QA Check') }}</span>
-                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. AI Triage v2.6.4') }}</span>
+                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. AI Triage v2.6.5') }}</span>
               </div>
             </div>
           </div>

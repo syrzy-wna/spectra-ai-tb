@@ -287,7 +287,7 @@ class TestSpectraV262AuditFixes(unittest.TestCase):
 
         # Check Frontend Audit Items (P0-2, P0-3, P1-6, P1-7, P1-8)
         vh_data = (FRONTEND_APP / "shared" / "version-history" / "version-history.data.ts").read_text(encoding="utf-8")
-        self.assertIn("CURRENT_APP_VERSION = 'v2.6.4'", vh_data)
+        self.assertIn("CURRENT_APP_VERSION = 'v2.6.5'", vh_data)
         self.assertIn("Official Pilot Scope: PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory).", vh_data)
         self.assertIn("Max 1-d.p. score bin clustering reduced to 4.75% (<= 5% target)", vh_data)
         self.assertNotIn("99.6% raw", vh_data)

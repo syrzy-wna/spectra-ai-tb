@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import uuid
@@ -234,9 +235,38 @@ ANATOMICAL_COMPARTMENT_PARENCHYMAL = "PARENCHYMAL"
 
 _LOGO_CACHE: Dict[str, str] = {}
 _REF_LOCK = threading.Lock()
-_PYMUPDF_LOCK = threading.Lock()
+_PDF_RENDER_LOCK = threading.Lock()
+_PYMUPDF_LOCK = _PDF_RENDER_LOCK
 _ISSUED_REF_IDS: set[str] = set()
 _REF_COUNTER = 0
+
+
+def _ensure_weasyprint_dlls() -> None:
+    """Register GTK3/Pango/Cairo DLL directories on Windows when running outside Linux/Docker."""
+    if sys.platform != "win32":
+        return
+    candidates: List[str] = []
+    env_dirs = os.environ.get("WEASYPRINT_DLL_DIRECTORIES", "").strip()
+    if env_dirs:
+        candidates.extend([d.strip() for d in env_dirs.split(os.pathsep) if d.strip()])
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(os.path.join(local_app, "weasyprint-v70", "onedir", "weasyprint", "_internal"))
+    candidates.append(r"C:\Program Files\GTK3-Runtime Win64\bin")
+
+    seen: set[str] = set()
+    valid_dirs: List[str] = []
+    for d in candidates:
+        if d and d not in seen and os.path.isdir(d):
+            seen.add(d)
+            valid_dirs.append(d)
+            if hasattr(os, "add_dll_directory"):
+                try:
+                    os.add_dll_directory(d)
+                except Exception:
+                    pass
+    if valid_dirs and not env_dirs:
+        os.environ["WEASYPRINT_DLL_DIRECTORIES"] = os.pathsep.join(valid_dirs)
 
 
 class EffusionConsistencyError(ValueError):
@@ -712,7 +742,7 @@ def evaluate_clinical_safety_rules(
             (hyper_pct, "Hiperinflasi Paru-paru", "Pulmonary Hyperinflation"),
         ])
         _max_ntb_v26, _top_ntb_ms, _top_ntb_en = max(_non_tb_named_v26, key=lambda x: x[0])
-        if _max_ntb_v26 >= 40.0:
+        if _max_ntb_v26 >= 40.0 and "JS-2" not in triggered_rules:
             _add_banner(
                 "JS-3",
                 "SAFETY_REVIEW",
@@ -732,8 +762,8 @@ def evaluate_clinical_safety_rules(
         )
 
     # JS-4: CTR tidak dapat diukur atau luar julat normal pada imej yang lulus QC
-    # Langkau JS-4 secara terkawal apabila enjin RAD-DINO v2.6.1 (`ctr_reason=not_applicable_raddino`) tiada segmen CTR
-    skip_ctr_raddino = str(sv2.get("ctr_reason") or "").strip().lower() == "not_applicable_raddino"
+    # Langkau JS-4 secara terkawal apabila not_applicable_raddino atau partial_view (sudah ditangani oleh amaran Partial View QA)
+    skip_ctr_raddino = str(sv2.get("ctr_reason") or "").strip().lower() in ("not_applicable_raddino", "partial_view")
     if (not skip_ctr_raddino) and (not has_qa_suboptimal) and (not ctr_valid_flag or ctr_num is None or ctr_num > ctr_limit or ctr_num < 0.25):
         ctr_note_ms = "tidak dapat diukur" if (ctr_num is None or not ctr_valid_flag) else f"luar julat normal ({ctr_num:.2f})"
         ctr_note_en = "not measurable" if (ctr_num is None or not ctr_valid_flag) else f"out of reference range ({ctr_num:.2f})"
@@ -1121,10 +1151,10 @@ class _ReportHtmlStripper(HTMLParser):
 
 
 def _strip_report_lang_html(report_html: str, lang: str = "en", ref_id: str = "") -> str:
-    """Prepare bilingual SPECTRA HTML report for deterministic static PDF Story rendering."""
+    """Prepare bilingual SPECTRA HTML report for deterministic static WeasyPrint PDF rendering."""
     raw = str(report_html or "").strip()
     if not raw:
-        ref_lbl = _html.escape(ref_id or "REF-00000000")
+        ref_lbl = _html.escape(ref_id or "SPECTRA-ARCHIVE")
         return f"<html><body><h2>SPECTRA AI-TB Official Report — {ref_lbl}</h2><p>Report content unavailable.</p></body></html>"
 
     lang_code = _norm_lang(lang)
@@ -1154,6 +1184,427 @@ def _strip_inline_lang_html(fragment: str, lang: str = "en") -> str:
     except Exception:
         cleaned = raw
     return _sanitize_pdf_text_tokens(cleaned).strip()
+
+
+_SVG_WARN_ICO = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" '
+    'fill="none" stroke="#b45309" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" '
+    'style="vertical-align: -1.5px; margin-right: 3px;">'
+    '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/>'
+    '<line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>'
+)
+_SVG_EMG_ICO = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" '
+    'fill="none" stroke="#dc2626" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" '
+    'style="vertical-align: -1.5px; margin-right: 3px;">'
+    '<circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
+)
+_SVG_KKM_ICO = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 24 24" '
+    'fill="none" stroke="#005BAC" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" '
+    'style="vertical-align: -1.5px; margin-right: 4px;">'
+    '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>'
+    '<line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>'
+)
+
+
+def _clean_weasyprint_fragment(raw: str, lang_code: str) -> str:
+    stripped = _strip_inline_lang_html(raw, lang=lang_code)
+    # Remove literal ASCII fallback markers so SVG/CSS badges take over cleanly
+    for tok in ("[!] ", "[!]", "[KKM] ", "[KKM]", "[EMERGENCY] ", "[EMERGENCY]", "[ALERT] ", "[ALERT]"):
+        stripped = stripped.replace(tok, "")
+    return stripped
+
+
+def _build_weasyprint_report_html(lang_code: str, pdf_fields: Dict[str, Any]) -> str:
+    """Build hospital-grade 2-page A4 KKM/PKDKN HTML5 + CSS3 template for WeasyPrint."""
+    is_en = _norm_lang(lang_code) == "en"
+    f = pdf_fields
+    ref_raw = str(f.get("ref_id") or "").strip() or "SPECTRA-REF"
+    ref_esc = _html.escape(ref_raw)
+    doc_esc = _html.escape(str(f.get("document_id") or ""))
+    date_esc = _html.escape(str(f.get("current_date") or ""))
+    mv_esc = _html.escape(str(f.get("model_version_clean") or "SPECTRA-LHI v2.6.5"))
+    mshort_esc = _html.escape(str(f.get("model_short_tag") or "SPECTRA-LHI v2.6.5"))
+
+    p_name = _html.escape(str((f.get("patient_name_en") if is_en else f.get("patient_name_ms")) or "Not Provided"))
+    p_cat = _html.escape(str((f.get("cat_en") if is_en else f.get("cat_ms")) or "—"))
+    p_ag = _html.escape(str((f.get("age_gender_en") if is_en else f.get("age_gender_ms")) or "—"))
+    lhi_set = _html.escape(str((f.get("lhi_set_en") if is_en else f.get("lhi_set_ms")) or "—"))
+    spiro_txt = _html.escape(str((f.get("spiro_en") if is_en else f.get("spiro_ms")) or "—"))
+    rf_txt = _html.escape(str((f.get("rf_str_en") if is_en else f.get("rf_str_ms")) or "—"))
+    sym_txt = _html.escape(str((f.get("sym_str_en") if is_en else f.get("sym_str_ms")) or "—"))
+
+    headline = _html.escape(str((f.get("klas_en") if is_en else f.get("klas_ms")) or ""))
+    sub_note_txt = _html.escape(str((f.get("sub_note_en") if is_en else f.get("sub_note_ms")) or "").strip())
+    sub_note_html = f'<div class="sub-note">{sub_note_txt}</div>' if sub_note_txt else ""
+    color = str(f.get("color") or "#005BAC")
+    score_lbl = _html.escape(str((f.get("primary_score_label_en") if is_en else f.get("primary_score_label_ms")) or "TB TRIAGE PROBABILITY"))
+    score_disp = _html.escape(str(f.get("score_disp") or f.get("score_str") or "0.0%"))
+    try:
+        prog_pct = max(0.0, min(100.0, float(re.sub(r"[^0-9.]", "", score_disp) or "0")))
+    except ValueError:
+        prog_pct = 0.0
+    desc_html = _clean_weasyprint_fragment(str((f.get("desc_en") if is_en else f.get("desc_ms")) or ""), lang_code)
+
+    ctr_disp = _html.escape(str((f.get("ctr_display_en") if is_en else f.get("ctr_display_ms")) or "Not Computed"))
+    ctr_pct_str = _html.escape(str(f.get("ctr_pct_str") or "—"))
+    ctr_sub = _clean_weasyprint_fragment(str((f.get("ctr_status_en") if is_en else f.get("ctr_status_ms")) or ""), lang_code)
+    ctr_col = str(f.get("ctr_color") or "#475569")
+    ctr_bg = str(f.get("ctr_bg") or "#f8fafc")
+
+    ppv_disp = _html.escape(str(f.get("ppv_display") or "0.0%"))
+    prev_disp = _html.escape(str(f.get("prev_display") or "8.0%"))
+    bayes_prof = _html.escape(str((f.get("bayes_profile_en") if is_en else f.get("bayes_profile_ms")) or ""))
+    platt_lbl = _html.escape(
+        str(
+            (f.get("cal_sbar_lbl_en") if is_en else f.get("cal_sbar_lbl_ms"))
+            or ("CALIBRATED TB (TEMP)" if is_en else "SKOR TB DIKALIBRASI (SUHU)")
+        )
+    )
+    platt_disp = _html.escape(str(f.get("platt_display") or "0.0%"))
+
+    core_items = [
+        ("CAVITATION" if is_en else "KAVITAS", f.get("cavitation_val", "—")),
+        ("CONSOLIDATION" if is_en else "KONSOLIDASI", f.get("consolidation_val", "—")),
+        ("FIBROSIS" if is_en else "FIBROSIS", f.get("fibrosis_val", "—")),
+        ("EFFUSION" if is_en else "EFUSI PLEURA", f.get("effusion_val", "—")),
+        ("SPN / NODULES" if is_en else "NODUL SPN", f.get("nodules_val", "—")),
+    ]
+    core_cards = "".join(
+        f'<div class="tile"><div class="tile-k">{_html.escape(lbl)}</div><div class="tile-v">{_html.escape(str(val))}</div></div>'
+        for lbl, val in core_items
+    )
+
+    mp_rows = list(f.get("mp_rows") or [])
+    mp_grid_html = ""
+    if mp_rows:
+        cards = []
+        for item in mp_rows[:8]:
+            lbl = _html.escape(str((item.get("lbl_en") if is_en else item.get("lbl_ms")) or ""))
+            val = float(item.get("val") or 0.0)
+            cls_mod = "mp-high" if val >= 45.0 else ("mp-mod" if val >= 20.0 else "mp-low")
+            cards.append(f'<div class="mp-cell {cls_mod}"><span class="mp-name">{lbl}: <strong>{val:.1f}%</strong></span></div>')
+        mp_title = f"{mshort_esc} · {'8 CALIBRATED THORACIC PATHOLOGY CLASSES' if is_en else 'SARINGAN 8 KEADAAN PARU-PARU & DADA (DIKALIBRASI)'}"
+        mp_grid_html = (
+            f'<div class="mp-hdr">{mp_title}</div>'
+            f'<div class="mp-grid">{"".join(cards)}</div>'
+        )
+
+    withheld_str = _html.escape(", ".join(f.get("effective_withheld") or []))
+    pilot_scope = (
+        "<strong>Official Pilot Scope:</strong> PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory). "
+        f"<strong>Withheld:</strong> {withheld_str} (Absence of flag does NOT indicate normal)."
+        if is_en
+        else "<strong>Skop Pilot Rasmi:</strong> Triage PTB + Pneumotoraks Kecemasan (100% Semakan MO Wajib; kelas sekunder penasihat sahaja). "
+        f"<strong>Kelas Tidak Aktif:</strong> {withheld_str} (Ketiadaan bendera bukan bermakna normal)."
+    )
+
+    def _logo_img(src: str, cls: str, alt: str) -> str:
+        s = (src or "").strip()
+        if s.startswith("data:image/"):
+            return f'<img src="{_html.escape(s, quote=True)}" class="{cls}" alt="{alt}" />'
+        return ""
+
+    logos_html = "".join(x for x in (
+        _logo_img(str(f.get("logo_kkm_src") or ""), "logo-kkm", "KKM"),
+        _logo_img(str(f.get("logo_pkdkn_src") or ""), "logo-pkdkn", "PKDKN"),
+        _logo_img(str(f.get("logo_spectra_src") or ""), "logo-spectra", "SPECTRA"),
+    ) if x)
+
+    cxr_src = str(f.get("clean_b64") or "").strip()
+    if cxr_src.startswith("data:image/"):
+        cxr_box_html = f'<div class="cxr-frame"><img src="{_html.escape(cxr_src, quote=True)}" alt="Chest Radiograph AI CAD" /></div>'
+    else:
+        cxr_box_html = '<div class="cxr-frame cxr-empty">CHEST X-RAY (CAD VIEW)</div>'
+    cad_cap = _clean_weasyprint_fragment(str((f.get("cad_cap_en") if is_en else f.get("cad_cap_ms")) or ""), lang_code)
+
+    findings_raw = _clean_weasyprint_fragment(f"<ul>{f.get('findings_li', '')}</ul>", lang_code)
+    val_status = _html.escape(str((f.get("val_en") if is_en else f.get("val_ms")) or ""))
+    imp_html = _clean_weasyprint_fragment(str((f.get("imp_en") if is_en else f.get("imp_ms")) or ""), lang_code)
+    cad_html = _clean_weasyprint_fragment(str((f.get("cad_en") if is_en else f.get("cad_ms")) or ""), lang_code)
+    nota_html = _clean_weasyprint_fragment(str((f.get("nota_en") if is_en else f.get("nota_ms")) or ""), lang_code)
+    qw_html = _clean_weasyprint_fragment(str(f.get("quality_alert_html") or ""), lang_code)
+
+    banner_items = []
+    for _b in (f.get("safety_banners") or []):
+        _rid = _html.escape(str(_b.get("rule_id") or ""))
+        if _rid.upper() == "FS-1":
+            _rid = "JS-1"
+        _is_emg = _b.get("severity") == "EMERGENCY"
+        _cls = "banner-emg" if _is_emg else "banner-warn"
+        _ico = _SVG_EMG_ICO if _is_emg else _SVG_WARN_ICO
+        _bt = _html.escape(str((_b.get("title_en") if is_en else _b.get("title_ms")) or ""))
+        _bx = _html.escape(str((_b.get("text_en") if is_en else _b.get("text_ms")) or ""))
+        banner_items.append(
+            f'<div class="safety-banner {_cls}">{_ico}<strong>[{_rid}] {_bt}:</strong> {_bx}</div>'
+        )
+    if (f.get("safety_warning_en") or f.get("safety_warning")) and not (f.get("safety_banners")):
+        _sw_txt = _html.escape(
+            re.sub(
+                r"^\s*\[(?:FS-1|JS-1)\]\s*",
+                "",
+                str((f.get("safety_warning_en") if is_en else f.get("safety_warning")) or "").strip(),
+                flags=re.IGNORECASE,
+            )
+        )
+        banner_items.append(
+            f'<div class="safety-banner banner-emg">{_SVG_WARN_ICO}<strong>[JS-1] {"Clinical Safety Alert" if is_en else "Amaran Keselamatan"}:</strong> {_sw_txt}</div>'
+        )
+    safety_html = "".join(banner_items)
+
+    lhi1 = _clean_weasyprint_fragment(str((f.get("lhi_stage1_en") if is_en else f.get("lhi_stage1_ms")) or ""), lang_code)
+    lhi2 = _clean_weasyprint_fragment(str((f.get("lhi_stage2_en") if is_en else f.get("lhi_stage2_ms")) or ""), lang_code)
+    lhi3 = _clean_weasyprint_fragment(str((f.get("lhi_stage3_en") if is_en else f.get("lhi_stage3_ms")) or ""), lang_code)
+    is_ped = bool(f.get("is_pediatric"))
+    disc_txt = _html.escape(CDSS_DISCLAIMER_EN if is_en else CDSS_DISCLAIMER_MS)
+
+    mo_opts = [
+        ("Concur with AI Triage" if is_en else "Setuju dengan Saringan AI"),
+        ("MO Clinical Amendment" if is_en else "Pindaan Klinikal MO"),
+        ("Order GeneXpert / Sputum AFB ×3" if is_en else "Ujian GeneXpert / Kahak AFB ×3"),
+        ("Refer Physician / Respiratory Specialist" if is_en else "Rujuk Pakar Perubatan / Respiratori"),
+        (("Refer Pediatric Specialist" if is_ped else "Order Tier 1 Spirometry / LDCT") if is_en else ("Rujuk Pakar Pediatrik" if is_ped else "Ujian Spirometri / Imbasan LDCT")),
+        ("No Active TB Evidence — Follow-up" if is_en else "Tiada Tanda TB Aktif — Pantau Gejala"),
+    ]
+    mo_grid = '<div class="mo-checks-grid">' + "".join(
+        f'<div class="mo-check-item"><span class="mo-cb"></span><span class="mo-label">{_html.escape(opt)}</span></div>'
+        for opt in mo_opts
+    ) + "</div>"
+
+    lhi_profile_html = ""
+    if f.get("has_custom_lhi_profile"):
+        lhi_profile_html = f"""
+        <div class="lhi-bar">
+          <div><span class="meta-k">{"LHI SETTING" if is_en else "LOKASI LHI"}</span><span class="meta-v">{lhi_set}</span></div>
+          <div><span class="meta-k">{"SPIROMETRY" if is_en else "SPIROMETRI"}</span><span class="meta-v">{spiro_txt}</span></div>
+          <div><span class="meta-k">{"RISK FACTORS" if is_en else "FAKTOR RISIKO"}</span><span class="meta-v">{rf_txt}</span></div>
+          <div><span class="meta-k">{"SYMPTOMS" if is_en else "GEJALA"}</span><span class="meta-v">{sym_txt}</span></div>
+        </div>"""
+
+    return f"""<!DOCTYPE html>
+<html lang="{lang_code}">
+<head>
+  <meta charset="UTF-8" />
+  <title>SPECTRA-LHI Clinical CXR Report - {ref_esc}</title>
+  <style>
+    @page {{ size: A4 portrait; margin: 7mm 9mm; }}
+    * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+    body {{ font-family: 'DejaVu Sans', 'Liberation Sans', Arial, sans-serif; color: #1e293b; font-size: 7.7pt; line-height: 1.28; background: #ffffff; }}
+    .pdf-page {{ width: 100%; }}
+    .pdf-page-1 {{ page-break-after: always; break-after: page; }}
+    .pdf-page-2 {{ page-break-inside: avoid; break-inside: avoid; }}
+    .hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #003B73; padding-bottom: 5px; margin-bottom: 5px; }}
+    .logos {{ display: flex; align-items: center; gap: 6px; }}
+    .logo-kkm, .logo-spectra {{ height: 31px; width: auto; }}
+    .logo-pkdkn {{ height: 29px; width: auto; }}
+    .hdr-right {{ text-align: right; }}
+    .hdr-min {{ font-size: 6.7pt; font-weight: 700; color: #475569; letter-spacing: 0.4px; }}
+    .hdr-title {{ font-size: 12pt; font-weight: 700; color: #003B73; line-height: 1.18; margin: 1px 0; }}
+    .hdr-sub {{ font-size: 7.2pt; font-weight: 700; color: #0f766e; }}
+    .motto {{ background: #eff6ff; border-left: 3px solid #005BAC; padding: 3px 7px; font-size: 6.7pt; font-weight: 700; color: #003B73; margin-bottom: 5px; border-radius: 0 3px 3px 0; }}
+    .meta-grid {{ display: grid; grid-template-columns: 1.35fr 1.1fr 0.85fr 1fr 0.9fr; border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 4px; margin-bottom: 5px; }}
+    .meta-grid > div {{ padding: 4px 6px; border-right: 1px solid #e2e8f0; }}
+    .meta-grid > div:last-child {{ border-right: none; }}
+    .meta-k {{ display: block; font-size: 5.9pt; font-weight: 700; color: #64748b; text-transform: uppercase; letter-spacing: 0.2px; }}
+    .meta-v {{ display: block; font-size: 7.3pt; font-weight: 700; color: #0f172a; margin-top: 1px; word-break: break-word; }}
+    .ref-v {{ color: #005BAC; }}
+    .lhi-bar {{ display: grid; grid-template-columns: repeat(4, 1fr); border: 1px solid #cbd5e1; background: #f8fafc; border-radius: 4px; margin-bottom: 5px; }}
+    .lhi-bar > div {{ padding: 3px 6px; border-right: 1px solid #e2e8f0; }}
+    .lhi-bar > div:last-child {{ border-right: none; }}
+    .hero-row {{ display: flex; gap: 9px; align-items: flex-start; }}
+    .col-img {{ width: 35%; flex-shrink: 0; }}
+    .cxr-frame {{ width: 100%; height: 215px; background: #0d1b2a; border: 1px solid #cbd5e1; border-radius: 5px; overflow: hidden; display: flex; align-items: center; justify-content: center; }}
+    .cxr-frame img {{ max-width: 100%; max-height: 100%; object-fit: contain; display: block; }}
+    .cxr-empty {{ background: #f1f5f9; color: #64748b; font-size: 7.5pt; font-weight: 700; }}
+    .cad-cap {{ font-size: 6.5pt; color: #475569; margin-top: 4px; line-height: 1.25; }}
+    .col-data {{ width: 65%; }}
+    .triage-card {{ display: flex; justify-content: space-between; align-items: center; background: #f8fafc; border: 1.5px solid {color}; border-radius: 5px; padding: 6px 8px; }}
+    .triage-left {{ width: 73%; padding-right: 6px; }}
+    .triage-right {{ width: 27%; text-align: right; border-left: 1px solid #cbd5e1; padding-left: 6px; }}
+    .sub-lbl {{ font-size: 6.1pt; font-weight: 700; color: #475569; letter-spacing: 0.3px; text-transform: uppercase; }}
+    .headline-val {{ font-size: 9.4pt; font-weight: 700; color: {color}; line-height: 1.2; margin-top: 1px; }}
+    .score-val {{ font-size: 14.5pt; font-weight: 700; color: {color}; line-height: 1.1; }}
+    .sub-note {{ margin-top: 3px; padding: 2px 6px; background: #fef3c7; border-left: 3px solid #d97706; color: #92400e; font-size: 6.8pt; font-weight: 700; border-radius: 2px; }}
+    .prog-track {{ width: 100%; height: 6px; background: #e2e8f0; border-radius: 4px; overflow: hidden; margin: 4px 0; }}
+    .prog-fill {{ width: {prog_pct:.1f}%; height: 100%; background: {color}; }}
+    .desc-box {{ background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 4px; padding: 4px 6px; font-size: 7.2pt; color: #334155; }}
+    .bio-grid {{ display: grid; grid-template-columns: 1.05fr 1fr 1fr; gap: 5px; margin-top: 4px; }}
+    .bio-card {{ border: 1px solid #cbd5e1; border-radius: 4px; padding: 4px 6px; background: #f8fafc; }}
+    .bio-k {{ font-size: 5.8pt; font-weight: 700; color: #475569; text-transform: uppercase; }}
+    .bio-v {{ font-size: 7.8pt; font-weight: 700; color: #0f172a; margin: 1px 0; }}
+    .bio-s {{ font-size: 5.9pt; color: #64748b; line-height: 1.2; }}
+    .tiles-5 {{ display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px; margin-top: 4px; }}
+    .tile {{ background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 4px; padding: 3px 3px; text-align: center; }}
+    .tile-k {{ font-size: 5.6pt; font-weight: 700; color: #475569; }}
+    .tile-v {{ font-size: 7.8pt; font-weight: 700; color: #0f172a; margin-top: 1px; }}
+    .mp-hdr {{ font-size: 6.5pt; font-weight: 700; color: #005BAC; margin: 4px 0 2px 0; }}
+    .mp-grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 3px 6px; }}
+    .mp-cell {{ border: 1px solid #cbd5e1; border-radius: 3px; padding: 2px 6px; font-size: 6.5pt; }}
+    .mp-name {{ white-space: nowrap; }}
+    .mp-low {{ background: #f8fafc; border-color: #cbd5e1; color: #334155; }}
+    .mp-mod {{ background: #fffbeb; border-color: #fcd34d; color: #92400e; }}
+    .mp-high {{ background: #fef2f2; border-color: #fca5a5; color: #991b1b; }}
+    .scope-box {{ margin-top: 4px; padding: 4px 6px; background: #eff6ff; border: 1px solid #bfdbfe; border-radius: 4px; font-size: 6.4pt; color: #1e3a8a; line-height: 1.24; }}
+    .qa-section {{ margin-top: 6px; border-top: 1.5px solid #005BAC; padding-top: 4px; }}
+    .sec-hdr {{ font-size: 7.6pt; font-weight: 700; color: #003B73; border-bottom: 1px solid #cbd5e1; padding-bottom: 2px; margin-bottom: 3px; text-transform: uppercase; }}
+    .safety-banner {{ margin-top: 3px; padding: 4px 6px; border-radius: 4px; font-size: 6.8pt; line-height: 1.24; }}
+    .banner-emg {{ background: #fef2f2; border: 1px solid #ef4444; border-left: 3.5px solid #dc2626; color: #991b1b; }}
+    .banner-warn {{ background: #fffbeb; border: 1px solid #f59e0b; border-left: 3.5px solid #d97706; color: #92400e; }}
+    .p2-hdr {{ display: flex; justify-content: space-between; align-items: center; border-bottom: 2px solid #003B73; background: #f8fafc; padding: 4px 7px; margin-bottom: 6px; font-size: 7.1pt; border-radius: 3px; }}
+    .p2-cols {{ display: flex; gap: 10px; align-items: flex-start; }}
+    .p2-left {{ width: 52%; }}
+    .p2-right {{ width: 48%; }}
+    .findings-list ul {{ margin: 2px 0 0 13px; }}
+    .findings-list li {{ font-size: 7.1pt; margin-bottom: 2.5px; color: #1e293b; line-height: 1.24; }}
+    .rec-card {{ background: #f0f7ff; border: 1px solid #bfdbfe; border-radius: 4px; padding: 5px 7px; font-size: 7.1pt; color: #1e3a8a; line-height: 1.26; }}
+    .rec-card p {{ margin-bottom: 3px; }}
+    .rec-card p:last-child {{ margin-bottom: 0; }}
+    .gov-note {{ font-size: 7pt; font-style: italic; color: #475569; line-height: 1.25; }}
+    .lhi-card {{ margin-top: 6px; border: 1px solid #0d9488; background: #f0fdfa; border-radius: 4px; padding: 5px 7px; }}
+    .lhi-hdr {{ font-size: 7.3pt; font-weight: 700; color: #0f766e; margin-bottom: 4px; }}
+    .lhi-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; }}
+    .lhi-col {{ background: #ffffff; border: 1px solid #99f6e4; border-radius: 3px; padding: 4px 5px; font-size: 6.7pt; line-height: 1.22; color: #1e293b; }}
+    .lhi-col-t {{ font-weight: 700; color: #0f766e; margin-bottom: 2px; font-size: 6.8pt; }}
+    .mo-box {{ margin-top: 6px; border: 1.5px solid #94a3b8; border-radius: 5px; padding: 6px 8px; background: #ffffff; }}
+    .mo-hdr {{ font-size: 7.5pt; font-weight: 700; color: #0f172a; border-bottom: 1px solid #cbd5e1; padding-bottom: 2px; margin-bottom: 5px; }}
+    .mo-body {{ display: flex; gap: 10px; align-items: stretch; }}
+    .mo-left {{ width: 63%; }}
+    .mo-right {{ width: 37%; border: 1px dashed #94a3b8; background: #f8fafc; border-radius: 4px; padding: 5px 7px; display: flex; flex-direction: column; justify-content: space-between; min-height: 68px; }}
+    .mo-checks-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 5px 14px; margin-bottom: 5px; }}
+    .mo-check-item {{ display: flex; align-items: center; gap: 6px; font-size: 7.1pt; line-height: 1.22; color: #0f172a; }}
+    .mo-cb {{ width: 9px; height: 9px; min-width: 9px; min-height: 9px; border: 1.2px solid #334155; border-radius: 1.5px; background: #ffffff; display: inline-block; flex-shrink: 0; }}
+    .mo-notes-lbl {{ font-size: 6.6pt; font-weight: 700; color: #64748b; margin-top: 3px; }}
+    .mo-line {{ border-bottom: 1px dotted #94a3b8; height: 11px; }}
+    .ftr-meta {{ display: flex; justify-content: space-between; align-items: center; margin-top: 6px; border-top: 1.5px solid #cbd5e1; padding-top: 4px; font-size: 6.7pt; color: #475569; }}
+    .ftr-disc {{ margin-top: 3px; font-size: 6.5pt; color: #64748b; text-align: center; line-height: 1.28; }}
+  </style>
+</head>
+<body>
+  <section class="pdf-page pdf-page-1">
+    <div class="hdr">
+      <div class="logos">{logos_html}</div>
+      <div class="hdr-right">
+        <div class="hdr-min">{"MINISTRY OF HEALTH MALAYSIA · WHA78.5" if is_en else "KEMENTERIAN KESIHATAN MALAYSIA · WHA78.5"}</div>
+        <div class="hdr-title">{"CHEST RADIOGRAPH (CXR) AI TRIAGE REPORT" if is_en else "LAPORAN SARINGAN X-RAY DADA (CXR) AI"}</div>
+        <div class="hdr-sub">{"LUNG HEALTH INITIATIVE & TB SCREENING (2025–2030) · UNIT TIBI/KUSTA PKD KUALA NERUS" if is_en else "SARINGAN KESIHATAN PARU-PARU & TB (LHI 2025–2030) · UNIT TIBI/KUSTA PKD KUALA NERUS"}</div>
+      </div>
+    </div>
+    <div class="motto">"{MOTTO_PKDKN}" &nbsp;|&nbsp; MOH/K/EPI/88.26(BP)-e &nbsp;|&nbsp; {mv_esc}</div>
+    <div class="meta-grid">
+      <div><span class="meta-k">{"PATIENT NAME" if is_en else "NAMA PESAKIT"}</span><span class="meta-v">{p_name}</span></div>
+      <div><span class="meta-k">{"INDICATION" if is_en else "KATEGORI"}</span><span class="meta-v">{p_cat}</span></div>
+      <div><span class="meta-k">{"AGE / SEX" if is_en else "UMUR / JANTINA"}</span><span class="meta-v">{p_ag}</span></div>
+      <div><span class="meta-k">{"DATE / TIME" if is_en else "TARIKH / MASA"}</span><span class="meta-v">{date_esc}</span></div>
+      <div><span class="meta-k">{"REF. NO." if is_en else "NO. RUJUKAN"}</span><span class="meta-v ref-v">{ref_esc}</span></div>
+    </div>
+    {lhi_profile_html}
+    <div class="hero-row">
+      <div class="col-img">
+        {cxr_box_html}
+        <div class="cad-cap">{cad_cap}</div>
+      </div>
+      <div class="col-data">
+        <div class="triage-card">
+          <div class="triage-left">
+            <div class="sub-lbl">{"AI TRIAGE CATEGORY" if is_en else "KLASIFIKASI SARINGAN AI"}</div>
+            <div class="headline-val">{headline}</div>
+            {sub_note_html}
+          </div>
+          <div class="triage-right">
+            <div class="sub-lbl">{score_lbl}</div>
+            <div class="score-val">{score_disp}</div>
+          </div>
+        </div>
+        <div class="prog-track"><div class="prog-fill"></div></div>
+        <div class="desc-box">{desc_html}</div>
+        <div class="bio-grid">
+          <div class="bio-card" style="background:{ctr_bg}; border-color:{ctr_col}55;">
+            <div class="bio-k">{"CTR BIOMETRY" if is_en else "NISBAH JANTUNG (CTR)"}</div>
+            <div class="bio-v" style="color:{ctr_col};">{ctr_disp} <span style="font-size:6.5pt;">({ctr_pct_str})</span></div>
+            <div class="bio-s">{ctr_sub}</div>
+          </div>
+          <div class="bio-card">
+            <div class="bio-k">{"BAYES POST-TEST PPV" if is_en else "ANGGARAN PPV TB"}</div>
+            <div class="bio-v" style="color:#005BAC;">{ppv_disp}</div>
+            <div class="bio-s">{"Prior" if is_en else "Prevalens"} {prev_disp} | {bayes_prof}</div>
+          </div>
+          <div class="bio-card">
+            <div class="bio-k">{platt_lbl}</div>
+            <div class="bio-v">{platt_disp}</div>
+            <div class="bio-s">{mshort_esc}</div>
+          </div>
+        </div>
+        <div class="tiles-5">{core_cards}</div>
+        {mp_grid_html}
+        <div class="scope-box">
+          {pilot_scope}<br />
+          {_SVG_WARN_ICO}<strong>{"CDSS DISCLAIMER" if is_en else "PENAFIAN CDSS"}:</strong> {disc_txt}
+        </div>
+      </div>
+    </div>
+    <div class="qa-section">
+      <div class="sec-hdr">{"CLINICAL IMPRESSION & IMAGE QA" if is_en else "RUMUSAN KLINIKAL & KUALITI IMEJ"}</div>
+      <div style="font-size:7.2pt; line-height:1.26;"><strong>{"CXR Image Quality" if is_en else "Status Kualiti CXR"}:</strong> <em>{val_status}</em>. {imp_html}</div>
+      {qw_html}
+      {safety_html}
+    </div>
+  </section>
+
+  <section class="pdf-page pdf-page-2">
+    <div class="p2-hdr">
+      <div style="font-weight:700; color:#003B73;">SPECTRA AI-TB · {mshort_esc} · {"CONTINUATION PAGE 2/2" if is_en else "SAMBUNGAN HALAMAN 2/2"}</div>
+      <div><strong>{p_name}</strong> &nbsp;|&nbsp; <strong style="color:#005BAC;">{ref_esc}</strong> &nbsp;|&nbsp; {date_esc}</div>
+    </div>
+    <div class="p2-cols">
+      <div class="p2-left">
+        <div class="sec-hdr">{"RADIOLOGICAL FINDINGS (CXR)" if is_en else "PENEMUAN RADIOLOGI (X-RAY DADA)"}</div>
+        <div class="findings-list">{findings_raw}</div>
+      </div>
+      <div class="p2-right">
+        <div class="sec-hdr">{"CLINICAL MANAGEMENT RECOMMENDATION" if is_en else "CADANGAN TINDAKAN KLINIKAL"}</div>
+        <div class="rec-card">{cad_html}</div>
+        <div class="sec-hdr" style="margin-top:6px;">{"CLINICAL GOVERNANCE NOTE" if is_en else "NOTA RUJUKAN KLINIKAL"}</div>
+        <div class="gov-note">{nota_html}</div>
+      </div>
+    </div>
+    <div class="lhi-card">
+      <div class="lhi-hdr">{"INTEGRATED 3-TIER LHI CARE PATHWAY (MALAYSIA 2025–2030 · WHA78.5)" if is_en else "LALUAN INTEGRASI & SARINGAN 3 PERINGKAT (LHI MALAYSIA 2025–2030 · WHA78.5)"}</div>
+      <div class="lhi-grid">
+        <div class="lhi-col"><div class="lhi-col-t">{"TIER 1: SCREENING & PREVENTION" if is_en else "FASA 1: SARINGAN & PENCEGAHAN"}</div>{lhi1}</div>
+        <div class="lhi-col"><div class="lhi-col-t">{"TIER 2–3: MOLECULAR TRIAGE" if is_en else "FASA 2: UJIAN PENGESAHAN"}</div>{lhi2}</div>
+        <div class="lhi-col"><div class="lhi-col-t">{"MANAGEMENT & ESCALATION" if is_en else "FASA 3: RAWATAN & RUJUKAN"}</div>{lhi3}</div>
+      </div>
+    </div>
+    <div class="mo-box">
+      <div class="mo-hdr">{"MEDICAL OFFICER (MO) CLINICAL VERIFICATION & SIGN-OFF" if is_en else "PENGESAHAN & TINDAKAN KLINIKAL PEGAWAI PERUBATAN (MO SIGN-OFF)"}</div>
+      <div class="mo-body">
+        <div class="mo-left">
+          {mo_grid}
+          <div class="mo-notes-lbl">{"MEDICAL OFFICER CLINICAL NOTES:" if is_en else "CATATAN KLINIKAL PEGAWAI PERUBATAN:"}</div>
+          <div class="mo-line"></div>
+          <div class="mo-line"></div>
+        </div>
+        <div class="mo-right">
+          <div style="font-size:6.5pt; font-weight:700; color:#475569;">{"SIGNATURE, NAME, MMC REG. NO. & OFFICIAL STAMP:" if is_en else "TANDATANGAN, NAMA, NO. MMC & COP RASMI KKM:"}</div>
+          <div style="border-top:1px solid #cbd5e1; padding-top:3px; font-size:6.5pt; color:#64748b;">
+            {"Date & Time Reviewed: ______________________" if is_en else "Tarikh & Masa Semakan: ______________________"}
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="ftr-meta">
+      <div>{"Generated by" if is_en else "Dijana oleh"} <strong>SPECTRA AI-TB</strong> · {mv_esc}<br />{"Document ID" if is_en else "ID Dokumen"}: {doc_esc} &nbsp;|&nbsp; {"Ref No." if is_en else "No. Rujukan"}: <strong>{ref_esc}</strong></div>
+      <div style="font-weight:700; color:#005BAC; letter-spacing:0.6px;">DIGITALLY VERIFIED · PKDKN</div>
+    </div>
+    <div class="ftr-disc">
+      {_SVG_WARN_ICO}<strong>{disc_txt}</strong><br />
+      {_SVG_KKM_ICO}{"TB & LEPROSY CONTROL UNIT, KUALA NERUS DISTRICT HEALTH OFFICE · MINISTRY OF HEALTH MALAYSIA" if is_en else "UNIT TIBI & KUSTA, PEJABAT KESIHATAN DAERAH KUALA NERUS · KEMENTERIAN KESIHATAN MALAYSIA"}<br />
+      <span style="color:#005BAC; font-style:italic;">"{MOTTO_PKDKN}"</span>
+    </div>
+  </section>
+</body>
+</html>"""
 
 
 def _build_pdf_pages_html(lang_code: str, pdf_fields: Dict[str, Any]) -> Tuple[str, str]:
@@ -1554,51 +2005,35 @@ def render_official_report_pdf_bytes(
     ref_id: str = "",
     lang: str = "en",
 ) -> bytes:
-    """Render official SPECTRA-LHI clinical report directly into A4 PDF bytes (`%PDF-`)."""
+    """Render official SPECTRA-LHI clinical report directly into A4 PDF bytes (`%PDF-`) via WeasyPrint."""
     lang_code = _norm_lang(lang)
+    wp_html = ""
     pages_html: Optional[Tuple[str, str]] = None
     if ref_id and str(ref_id).strip():
         rec = REPORT_STORE.get(ref_id)
         if isinstance(rec, dict) and isinstance(rec.get("pdf_fields"), dict):
-            pages_html = _build_pdf_pages_html(lang_code, rec["pdf_fields"])
-    fallback_story_html = "" if pages_html else _strip_report_lang_html(report_html, lang=lang_code, ref_id=ref_id)
+            wp_html = _build_weasyprint_report_html(lang_code, rec["pdf_fields"])
+    if not wp_html:
+        stripped = _strip_report_lang_html(report_html, lang=lang_code, ref_id=ref_id)
+        wp_html = stripped.replace(
+            "</head>",
+            "<style>@page { size: A4 portrait; margin: 7mm 9mm; } .no-print { display: none !important; }</style></head>",
+            1,
+        ) if "</head>" in stripped else stripped
 
     try:
-        import pymupdf  # type: ignore
+        _ensure_weasyprint_dlls()
+        import weasyprint  # type: ignore
 
-        with _PYMUPDF_LOCK:
-            bio = io.BytesIO()
-            rect = pymupdf.paper_rect("a4")
-            where = rect + (22, 18, -22, -18)
-            writer = pymupdf.DocumentWriter(bio)
-            if pages_html is not None:
-                for p_html in pages_html:
-                    story = pymupdf.Story(html=p_html)
-                    dev = writer.begin_page(rect)
-                    more, _ = story.place(where)
-                    story.draw(dev)
-                    writer.end_page()
-                    if more:
-                        logger.warning("Official PDF page overflow truncated gracefully (more=%s)", more)
-            else:
-                story = pymupdf.Story(html=fallback_story_html)
-                more = True
-                page_count = 0
-                while more and page_count < 8:
-                    dev = writer.begin_page(rect)
-                    more, _ = story.place(where)
-                    story.draw(dev)
-                    writer.end_page()
-                    page_count += 1
-            writer.close()
-            pdf_bytes = bio.getvalue()
-        if pdf_bytes.startswith(b"%PDF-"):
-            return pdf_bytes
+        with _PDF_RENDER_LOCK:
+            pdf_bytes = weasyprint.HTML(string=wp_html).write_pdf()
+        if isinstance(pdf_bytes, (bytes, bytearray)) and bytes(pdf_bytes).startswith(b"%PDF-"):
+            return bytes(pdf_bytes)
     except Exception as pdf_err:
-        logger.warning("PyMuPDF Story rendering fallback triggered: %s", pdf_err)
+        logger.warning("WeasyPrint rendering fallback triggered: %s", pdf_err)
 
-    # Pure-Python %PDF-1.4 fallback if PyMuPDF is unavailable (strip <head>/<style> cleanly!)
-    raw_fallback_html = ("\n".join(pages_html) if pages_html else fallback_story_html)
+    # Pure-Python %PDF-1.4 emergency fallback only if WeasyPrint is unavailable
+    raw_fallback_html = wp_html or ("\n".join(pages_html) if pages_html else "")
     clean_fallback_parser = _ReportHtmlStripper(
         drop_cls="i18n-ms" if lang_code == "en" else "i18n-en",
         drop_styles=True,
@@ -2092,7 +2527,9 @@ def generate_tb_report(
     )
 
     _is_v2_6_rep = _is_v2_6_context(_sv2, model_version=model_version)
-    _is_raddino_ctr_na = str(_sv2.get("ctr_reason") or "").strip().lower() == "not_applicable_raddino"
+    _ctr_reason_low = str(_sv2.get("ctr_reason") or "").strip().lower()
+    _is_raddino_ctr_na = _ctr_reason_low == "not_applicable_raddino"
+    _is_partial_ctr = _ctr_reason_low == "partial_view"
     _active_tb_thr_rep = float(_sv2.get("tb_threshold_pct") if _sv2.get("tb_threshold_pct") is not None else _LOCKED_TB_THRESHOLD_V2_6)
     _tb_flag_rep = bool(_sv2.get("tb_flag")) or (_is_v2_6_rep and _tb_cal_pct >= _active_tb_thr_rep)
     _wo_detected_rep = bool(_sv2.get("unilateral_whiteout_detected"))
@@ -2131,6 +2568,16 @@ def generate_tb_report(
                 ctr_status_en = "Normal (<= 0.50)"
             ctr_color = "#15803d"
             ctr_bg = "#f0fdf4"
+    elif _is_partial_ctr:
+        ctr_display_ms = "Tidak Dapat Diukur"
+        ctr_display_en = "Not Measurable"
+        ctr_pct_str = "Separa" if lang_code != "en" else "Partial"
+        ctr_status_ms = "Pandangan Separa / Tidak Piawai"
+        ctr_status_en = "Partial / Non-Standard View"
+        ctr_inline_ms = "Tidak Dapat Diukur (Pandangan Separa / Tidak Piawai)"
+        ctr_inline_en = "Not Measurable (Partial / Non-Standard View)"
+        ctr_color = "#b45309"
+        ctr_bg = "#fffbeb"
     elif _is_raddino_ctr_na:
         ctr_display_ms = "Tidak Dikira"
         ctr_display_en = "Not Computed"
@@ -2145,8 +2592,8 @@ def generate_tb_report(
         ctr_display_ms = "Tidak Dapat Diukur"
         ctr_display_en = "Not Measurable"
         ctr_pct_str = "—"
-        ctr_status_ms = "Sempadan Jantung Terlindung — Rujuk MO"
-        ctr_status_en = "Cardiac Border Obscured — MO Review"
+        ctr_status_ms = "Siluet Jantung Kabur — Semakan MO"
+        ctr_status_en = "Cardiac Silhouette Obscured — MO Review"
         ctr_inline_ms = f"{ctr_display_ms} ({ctr_status_ms})"
         ctr_inline_en = f"{ctr_display_en} ({ctr_status_en})"
         ctr_color = "#475569"
@@ -2165,7 +2612,9 @@ def generate_tb_report(
     model_version_esc = _html.escape(model_version_clean)
     _mv_low = model_version_clean.lower()
     _app_v_low = str(_sv2.get("app_version") or "").lower()
-    if "v2.6.4" in _mv_low or "v2_6_4" in _mv_low or "v2.6.4" in _app_v_low:
+    if "v2.6.5" in _mv_low or "v2_6_5" in _mv_low or "v2.6.5" in _app_v_low:
+        model_short_tag = "SPECTRA-LHI v2.6.5"
+    elif "v2.6.4" in _mv_low or "v2_6_4" in _mv_low or "v2.6.4" in _app_v_low:
         model_short_tag = "SPECTRA-LHI v2.6.4"
     elif "v2.6.3" in _mv_low or "v2_6_3" in _mv_low or "v2.6.3" in _app_v_low:
         model_short_tag = "SPECTRA-LHI v2.6.3"
@@ -2211,6 +2660,16 @@ def generate_tb_report(
             en_txt = (
                 f"<strong>Cardiothoracic Biometrics (Automated CTR):</strong> Cardiothoracic Ratio is within normal age-adjusted range at "
                 f"<strong>CTR = {ctr_display_en} ({ctr_pct_str}, <span class=\"math-op\">&le;</span> {ctr_limit:.2f})</strong>.{ped_note_en}{ap_note_en}"
+            )
+            return f"                    <li>{_bi(ms_txt, en_txt)}</li>"
+        if _is_partial_ctr:
+            ms_txt = (
+                "<strong>Saiz Jantung (Nisbah CTR):</strong> <strong>Tidak Dapat Diukur (Pandangan Separa / Tidak Piawai)</strong> "
+                "&mdash; hanya sebahagian medan toraks dikesan; pengukuran CTR ditangguhkan bagi mengelakkan ralat."
+            )
+            en_txt = (
+                "<strong>Cardiothoracic Assessment (CTR):</strong> <strong>Not Measurable (Partial / Non-Standard View)</strong> "
+                "&mdash; incomplete thoracic coverage detected; automated CTR biometry is withheld."
             )
             return f"                    <li>{_bi(ms_txt, en_txt)}</li>"
         if _is_raddino_ctr_na:
@@ -3338,7 +3797,16 @@ def generate_tb_report(
             if not clean_orig.startswith("data:"):
                 clean_orig = f"data:image/png;base64,{clean_orig}"
 
-        if (_is_v2_6_rep and (_v26_tier <= 4 or _v26_nontb_dom or _v26_subtier == "safety_net")) or score > 30 or non_tb_safety_net or has_safety_warning:
+        _has_active_zones = any(
+            isinstance(z, dict)
+            and "bersih" not in str(z.get("zone", "")).lower()
+            and "clear" not in str(z.get("zone", "")).lower()
+            for z in (detected_zones or [])
+        )
+        if _is_v2_6_rep and _v26_tier == 5 and _v26_subtier == "low_risk" and (not _has_active_zones) and (not has_safety_warning):
+            cad_cap_ms = "Paparan Saringan AI: Kedua-dua belah paru-paru tiada lesi aktif fokal dalam skop saringan AI."
+            cad_cap_en = "AI CAD View: Both lung fields show no focal active lesion within AI screening scope."
+        elif (_is_v2_6_rep and (_v26_tier <= 4 or _v26_nontb_dom or _v26_subtier == "safety_net")) or score > 30 or non_tb_safety_net or has_safety_warning:
             cad_cap_ms = "Saringan AI (CAD): Kawasan berwarna (peta haba) &amp; kotak penanda menunjukkan bahagian paru-paru yang mencurigakan."
             cad_cap_en = "AI CAD Overlay: Spatial saliency heatmap &amp; ROI brackets highlight areas of suspected parenchymal or pleural abnormality."
         elif cardiomegaly_flag:
