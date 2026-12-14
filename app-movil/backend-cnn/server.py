@@ -93,7 +93,14 @@ _TFLITE_LOCK = threading.Lock()
 #  Konfigurasi Enjin CXR Utama (`CXR_ENGINE_VERSION=v2.6.1` lalai)
 # =========================
 CXR_ENGINE_VERSION = os.getenv("CXR_ENGINE_VERSION", "v2.6.1").strip().lower()
-_IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {"v2.6.2", "v2_6_2", "v2.6.1", "v2_6_1", "v2.6", "v2_6", "raddino", "v26"}
+_IS_V2_6_REQUESTED = CXR_ENGINE_VERSION in {
+    "v2.6.4", "v2_6_4",
+    "v2.6.3", "v2_6_3",
+    "v2.6.2", "v2_6_2",
+    "v2.6.1", "v2_6_1",
+    "v2.6", "v2_6",
+    "raddino", "v26",
+}
 
 interpreter = None
 MODEL_AVAILABLE = False
@@ -1670,9 +1677,18 @@ def analyze_image():
             (float(v) for v in ((v2_res or {}).get("supported_classes_pct") or {}).values() if v is not None),
             default=0.0,
         )
+        _js1_srv_suppressed = bool(
+            has_emergency_banner
+            or ("BS-1" in triggered_rules)
+            or ("BS-2" in triggered_rules)
+            or ("BS-2b" in triggered_rules)
+            or ("JS-5" in triggered_rules)
+            or bool((v2_res or {}).get("ptx_banner"))
+            or bool((v2_res or {}).get("unilateral_whiteout_detected"))
+        )
         if not safety_warning_ms:
             _check_tb = tb_cal_pct if _is_v26_active_warn else pct
-            if _check_tb <= 30.0 and max_sub_val >= 35.0:
+            if _check_tb <= 30.0 and max_sub_val >= 35.0 and not _js1_srv_suppressed:
                 safety_warning_ms = (
                     f"Terdapat percanggahan antara skor risiko TB ({_check_tb:.1f}%) dan petunjuk radiologi lain "
                     f"(Efusi: {eff_val:.1f}%, Konsolidasi: {con_val:.1f}%). Wajib disemak oleh Pegawai Perubatan (MO)."
@@ -1681,7 +1697,11 @@ def analyze_image():
                     f"Discrepancy between calibrated TB probability ({_check_tb:.1f}%) and elevated radiological sub-scores "
                     f"(Effusion: {eff_val:.1f}%, Consolidation: {con_val:.1f}%). Direct Medical Officer review required."
                 )
-            elif _check_tb <= 30.0 and max_cam_val >= 50.0 and ((not _is_v26_active_warn) or _max_cal_pct_warn >= 35.0):
+            elif (
+                _check_tb <= 30.0
+                and max_cam_val >= 50.0
+                and ((not _is_v26_active_warn) or (35.0 <= _max_cal_pct_warn < 50.0 and not _js1_srv_suppressed))
+            ):
                 _sal_w_ms = "Peta Perhatian Ruang RAD-DINO" if _is_v26_active_warn else "Peta haba AI (Grad-CAM)"
                 _sal_w_en = "RAD-DINO Spatial Attention" if _is_v26_active_warn else "Grad-CAM"
                 safety_warning_ms = (
@@ -1693,11 +1713,11 @@ def analyze_image():
                     f"({_check_tb:.1f}%). Manual Medical Officer review of the native radiograph is required."
                 )
             if safety_warning_ms:
-                if "FS-1" not in triggered_rules:
-                    triggered_rules.append("FS-1")
+                if "JS-1" not in triggered_rules:
+                    triggered_rules.append("JS-1")
                 safety_banners.append(
                     {
-                        "rule_id": "FS-1",
+                        "rule_id": "JS-1",
                         "severity": "SAFETY_REVIEW",
                         "title_ms": "AMARAN SEMAKAN KESELAMATAN (Semakan MO Wajib)",
                         "title_en": "CLINICAL SAFETY ALERT (MO Review Required)",
@@ -1829,6 +1849,8 @@ def analyze_image():
 
         setting_short = _short_lhi_setting(lhi_setting, lang)
         _v26_tier_srv = int(_hl_v26["priority_tier"]) if _hl_v26 is not None else None
+        _v26_subtier_srv = str(_hl_v26.get("priority_subtier") or "") if _hl_v26 is not None else ""
+        _v26_nontb_or_safety_srv = (_v26_tier_srv in (3, 4)) or (_v26_subtier_srv in ("nontb_high", "safety_net"))
         if _is_v26_active_warn and _v26_tier_srv == 1:
             if lang == "en":
                 s2_txt = "IMMEDIATE EMERGENCY TRIAGE: Bedside MO/ED assessment (ABCDE, SpO2, tracheal/mediastinal shift, pleural line review) — DEFER Spirometry strictly until pneumothorax is excluded."
@@ -1846,7 +1868,7 @@ def analyze_image():
                     s2_txt = "Paediatric Tier 3 confirmation (GeneXpert MTB/RIF, induced sputum or gastric aspirate culture in young children), family IGRA / Mantoux (TST) contact tracing, and log into the National Lung Health Registry."
                     s3_txt = "Urgent Paediatric / Paediatric Respiratory referral: initiate guideline-directed paediatric TB therapy or pneumonia management, monitor growth, and assess OTA & PFET support."
                     mol_tests = ["GeneXpert MTB/RIF", "Gastric Aspirate / Sputum AFB", "MTB Culture", "IGRA / Mantoux"]
-                elif (_is_v26_active_warn and _v26_tier_srv in (3, 4)) or pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
+                elif (_is_v26_active_warn and _v26_nontb_or_safety_srv) or pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
                     s2_txt = "Consider paediatric microbiology (GeneXpert MTB/RIF / gastric aspirate), age-appropriate IGRA / Mantoux (TST), and log into the National Lung Health Registry."
                     s3_txt = "Paediatric / MO review: correlate non-TB findings, cardiac/pleural silhouette, respiratory symptoms, and growth" + ("; DEFER Spirometry until pneumothorax is excluded." if ptx_defer_spiro else "; consider paediatric spirometry if age >= 5 years with asthma features.")
                     mol_tests = ["GeneXpert MTB/RIF", "IGRA / Mantoux (TST)"]
@@ -1865,7 +1887,7 @@ def analyze_image():
                     s2_txt = "Ujian pengesahan pediatrik (GeneXpert MTB/RIF, kultur/kahak teraruh atau aspirasi gastrik bagi kanak-kanak kecil), saringan kontak rapat IGRA / Mantoux (TST), serta pendaftaran dalam National Lung Health Registry."
                     s3_txt = "Rujukan segera Pakar Pediatrik / Respiratori Kanak-kanak: mulakan rawatan TB pediatrik atau jangkitan paru-paru mengikut CPG KKM, pantau tumbesaran, serta semak kelayakan OTA & PFET."
                     mol_tests = ["GeneXpert MTB/RIF", "Aspirasi Gastrik / Kahak AFB", "Kultur MTB", "IGRA / Mantoux"]
-                elif (_is_v26_active_warn and _v26_tier_srv in (3, 4)) or pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
+                elif (_is_v26_active_warn and _v26_nontb_or_safety_srv) or pct > 30 or non_tb_safety_net or has_safety_warning or cardio_flag:
                     s2_txt = "Pertimbangkan ujian mikrobiologi pediatrik (GeneXpert MTB/RIF / aspirasi gastrik), ujian IGRA atau Mantoux (TST) mengikut umur, serta rekod dalam National Lung Health Registry."
                     s3_txt = "Semakan Pakar Pediatrik / Pegawai Perubatan: padankan penemuan bukan-TB, saiz jantung/pleura, gejala pernafasan dan tumbesaran" + ("; TANGGUHKAN Spirometri sehingga pneumotoraks disingkirkan." if ptx_defer_spiro else "; pertimbangkan spirometri hanya bagi kanak-kanak >= 5 tahun bergejala asma.")
                     mol_tests = ["GeneXpert MTB/RIF", "IGRA / Mantoux (TST)"]
@@ -1884,7 +1906,7 @@ def analyze_image():
                 s2_txt = "Tier 3 rapid molecular testing (GeneXpert MTB/RIF, TB-LAMP, IGRA), Sputum AFB ×3" + (", deferring Spirometry while infectious/unstable" if ptx_defer_spiro else ", baseline Tier 1 Spirometry once non-infectious") + ", and case notification to the National Lung Health Registry."
                 s3_txt = "Urgent Medical Officer / Respiratory referral: confirm microbiologically and initiate guideline-directed TB therapy (DOT or VOT), consider Low-Dose CT (LDCT) if nodular lesions warrant malignancy downstaging (Stage 1–2), and assess On-Time Access (OTA) & PFET support."
                 mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "MTB Culture & Sensitivity"]
-            elif (_is_v26_active_warn and _v26_tier_srv in (3, 4)) or pct > 30 or non_tb_safety_net or has_safety_warning:
+            elif (_is_v26_active_warn and _v26_nontb_or_safety_srv) or pct > 30 or non_tb_safety_net or has_safety_warning:
                 s2_txt = "Consider Tier 3 molecular workup (GeneXpert MTB/RIF / Sputum AFB ×3 if TB/effusion suspected)" + (", DEFER Spirometry until acute chest pathology/pneumothorax is excluded" if ptx_defer_spiro else (", Tier 1 Spirometry / FeNO (COPD/Asthma workup)" if spiro_rec else "")) + ", and log into the National Lung Health Registry."
                 s3_txt = ("MO urgent bedside evaluation to exclude massive pleural effusion, lung collapse, or pneumothorax (DEFER Spirometry)." if ptx_defer_spiro else "MO clinical correlation of non-TB / parenchymal abnormalities: consider ultrasound/thoracentesis for effusion, LDCT for persistent nodule/mass/ILD, or ECG/Echo for cardiomegaly — do NOT initiate empiric anti-TB therapy without microbiological/clinical confirmation.")
                 mol_tests = (["Urgent MO Clinical Review", "Defer Spirometry"] if ptx_defer_spiro else ["GeneXpert MTB/RIF (If Symptomatic)", "Tier 2 LDCT / Ultrasound as Indicated"] + (["Spirometry (Tier 1)"] if spiro_rec else []))
@@ -1911,7 +1933,7 @@ def analyze_image():
                 s2_txt = "Ujian pengesahan pantas Tier 3 (GeneXpert MTB/RIF, TB-LAMP, IGRA), ujian kahak AFB x3" + (", tangguhkan Spirometri sehingga stabil" if ptx_defer_spiro else ", ujian fungsi paru-paru Spirometri selepas pesakit stabil/tidak berjangkit") + ", serta pendaftaran kes dalam National Lung Health Registry."
                 s3_txt = "Rujukan segera Pegawai Perubatan / Pakar Respiratori: sahkan secara klinikal/mikrobiologi dan mulakan rawatan anti-TB (DOT atau VOT), pertimbangkan imbasan Low-Dose CT (LDCT) jika terdapat nodul/ketulan, serta semak kelayakan Program OTA & PFET."
                 mol_tests = ["GeneXpert MTB/RIF", "TB-LAMP", "Sputum AFB x3", "Kultur & Kepekaan MTB"]
-            elif (_is_v26_active_warn and _v26_tier_srv in (3, 4)) or pct > 30 or non_tb_safety_net or has_safety_warning:
+            elif (_is_v26_active_warn and _v26_nontb_or_safety_srv) or pct > 30 or non_tb_safety_net or has_safety_warning:
                 s2_txt = "Pertimbangkan ujian pengesahan Tier 3 (GeneXpert MTB/RIF / Sputum AFB x3 jika disyaki TB / efusi pleura)" + (", TANGGUHKAN Spirometri sehingga pneumotoraks/keadaan akut disingkirkan" if ptx_defer_spiro else (", ujian Spirometri / FeNO (nilai COPD atau Asma)" if spiro_rec else "")) + ", dan rekod ke dalam National Lung Health Registry."
                 s3_txt = ("Semakan kecemasan Pegawai Perubatan (MO) untuk menyingkirkan efusi masif, kolaps paru-paru, atau pneumotoraks (TANGGUHKAN Spirometri)." if ptx_defer_spiro else "Semakan klinikal Pegawai Perubatan (MO) bagi perubahan bukan-TB: pertimbangkan ultrasound/thoracentesis untuk efusi, LDCT untuk nodul/massa/ILD, atau ECG/Eko untuk kardiomegali — elakkan rawatan empirik TB tanpa pengesahan.")
                 mol_tests = (["Semakan Segera MO", "Tangguhkan Spirometri"] if ptx_defer_spiro else ["GeneXpert MTB/RIF (Jika Bergejala)", "LDCT / Ultrasound Mengikut Indikasi"] + (["Spirometri (Tier 1)"] if spiro_rec else []))
@@ -1990,6 +2012,14 @@ def analyze_image():
                 "seg_coverage": v2_res["seg_coverage"],
                 "qa_portable_ap_low_insp_pct": v2_res["portable_ap_low_insp_pct"],
                 "supported_classes_pct": v2_res["supported_classes_pct"],
+                "calibrated_scores_pct": v2_res.get("calibrated_scores_pct") or v2_res["supported_classes_pct"],
+                "headline_priority_tier": int(_hl_v26["priority_tier"]) if _hl_v26 is not None else None,
+                "headline_priority_subtier": str(_hl_v26.get("priority_subtier") or "") if _hl_v26 is not None else "",
+                "headline_subnote_en": str(_hl_v26.get("sub_note_en") or "") if _hl_v26 is not None else "",
+                "headline_subnote_ms": str(_hl_v26.get("sub_note_ms") or "") if _hl_v26 is not None else "",
+                "top_class_en": str(_hl_v26.get("top_class_en") or "") if _hl_v26 is not None else "",
+                "top_class_ms": str(_hl_v26.get("top_class_ms") or "") if _hl_v26 is not None else "",
+                "top_class_pct": float(_hl_v26.get("top_class_pct") or pct) if _hl_v26 is not None else pct,
                 "raw_pathology_summary": v2_res.get("raw_pathology_summary", {}),
                 "suppressed_uncalibrated_classes": list(
                     v2_res.get("suppressed_uncalibrated_classes", v2_res.get("untrained_classes_excluded", []))
@@ -2037,7 +2067,7 @@ def analyze_image():
         _is_v26_active = bool(v2_res is not None and str(v2_res.get("model_version", "")).startswith("v2_6"))
         resp_payload = {
             "schema_version": SPECTRA_V2_ENGINE.schema_version if v2_res is not None else "spectra-v1.1-fasa0",
-            "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.3") if _is_v26_active else "v2.1.1",
+            "app_version": getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4") if _is_v26_active else "v2.1.1",
             "lang": lang,
             "model_version": model_version_used,
             "ref_id": report_ref_id,
@@ -2047,6 +2077,10 @@ def analyze_image():
             "headline_en": _hl_v26["headline_en"] if _hl_v26 is not None else diagnosis,
             "headline_ms": _hl_v26["headline_ms"] if _hl_v26 is not None else diagnosis,
             "headline_priority_tier": int(_hl_v26["priority_tier"]) if _hl_v26 is not None else None,
+            "headline_priority_subtier": str(_hl_v26.get("priority_subtier") or "") if _hl_v26 is not None else "",
+            "headline_subnote_en": str(_hl_v26.get("sub_note_en") or "") if _hl_v26 is not None else "",
+            "headline_subnote_ms": str(_hl_v26.get("sub_note_ms") or "") if _hl_v26 is not None else "",
+            "calibrated_scores_pct": (v2_res.get("calibrated_scores_pct") or v2_res.get("supported_classes_pct")) if v2_res is not None else {},
             "annotated_image": annotated_b64,
             "original_image": clean_orig_b64,
             "detected_zones": localized_zones,
@@ -2106,7 +2140,7 @@ def analyze_image():
                         "spn_prob": round(float(v26_sup.get("CA_SPN_NODULE", 0.0)), 6),
                         "outer12_attn_share": (v2_res or {}).get("outer12_attn_share"),
                         "latency_ms": (v2_res or {}).get("latency_ms"),
-                        "model_version": str(getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.3")),
+                        "model_version": str(getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4")),
                         "model_sha256_short": (v2_res or {}).get("model_sha256_short", "unknown"),
                     }
                 )
@@ -2258,7 +2292,7 @@ def ping():
         "model_available": bool(MODEL_AVAILABLE),
     }
     if SPECTRA_V2_ENGINE is not None:
-        payload["app_version"] = getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.2")
+        payload["app_version"] = getattr(SPECTRA_V2_ENGINE, "app_version", "v2.6.4")
         payload["model_version"] = SPECTRA_V2_ENGINE.model_display_name
         payload["schema_version"] = SPECTRA_V2_ENGINE.schema_version
         payload["input_size"] = SPECTRA_V2_ENGINE.input_size

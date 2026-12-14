@@ -125,8 +125,8 @@ class TestV263WholeAppFixes(unittest.TestCase):
             lang="en",
             owner_user_id="usr_owner_01",
         )
-        self.assertIn("CALIBRATED TB (PLATT)", html)
-        self.assertNotIn("CALIBRATED TB (TEMP)", html)
+        self.assertIn("CALIBRATED TB (TEMP)", html)
+        self.assertNotIn("CALIBRATED TB (PLATT)", html)
         self.assertNotIn("<script>alert(1)</script>", html)
         self.assertIn("45M", html)
         self.assertAlmostEqual(rg._parse_age_years("45M"), 45.0, places=2)
@@ -185,7 +185,7 @@ class TestV263WholeAppFixes(unittest.TestCase):
         )
         self.assertNotIn("2–4 weeks", html1)
 
-        # JS-5 unilateral white-out / hemithorax trigger (PTB 2%, Effusion 82%)
+        # Low PTB 2.0% + Effusion 82.0% -> Priority 5 non-TB high escalation
         _, ds2, pack2 = _make_v263_payload(ptb=2.0, ptx=2.0, eff=82.0)
         ev2 = {k: v for k, v in pack2.items() if k != "spectra_v2"}
         self.assertIn("JS-3", ev2["triggered_rules"])
@@ -195,7 +195,21 @@ class TestV263WholeAppFixes(unittest.TestCase):
             rule_eval=ev2,
             tb_prediction_percentage=82.0,
         )
-        self.assertEqual(hl2["priority_tier"], 3)
+        self.assertEqual(hl2["priority_tier"], 5)
+        self.assertEqual(hl2["priority_subtier"], "nontb_high")
+        self.assertIn("Pleural Effusion", hl2["headline_en"])
+
+        # Borderline PTB 12.4% + Effusion 82.0% -> Priority 3 Non-TB Dominance + Borderline TB Sub-Note
+        _, ds2b, pack2b = _make_v263_payload(ptb=12.4, ptx=2.0, eff=82.0)
+        ev2b = {k: v for k, v in pack2b.items() if k != "spectra_v2"}
+        hl2b = rg.resolve_v2_6_headline(
+            spectra_v2=pack2b["spectra_v2"],
+            detail_scores=ds2b,
+            rule_eval=ev2b,
+            tb_prediction_percentage=82.0,
+        )
+        self.assertEqual(hl2b["priority_tier"], 3)
+        self.assertIn("Borderline TB Signal (12.4%", hl2b["sub_note_en"])
 
         # JS-2 strictly only 20 <= neural_tb_pct < 50 on v2.6 (12.4% must NOT fire JS-2)
         _, _, pack3 = _make_v263_payload(ptb=12.4, ptx=1.0, eff=45.0)
@@ -314,7 +328,7 @@ class TestV263WholeAppFixes(unittest.TestCase):
 
     def test_07_frontend_v263_contracts_and_packaging(self) -> None:
         vh = (FRONTEND_APP / "shared" / "version-history" / "version-history.data.ts").read_text(encoding="utf-8")
-        self.assertIn("CURRENT_APP_VERSION = 'v2.6.3'", vh)
+        self.assertIn("CURRENT_APP_VERSION = 'v2.6.4'", vh)
         home_ts = (FRONTEND_APP / "home" / "home.page.ts").read_text(encoding="utf-8")
         self.assertIn("isExportingPdf", home_ts)
         self.assertIn("patientDetailsDirty", home_ts)

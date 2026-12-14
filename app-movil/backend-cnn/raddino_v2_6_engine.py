@@ -604,17 +604,17 @@ class RadDinoV26Engine:
         self.banner_threshold_pneumo_pct = max(8.0, float(sb_map.get("banner_threshold_pneumo_pct", 89.9)))
 
         # Runtime contract attributes matching `SpectraV2Engine`
-        self.app_version = "v2.6.3"
+        self.app_version = "v2.6.4"
         self.weights_version = "v2.6.1"
-        self.model_version = "v2_6_3"
+        self.model_version = "v2_6_4"
         self.is_v2_1 = True
         self.is_v2_2 = True
         self.is_v2_6 = True
-        self.schema_version = "spectra-v2.6.3"
-        self.engine_id = "spectra-lhi-v2.6.3"
+        self.schema_version = "spectra-v2.6.4"
+        self.engine_id = "spectra-lhi-v2.6.4"
         self.backbone_name = "rad-dino-vitb14"
         self.input_size = V26_BACKBONE_IMAGE_SIZE
-        self.model_display_name = "SPECTRA-LHI v2.6.3 (RAD-DINO ViT-B/14 518px)"
+        self.model_display_name = "SPECTRA-LHI v2.6.4 (RAD-DINO ViT-B/14 518px)"
         self.val_tb_prevalence = round(163.0 / 2913.0, 5)
         self.benchmark_metrics: Dict[str, Any] = {
             "tier1_combined_auroc": 0.9500,
@@ -661,7 +661,7 @@ class RadDinoV26Engine:
         post_odds = lr * (pi_deploy / (1.0 - pi_deploy))
         post_p = post_odds / (1.0 + post_odds)
         return {
-            "calibration_method": f"RAD-DINO Platt Scaling + Bayes Prior Shift (val_prev={pi_v:.1%})",
+            "calibration_method": f"RAD-DINO Temperature Scaling (Parametric) + Bayes Prior Shift (val_prev={pi_v:.1%})",
             "setting_profile": label,
             "setting_key": setting_key,
             "assumed_prevalence_pct": round(pi_deploy * 100.0, 2),
@@ -719,13 +719,16 @@ class RadDinoV26Engine:
             overall_prob = float(neural_tb)
             primary_risk_driver = "tb"
 
-        fib_pct = round(safe["TB_INACT_FIBROSIS"] * 100.0, 1)
+        tb_pct = round(p_inf * 100.0, 1)
+        con_pct = round(p_con * 100.0, 1)
+        fib_raw = round(safe["TB_INACT_FIBROSIS"] * 100.0, 1)
         spn_pct = round(safe["CA_SPN_NODULE"] * 100.0, 1)
         mass_pct = round(safe["CA_MASS"] * 100.0, 1)
         pneumo_pct = round(safe["CRIT_PNEUMOTHORAX"] * 100.0, 1)
         hyper_pct = round(safe["AIR_HYPERINFLATION"] * 100.0, 1)
         cardio_pct = round(safe["CARDIO_CARDIOMEGALY"] * 100.0, 1)
         ild_pct = round(safe["ILD_RETICULAR"] * 100.0, 1)
+        fib_pct = round(max(fib_raw, ild_pct), 1)
 
         sup_set = set(self.suppressed_classes)
         ptx_banner_triggered = bool(("CRIT_PNEUMOTHORAX" not in sup_set) and (pneumo_pct >= self.banner_threshold_pneumo_pct))
@@ -757,7 +760,7 @@ class RadDinoV26Engine:
         non_tb_safety_net = len(non_tb_safety_reasons) > 0
 
         detail_scores: Dict[str, Optional[float]] = {
-            "consolidation": round(p_con * 100.0, 1),
+            "consolidation": con_pct,
             "effusion": eff_pct,
             "right_effusion": eff_r_pct,
             "left_effusion": eff_l_pct,
@@ -771,6 +774,21 @@ class RadDinoV26Engine:
             lbl: round(safe[lbl] * 100.0, 1)
             for lbl in self.labels
             if lbl not in sup_set
+        }
+        if "TB_INACT_FIBROSIS" in supported_classes_pct:
+            supported_classes_pct["TB_INACT_FIBROSIS"] = fib_pct
+        calibrated_scores_pct = {
+            "TB_ACT_INFILTRATE": tb_pct,
+            "TB_ACT_CONSOLIDATION": con_pct,
+            "TB_INACT_FIBROSIS": fib_pct,
+            "PLEURA_EFFUSION_RIGHT": eff_r_pct,
+            "PLEURA_EFFUSION_LEFT": eff_l_pct,
+            "PLEURA_EFFUSION": eff_pct,
+            "CRIT_PNEUMOTHORAX": pneumo_pct,
+            "CA_SPN_NODULE": spn_pct,
+            "CA_MASS": mass_pct,
+            "CARDIO_CARDIOMEGALY": cardio_pct,
+            "AIR_HYPERINFLATION": hyper_pct,
         }
         raw_pathology_summary = {
             lbl: {
@@ -824,6 +842,7 @@ class RadDinoV26Engine:
             "safe_probs": safe,
             "raw_pathology_summary": raw_pathology_summary,
             "detail_scores": detail_scores,
+            "calibrated_scores_pct": calibrated_scores_pct,
             "qa_scores": {},
             "portable_ap_low_insp_pct": None,
             "seg_probs": None,
@@ -929,7 +948,7 @@ class RadDinoV26Engine:
         # Stack dedicated 38px HUD header ABOVE radiograph so orientation markers ('L'/'R') are never occluded
         hud_bar = np.full((38, cw, 3), (22, 34, 52), dtype=np.uint8)
         is_en = str(lang or "ms").strip().lower().startswith("en")
-        hud_left = "SPECTRA-LHI v2.6.3 | RAD-DINO 518px"
+        hud_left = "SPECTRA-LHI v2.6.4 | RAD-DINO 518px"
         if ptx_banner:
             hud_right = f"PTX: {round(float(sup_pct_map.get('CRIT_PNEUMOTHORAX', 0.0)), 1):.1f}%"
             pill_col = (60, 60, 235)

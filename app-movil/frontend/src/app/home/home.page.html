@@ -432,7 +432,7 @@
                     analysisPhase === 1
                       ? t('Langkah 1/2: Menyemak Imej X-Ray Dada (CXR)', 'Phase 1/2: Thoracic Modality Verification (CLIP)')
                       : isV26Engine()
-                        ? t('Langkah 2/2: Analisis RAD-DINO (518px) & Peta Perhatian', 'Phase 2/2: SPECTRA-LHI v2.6.3 RAD-DINO Inference & Attention')
+                        ? t('Langkah 2/2: Analisis RAD-DINO (518px) & Peta Perhatian', 'Phase 2/2: SPECTRA-LHI v2.6.4 RAD-DINO Inference & Attention')
                         : t('Langkah 2/2: Menganalisis Paru-paru & Saiz Jantung (CTR)', 'Phase 2/2: SPECTRA-LHI Inference & Spatial Attention')
                   }}
                 </strong>
@@ -446,7 +446,7 @@
               </div>
               <div class="sp-scan-overlay__steps">
                 <span [class.active]="analysisPhase >= 1" [class.done]="analysisPhase > 1">{{ t('1. Semakan Imej', '1. CXR QA Check') }}</span>
-                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. AI Triage v2.6.3') }}</span>
+                <span [class.active]="analysisPhase >= 2">{{ t('2. Analisis AI', '2. AI Triage v2.6.4') }}</span>
               </div>
             </div>
           </div>
@@ -675,12 +675,12 @@
       </div>
 
       <!-- Amaran Semakan Keselamatan Klinikal Tambahan (Jika Tiada Banner Enjin) -->
-      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="safetyBanners.length === 0 && failSafeDiscrepancyReason" data-rule-id="FS-1" role="alert">
+      <div class="sp-artifact-banner sp-artifact-banner--critical" *ngIf="safetyBanners.length === 0 && failSafeDiscrepancyReason" data-rule-id="JS-1" role="alert">
         <div class="sp-artifact-banner__icon">
           <ion-icon name="warning-outline"></ion-icon>
         </div>
         <div class="sp-artifact-banner__body">
-          <h4>[FS-1] {{ t('Amaran Semakan Keselamatan (Perlu Semakan Pegawai Perubatan)', 'Clinical Safety Alert (Medical Officer Review Required)') }}</h4>
+          <h4>[JS-1] {{ t('Amaran Semakan Keselamatan (Perlu Semakan Pegawai Perubatan)', 'Clinical Safety Alert (Medical Officer Review Required)') }}</h4>
           <p>{{ failSafeDiscrepancyReason }}</p>
         </div>
       </div>
@@ -892,20 +892,30 @@
                 <h2 class="sp-summary-card__heading">
                   {{ getPrimaryHeadline() }}
                 </h2>
+                <p
+                  *ngIf="getPrimarySubnote()"
+                  style="margin:6px 0 0 0; padding:5px 9px; background:#fef3c7; border-left:3px solid #d97706; border-radius:4px; color:#92400e; font-size:0.84rem; font-weight:600;"
+                >
+                  {{ getPrimarySubnote() }}
+                </p>
               </div>
               <span class="sp-risk-tag" [ngClass]="getRiskClass(tbProbability)">
                 {{
                   headlinePriorityTier === 1
                     ? t('Kecemasan [BS-1]', 'EMERGENCY [BS-1]')
-                    : (tbProbability > 70 || (isV26Engine() && spectraV2?.tb_flag))
+                    : (headlinePriorityTier === 2 || tbProbability >= 50)
                       ? t('Risiko Tinggi / Positif PTB', 'High Risk / Active PTB')
-                      : (tbProbability > 30 || isV26HighFindingDetected())
-                        ? t('Semakan MO (Ketara)', 'MO Review (Elevated)')
-                        : isNonTbSafetyNetTriggered()
-                          ? t('Semakan MO (Bukan-TB)', 'MO Review (Non-TB)')
-                          : isHyperinflationFlagged()
-                            ? t('Semakan MO (Saluran Udara)', 'MO Review (Airway)')
-                            : t('Risiko Rendah / Normal', 'Low Risk / Normal')
+                      : headlinePriorityTier === 3
+                        ? t('Bukan-TB Dominan + TB Sempadan', 'Non-TB Dominant + Borderline TB')
+                        : (headlinePriorityTier === 4 || (isV26Engine() && spectraV2?.tb_flag))
+                          ? t('Saringan TB Sempadan (Semakan MO)', 'Borderline TB Triage (MO Review)')
+                          : (tbProbability > 30 || isV26HighFindingDetected() || headlinePrioritySubtier === 'nontb_high')
+                            ? t('Semakan MO (Ketara)', 'MO Review (Elevated)')
+                            : isNonTbSafetyNetTriggered()
+                              ? t('Semakan MO (Bukan-TB)', 'MO Review (Non-TB)')
+                              : isHyperinflationFlagged()
+                                ? t('Semakan MO (Saluran Udara)', 'MO Review (Airway)')
+                                : t('Risiko Rendah / Normal', 'Low Risk / Normal')
                 }}
               </span>
             </div>

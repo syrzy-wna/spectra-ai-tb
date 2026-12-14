@@ -74,6 +74,9 @@ export interface SpectraV2Telemetry {
   tb_flag?: boolean;
   neural_tb_pct?: number;
   headline_priority_tier?: number | null;
+  headline_priority_subtier?: string;
+  headline_subnote_en?: string;
+  headline_subnote_ms?: string;
   top_class?: string;
   top_class_en?: string;
   top_class_ms?: string;
@@ -101,6 +104,7 @@ export interface SpectraV2Telemetry {
   seg_coverage: SpectraV2SegCoverage;
   qa_portable_ap_low_insp_pct: number;
   supported_classes_pct: { [key: string]: number };
+  calibrated_scores_pct?: { [key: string]: number };
   untrained_classes_excluded?: string[];
 }
 
@@ -117,6 +121,10 @@ export interface AnalyzeResponse {
   headline_en?: string;
   headline_ms?: string;
   headline_priority_tier?: number | null;
+  headline_priority_subtier?: string;
+  headline_subnote_en?: string;
+  headline_subnote_ms?: string;
+  calibrated_scores_pct?: { [key: string]: number };
   report: string | null;       // Rentetan HTML laporan penuh (atau null jika dikunci sebelum log masuk)
   report_locked?: boolean;     // True jika laporan ditahan di pelayan sehingga pengguna log masuk
   report_token?: string | null; // Token sekali guna untuk menuntut laporan selepas log masuk

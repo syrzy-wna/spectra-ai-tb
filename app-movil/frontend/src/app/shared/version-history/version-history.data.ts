@@ -1,4 +1,4 @@
-export const CURRENT_APP_VERSION = 'v2.6.3';
+export const CURRENT_APP_VERSION = 'v2.6.4';
 export const VERSION_SEEN_STORAGE_KEY = 'spectra_seen_changelog_version';
 
 export interface VersionReleaseEntry {
@@ -12,10 +12,22 @@ export interface VersionReleaseEntry {
 
 export const VERSION_HISTORY_ENTRIES: VersionReleaseEntry[] = [
   {
-    version: 'v2.6.3',
+    version: 'v2.6.4',
     date: '2026-12-14',
     isLatest: true,
     badge: 'LATEST',
+    title: '5-Level Clinical Triage Priority, Score Parity & PDF Integrity Hardening',
+    highlights: [
+      'Replaced blunt 3.6% headline anchoring with a deterministic 5-level clinical priority waterfall, highlighting dominant malignancy/pneumonia findings alongside an explicit Borderline TB Signal sub-note.',
+      'Unified Fibrosis/ILD and all 8 calibrated pathology scores to a single canonical source across Web UI, PDF summary tiles, 8-class table, and Page 2 Radiological Findings.',
+      'Eliminated the leaked REF-00000000 fallback block from Page 1 bottom and upgraded Page 2 MO sign-off checkboxes and RAD-DINO CTR labels.',
+      'Standardized temperature calibration labels to CALIBRATED TB (TEMP) and consolidated high-saliency alerts strictly under [JS-1] with clean low-risk/emergency suppression.',
+    ],
+  },
+  {
+    version: 'v2.6.3',
+    date: '2026-12-14',
+    badge: 'Whole-App Hardening',
     title: 'Whole-App Reliability, DICOM/CLIP Hardening & Clinical AI CPG Alignment',
     highlights: [
       'Unified strict 5-tier RAD-DINO clinical parity across Web UI, PACS viewer, SBAR handover, Clinical AI CPG Assistant, and crisp 2-page PyMuPDF PDF reports.',

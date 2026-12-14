@@ -193,7 +193,10 @@ export class HomePage implements OnInit, OnDestroy {
   diagnosisLabel = '';
   headlineEn = '';
   headlineMs = '';
+  headlineSubnoteEn = '';
+  headlineSubnoteMs = '';
   headlinePriorityTier: number | null = null;
+  headlinePrioritySubtier = '';
   reportRefId = '';
   schemaVersion = '';
   modelVersion = '';
@@ -1122,6 +1125,13 @@ export class HomePage implements OnInit, OnDestroy {
     return this.t('Tiada Tanda Tibi Aktif (Dalam Skop AI)', 'Low Probability of Active Pulmonary TB');
   }
 
+  getPrimarySubnote(): string {
+    if (!this.isV26Engine()) return '';
+    return this.currentLang === 'en'
+      ? (this.headlineSubnoteEn || '')
+      : (this.headlineSubnoteMs || '');
+  }
+
   isHyperinflationFlagged(): boolean {
     if (this.spectraV2?.hyperinflation_flag !== undefined) {
       return Boolean(this.spectraV2.hyperinflation_flag);
@@ -1133,9 +1143,13 @@ export class HomePage implements OnInit, OnDestroy {
   getRiskClass(prob: number): string {
     const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
     const hasEmg = this.safetyBanners.some((b) => b?.severity === 'EMERGENCY');
-    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1) return 'high-risk';
+    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1 || this.headlinePriorityTier === 2) return 'high-risk';
     if (
       prob > 30 ||
+      this.headlinePriorityTier === 3 ||
+      this.headlinePriorityTier === 4 ||
+      this.headlinePrioritySubtier === 'nontb_high' ||
+      this.headlinePrioritySubtier === 'safety_net' ||
       this.isNonTbSafetyNetTriggered() ||
       this.isV26HighFindingDetected() ||
       (this.isHyperinflationFlagged() && hyper >= 20)
@@ -1148,9 +1162,13 @@ export class HomePage implements OnInit, OnDestroy {
   getRiskColor(prob: number): string {
     const hyper = this.spectraV2?.supported_classes_pct?.['AIR_HYPERINFLATION'] ?? 0;
     const hasEmg = this.safetyBanners.some((b) => b?.severity === 'EMERGENCY');
-    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1) return '#dc2626';
+    if (prob > 70 || hasEmg || this.headlinePriorityTier === 1 || this.headlinePriorityTier === 2) return '#dc2626';
     if (
       prob > 30 ||
+      this.headlinePriorityTier === 3 ||
+      this.headlinePriorityTier === 4 ||
+      this.headlinePrioritySubtier === 'nontb_high' ||
+      this.headlinePrioritySubtier === 'safety_net' ||
       this.isNonTbSafetyNetTriggered() ||
       this.isV26HighFindingDetected() ||
       (this.isHyperinflationFlagged() && hyper >= 20)
@@ -1309,10 +1327,13 @@ export class HomePage implements OnInit, OnDestroy {
           this.diagnosisLabel = res.diagnosis || '';
           this.headlineEn = res.headline_en || res.diagnosis || '';
           this.headlineMs = res.headline_ms || res.diagnosis || '';
+          this.headlineSubnoteEn = res.headline_subnote_en || sv2.headline_subnote_en || '';
+          this.headlineSubnoteMs = res.headline_subnote_ms || sv2.headline_subnote_ms || '';
           this.headlinePriorityTier = res.headline_priority_tier ?? sv2.headline_priority_tier ?? null;
+          this.headlinePrioritySubtier = res.headline_priority_subtier || sv2.headline_priority_subtier || '';
           this.reportRefId = res.ref_id || '';
-          this.schemaVersion = res.schema_version || 'spectra-v2.6.3';
-          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.3 (RAD-DINO ViT-B/14 518px)';
+          this.schemaVersion = res.schema_version || 'spectra-v2.6.4';
+          this.modelVersion = res.model_version || 'SPECTRA-LHI v2.6.4 (RAD-DINO ViT-B/14 518px)';
           this.generatedReportHtml = res.report || null;
           this.isReportLocked = Boolean(res.report_locked && !res.report);
           this.pendingReportToken = res.report_token || null;
@@ -1437,7 +1458,10 @@ export class HomePage implements OnInit, OnDestroy {
     this.modelVersion = '';
     this.headlineEn = '';
     this.headlineMs = '';
+    this.headlineSubnoteEn = '';
+    this.headlineSubnoteMs = '';
     this.headlinePriorityTier = null;
+    this.headlinePrioritySubtier = '';
     this.reportRefId = '';
     this.qualityAssessment = null;
     this.lhiTriage = null;
@@ -1474,7 +1498,10 @@ export class HomePage implements OnInit, OnDestroy {
     this.diagnosisLabel = '';
     this.headlineEn = '';
     this.headlineMs = '';
+    this.headlineSubnoteEn = '';
+    this.headlineSubnoteMs = '';
     this.headlinePriorityTier = null;
+    this.headlinePrioritySubtier = '';
     this.reportRefId = '';
     this.failSafeDiscrepancyReason = null;
     this.detailScores = null;
@@ -1482,10 +1509,6 @@ export class HomePage implements OnInit, OnDestroy {
     this.spectraV2 = null;
     this.schemaVersion = '';
     this.modelVersion = '';
-    this.headlineEn = '';
-    this.headlineMs = '';
-    this.headlinePriorityTier = null;
-    this.reportRefId = '';
     this.detectedZones = [];
     this.qualityAssessment = null;
     this.lhiTriage = null;
@@ -1533,13 +1556,17 @@ export class HomePage implements OnInit, OnDestroy {
 
   getGaugeSubtitle(): string {
     if (this.isV26Engine()) {
-      if (this.headlinePriorityTier === 1 || this.headlinePriorityTier === 3) {
+      if (
+        this.headlinePriorityTier === 1 ||
+        this.headlinePriorityTier === 3 ||
+        this.headlinePrioritySubtier === 'nontb_high'
+      ) {
         const clsName = this.currentLang === 'en' ? (this.topClassEn || 'Non-TB Thoracic Signal') : (this.topClassMs || 'Isyarat Toraks Bukan TB');
         return `${clsName} · ${this.t('TB:', 'TB:')} ${this.neuralTbPct.toFixed(1)}%`;
       }
       return this.t(
-        `Skor TB Dikalibrasi (Platt): ${this.neuralTbPct.toFixed(1)}%`,
-        `Calibrated TB (Platt): ${this.neuralTbPct.toFixed(1)}%`
+        `Skor TB Dikalibrasi (Suhu): ${this.neuralTbPct.toFixed(1)}%`,
+        `Calibrated TB (Temp): ${this.neuralTbPct.toFixed(1)}%`
       );
     }
     return this.t('Kebarangkalian TB AI', 'AI TB Triage Prob.');
@@ -1716,22 +1743,24 @@ export class HomePage implements OnInit, OnDestroy {
     }
     if (this.isV26Engine()) {
       const tbNeural = this.neuralTbPct;
-      if (this.headlinePriorityTier === 2 || tbNeural >= 30) {
+      if (this.headlinePriorityTier === 2 || tbNeural >= 50) {
         return this.t(
-          `Risiko tinggi Tibi Paru-paru (PTB) aktif (Skor TB ${tbNeural.toFixed(1)}%). Rujuk segera Pegawai Perubatan (MO) untuk ujian Kahak AFB x3 & GeneXpert MTB/RIF.`,
-          `High probability of active Pulmonary TB (TB score ${tbNeural.toFixed(1)}%). Refer urgently to a Medical Officer (MO) for Sputum AFB ×3 & GeneXpert MTB/RIF.`
+          `Risiko tinggi Tibi Paru-paru (PTB) aktif disyaki (Skor TB ${tbNeural.toFixed(1)}%). Rujuk segera Pegawai Perubatan (MO) untuk ujian Kahak AFB x3 & GeneXpert MTB/RIF.`,
+          `High-risk active Pulmonary TB suspected (TB score ${tbNeural.toFixed(1)}%). Refer urgently to a Medical Officer (MO) for Sputum AFB ×3 & GeneXpert MTB/RIF.`
         );
       }
-      if (this.headlinePriorityTier === 3) {
+      if (this.headlinePriorityTier === 3 || this.headlinePrioritySubtier === 'nontb_high') {
+        const tbNoteMs = this.headlinePriorityTier === 3 ? ` berserta Isyarat TB Sempadan (${tbNeural.toFixed(1)}% >= 3.6%)` : ` (TB Dikalibrasi ${tbNeural.toFixed(1)}%)`;
+        const tbNoteEn = this.headlinePriorityTier === 3 ? ` alongside a Borderline TB Signal (${tbNeural.toFixed(1)}% >= 3.6% floor)` : ` (Calibrated TB ${tbNeural.toFixed(1)}%)`;
         return this.t(
-          `Kelainan toraks bukan-TB utama dikesan (${this.topClassMs || this.diagnosisLabel}; TB Dikalibrasi ${tbNeural.toFixed(1)}%). Rujuk segera Pegawai Perubatan (MO) untuk penilaian lanjut dan tangguhkan spirometri jika kelainan pleura akut disyaki.`,
-          `Significant non-TB thoracic abnormality detected (${this.topClassEn || this.diagnosisLabel}; Calibrated TB ${tbNeural.toFixed(1)}%). Refer urgently to a Medical Officer (MO) and defer spirometry if acute pleural pathology is suspected.`
+          `Kelainan toraks bukan-TB dominan dikesan (${this.topClassMs || this.diagnosisLabel})${tbNoteMs}. Utamakan siasatan kelainan bukan-TB (LDCT / pneumonia / ultrasound) serta korelasi klinikal MO untuk menyingkirkan PTB serentak.`,
+          `Dominant non-TB thoracic finding detected (${this.topClassEn || this.diagnosisLabel})${tbNoteEn}. Prioritise targeted non-TB workup (LDCT / pneumonia / ultrasound) alongside clinical correlation to exclude coexisting PTB.`
         );
       }
       if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag || tbNeural >= 3.6) {
         return this.t(
-          `Skor TB berkalibrasi (${tbNeural.toFixed(1)}%) melepasi ambang saringan sensitif 3.6%. Padankan dengan gejala pesakit dan dapatkan semakan Pegawai Perubatan (MO) untuk ujian Kahak AFB / GeneXpert.`,
-          `Calibrated TB score (${tbNeural.toFixed(1)}%) exceeds the sensitive 3.6% triage cutoff. Correlate clinically and obtain Medical Officer (MO) review for Sputum AFB / GeneXpert.`
+          `Saringan TB sempadan / tidak pasti (${tbNeural.toFixed(1)}% >= ambang sensitif 3.6%). Padankan dengan gejala klinikal pesakit dan dapatkan semakan Pegawai Perubatan (MO) sebelum ujian Kahak AFB / GeneXpert.`,
+          `Indeterminate / Borderline TB triage (${tbNeural.toFixed(1)}% >= 3.6% floor). Correlate clinically and obtain Medical Officer (MO) review prior to targeted Sputum AFB / GeneXpert testing.`
         );
       }
     }
@@ -1958,22 +1987,22 @@ Jawapan anda mestilah:
 
     if (this.isV26Engine()) {
       const tbNeural = this.neuralTbPct;
-      if (this.headlinePriorityTier === 2 || tbNeural >= 30) {
+      if (this.headlinePriorityTier === 2 || tbNeural >= 50) {
         return this.t(
           `Rujuk segera kepada Pegawai Perubatan (MO) untuk penilaian klinikal serta ujian pengesahan Kahak AFB x3 dan GeneXpert MTB/RIF mengikut garis panduan CPG TB KKM.${ldctSuffix}`,
           `Refer urgently to a Medical Officer (MO) for clinical assessment, Sputum AFB ×3, and GeneXpert MTB/RIF confirmation per MOH TB CPG.${ldctSuffix}`
         );
       }
-      if (this.headlinePriorityTier === 3) {
+      if (this.headlinePriorityTier === 3 || this.headlinePrioritySubtier === 'nontb_high') {
         return this.t(
-          `Kelainan bukan-TB utama dikesan (${this.topClassMs || this.diagnosisLabel}). Dapatkan semakan segera Pegawai Perubatan (MO), ultrasound/imej sasaran, dan ujian kahak jika terdapat gejala pernafasan.${ldctSuffix}`,
-          `Significant non-TB thoracic finding detected (${this.topClassEn || this.diagnosisLabel}). Obtain urgent Medical Officer (MO) review, targeted imaging, and sputum workup if symptomatic.${ldctSuffix}`
+          `Kelainan bukan-TB dominan dikesan (${this.topClassMs || this.diagnosisLabel}). Utamakan semakan MO dan pengimejan sasaran (LDCT / ultrasound) serta korelasi klinikal untuk menyingkirkan PTB serentak.${ldctSuffix}`,
+          `Dominant non-TB thoracic finding detected (${this.topClassEn || this.diagnosisLabel}). Prioritise MO review and targeted imaging (LDCT / ultrasound) alongside clinical exclusion of coexisting PTB.${ldctSuffix}`
         );
       }
       if (this.headlinePriorityTier === 4 || this.spectraV2?.tb_flag || tbNeural >= 3.6) {
         return this.t(
-          `Skor TB berkalibrasi melepasi ambang saringan sensitif 3.6% (${tbNeural.toFixed(1)}%). Dapatkan pengesahan Pegawai Perubatan (MO), padankan dengan gejala, dan pertimbangkan ujian Kahak AFB / GeneXpert MTB/RIF.${ldctSuffix}`,
-          `Calibrated TB score exceeds the 3.6% triage threshold (${tbNeural.toFixed(1)}%). Obtain Medical Officer (MO) correlation and consider Sputum AFB / GeneXpert MTB/RIF per clinical indication.${ldctSuffix}`
+          `Skor TB berkalibrasi berada dalam julat sempadan (${tbNeural.toFixed(1)}% >= 3.6%). Dapatkan semakan Pegawai Perubatan (MO), padankan dengan gejala klinikal, dan pertimbangkan ujian Kahak AFB / GeneXpert MTB/RIF.${ldctSuffix}`,
+          `Indeterminate / Borderline TB triage (${tbNeural.toFixed(1)}% >= 3.6% floor). Obtain Medical Officer (MO) correlation and consider targeted Sputum AFB / GeneXpert MTB/RIF if symptomatic.${ldctSuffix}`
         );
       }
     }
@@ -2052,18 +2081,22 @@ Jawapan anda mestilah:
       0
     );
 
+    const hasEmergencyOrJs5 =
+      this.safetyBanners.some((b) => b?.severity === 'EMERGENCY' || b?.rule_id === 'JS-5') ||
+      Boolean(this.spectraV2?.unilateral_whiteout_detected);
+
     // Percanggahan 1: Klasifikasi rendah (<= 30%) tetapi Sub-Skor Patologi tinggi (>= 35%)
     // Catatan keselamatan klinikal: Kekalkan amaran wajib MO pada UI, SBAR & laporan HTML tanpa mengunci capaian cetak/muat turun laporan.
-    if (this.tbProbability <= 30 && maxSubScore >= 35) {
+    if (this.tbProbability <= 30 && maxSubScore >= 35 && !hasEmergencyOrJs5) {
       return {
         blocked: false,
         reason: this.t(
-          `[FS-1] AMARAN SEMAKAN KESELAMATAN: Terdapat percanggahan antara skor risiko TB (${this.tbProbability.toFixed(
+          `[JS-1] AMARAN SEMAKAN KESELAMATAN: Terdapat percanggahan antara skor risiko TB (${this.tbProbability.toFixed(
             1
           )}%) dan petunjuk radiologi lain (Efusi: ${eff.toFixed(1)}%, Konsolidasi: ${con.toFixed(
             1
           )}%). Wajib disemak oleh Pegawai Perubatan (MO).`,
-          `[FS-1] CLINICAL SAFETY REVIEW ALERT: Discrepancy detected between overall TB score (${this.tbProbability.toFixed(
+          `[JS-1] CLINICAL SAFETY REVIEW ALERT: Discrepancy detected between overall TB score (${this.tbProbability.toFixed(
             1
           )}%) and elevated sub-scores (Effusion: ${eff.toFixed(1)}%, Consolidation: ${con.toFixed(
             1
@@ -2073,21 +2106,21 @@ Jawapan anda mestilah:
     }
 
     // Percanggahan 2: Peta haba / perhatian spatial tinggi (>= 50%) tetapi Skor TB rendah (<= 30%)
-    const clsMap = this.spectraV2?.supported_classes_pct;
+    const clsMap = this.spectraV2?.calibrated_scores_pct ?? this.spectraV2?.supported_classes_pct;
     const maxCalClass = clsMap
       ? Object.values(clsMap).reduce((acc, v) => Math.max(acc, typeof v === 'number' ? v : 0), 0)
       : 100;
-    const allowSaliencyAlert = !this.isV26Engine() || maxCalClass >= 35;
+    const allowSaliencyAlert = !this.isV26Engine() || (maxCalClass >= 35 && maxCalClass < 50 && !hasEmergencyOrJs5);
     if (this.tbProbability <= 30 && maxZoneCam >= 50 && allowSaliencyAlert) {
       const salLabelMs = this.isV26Engine() ? 'Peta Perhatian Ruang RAD-DINO' : 'Peta haba AI';
       const salLabelEn = this.isV26Engine() ? 'RAD-DINO Spatial Attention' : 'High spatial saliency activity';
       return {
         blocked: false,
         reason: this.t(
-          `[FS-1] AMARAN SEMAKAN KESELAMATAN: ${salLabelMs} mengesan kawasan mencurigakan tinggi (${maxZoneCam.toFixed(
+          `[JS-1] AMARAN SEMAKAN KESELAMATAN: ${salLabelMs} mengesan kawasan mencurigakan tinggi (${maxZoneCam.toFixed(
             1
           )}%) walaupun skor TB keseluruhan rendah (${this.tbProbability.toFixed(1)}%). Sila semak manual oleh Pegawai Perubatan.`,
-          `[FS-1] CLINICAL SAFETY REVIEW ALERT: ${salLabelEn} (${maxZoneCam.toFixed(
+          `[JS-1] CLINICAL SAFETY REVIEW ALERT: ${salLabelEn} (${maxZoneCam.toFixed(
             1
           )}%) despite a low overall score (${this.tbProbability.toFixed(1)}%). Manual Medical Officer review required.`
         ),

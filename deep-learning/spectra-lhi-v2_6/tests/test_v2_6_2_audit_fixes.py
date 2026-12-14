@@ -151,41 +151,53 @@ class TestSpectraV262AuditFixes(unittest.TestCase):
         self.assertIn("Pneumothorax", hl1["headline_en"])
         self.assertIn("99.7%", hl1["headline_en"])
 
-        # Tier 2: Active PTB >= 3.6% (12.0%) vs Effusion 50.0% -> Active PTB beats non-TB class
-        sv2, ds, overall = _make_v26_payload(ptb=12.0, eff_r=50.0, tb_flag=True)
+        # Tier 2: High-Risk Active PTB >= 50.0% (55.0%) beats non-TB class (Effusion 50.0%)
+        sv2, ds, overall = _make_v26_payload(ptb=55.0, eff_r=50.0, tb_flag=True)
         ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
         hl2 = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
         self.assertEqual(hl2["priority_tier"], 2)
         self.assertIn("Active Pulmonary TB", hl2["headline_en"])
 
-        # Tier 3: Mass 92.3% vs Effusion 41.5% (PTB 1.1% < 3.6%) -> Mass 92.3% wins over Effusion
+        # Tier 3: Borderline TB (12.0%) WITH Higher Non-TB Effusion 50.0% -> Effusion primary headline + Borderline TB Signal subnote
+        sv2, ds, overall = _make_v26_payload(ptb=12.0, eff_r=50.0, tb_flag=True)
+        ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
+        hl2b = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
+        self.assertEqual(hl2b["priority_tier"], 3)
+        self.assertIn("Pleural Effusion", hl2b["headline_en"])
+        self.assertIn("Borderline TB Signal (12.0%", hl2b["sub_note_en"])
+
+        # Tier 5a (Non-TB High >= 40%, Low TB < 3.6%): Mass 92.3% vs Effusion 41.5% -> Mass 92.3% wins
         sv2, ds, overall = _make_v26_payload(ptb=1.1, mass=92.3, eff_r=41.5)
         ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
         hl3 = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
-        self.assertEqual(hl3["priority_tier"], 3)
+        self.assertEqual(hl3["priority_tier"], 5)
+        self.assertEqual(hl3["priority_subtier"], "nontb_high")
         self.assertIn("Mass", hl3["headline_en"])
         self.assertIn("92.3%", hl3["headline_en"])
 
-        # Tier 3: Fibrosis 95.3% vs Effusion 70.1% -> Fibrosis 95.3% wins
+        # Tier 5a (Non-TB High >= 40%, Low TB < 3.6%): Fibrosis 95.3% vs Effusion 70.1% -> Fibrosis 95.3% wins
         sv2, ds, overall = _make_v26_payload(ptb=1.5, fib=95.3, eff_r=70.1)
         ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
         hl3b = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
-        self.assertEqual(hl3b["priority_tier"], 3)
+        self.assertEqual(hl3b["priority_tier"], 5)
+        self.assertEqual(hl3b["priority_subtier"], "nontb_high")
         self.assertIn("Fibrosis", hl3b["headline_en"])
         self.assertIn("95.3%", hl3b["headline_en"])
 
-        # Tier 4: Safety-net JS-5 white-out with all scores < 40% & PTB < 3.6%
+        # Tier 5b: Safety-net JS-5 white-out with all scores < 40% & PTB < 3.6%
         sv2, ds, overall = _make_v26_payload(ptb=0.7, wo_detected=True, wo_side="Left (Kiri)", wo_pct=78.4)
         ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
         hl4 = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
-        self.assertEqual(hl4["priority_tier"], 4)
-        self.assertIn("JS-5", hl4["headline_en"])
+        self.assertEqual(hl4["priority_tier"], 5)
+        self.assertEqual(hl4["priority_subtier"], "safety_net")
+        self.assertIn("Clinical Safety Review Required", hl4["headline_en"])
 
-        # Tier 5: Clean low-risk -> Low Risk / No Active PTB Detected (AI Scope)
+        # Tier 5c: Clean low-risk -> Low Risk / No Active PTB Detected (AI Scope)
         sv2, ds, overall = _make_v26_payload(ptb=0.8)
         ev = rg.evaluate_clinical_safety_rules(overall, ds, sv2)
         hl5 = rg.resolve_v2_6_headline(sv2, ds, ev, overall)
         self.assertEqual(hl5["priority_tier"], 5)
+        self.assertEqual(hl5["priority_subtier"], "low_risk")
         self.assertEqual(hl5["headline_en"], "Low Risk / No Active PTB Detected (AI Scope)")
 
     def test_03_p04_js3_consistent_and_zero_anonymous_banners(self) -> None:
@@ -275,7 +287,7 @@ class TestSpectraV262AuditFixes(unittest.TestCase):
 
         # Check Frontend Audit Items (P0-2, P0-3, P1-6, P1-7, P1-8)
         vh_data = (FRONTEND_APP / "shared" / "version-history" / "version-history.data.ts").read_text(encoding="utf-8")
-        self.assertIn("CURRENT_APP_VERSION = 'v2.6.3'", vh_data)
+        self.assertIn("CURRENT_APP_VERSION = 'v2.6.4'", vh_data)
         self.assertIn("Official Pilot Scope: PTB Triage + Emergency Pneumothorax (100% MO Review Required; secondary classes advisory).", vh_data)
         self.assertIn("Max 1-d.p. score bin clustering reduced to 4.75% (<= 5% target)", vh_data)
         self.assertNotIn("99.6% raw", vh_data)

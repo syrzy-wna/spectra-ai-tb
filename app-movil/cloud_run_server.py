@@ -245,8 +245,8 @@ def unified_ping():
         },
     }
     if cnn_v2_ready:
-        resp["app_version"] = getattr(v2_eng, "app_version", "v2.6.3")
-        resp["model_version"] = getattr(v2_eng, "model_display_name", "SPECTRA-LHI v2.6.3")
+        resp["app_version"] = getattr(v2_eng, "app_version", "v2.6.4")
+        resp["model_version"] = getattr(v2_eng, "model_display_name", "SPECTRA-LHI v2.6.4")
         resp["schema_version"] = getattr(v2_eng, "schema_version", "spectra-v2.0")
         resp["input_size"] = getattr(v2_eng, "input_size", 518)
         resp["weights_sha256_short"] = getattr(v2_eng, "model_sha256_short", None)
