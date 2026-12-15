@@ -2,6 +2,35 @@
 
 All notable software, safety rule-engine, UI, and clinical report changes are documented in this file.
 
+## [v2.6.5] — 2026-12-14 (Hospital-Grade WeasyPrint PDF, Anatomical Lung/Heart CTR Contours & Live Production Rollout)
+
+> **Live Cloud Run Cutover (`spectrapkdkn`, `asia-southeast1`):** Deployed `100%` live traffic to revision `spectrapkdkn-00044-jiy` (instant rollback target `spectrapkdkn-00041-tuv`, `4 vCPU / 4 GiB RAM`, Gunicorn `1w/8t`, commit `799a5ba`); verified with `81/81` Python tests across `11` suites and `npm run build:prod` passing.
+
+### Added / Changed (`v2.6.5`)
+- **Hospital-Grade `WeasyPrint 70.0` 2-Page A4 PDF (`report_generator.py`):** Replaced PyMuPDF Story rendering with `WeasyPrint 70.0` full-CSS rendering for an exact 2-page A4 KKM/PKDKN clinical PDF (`app-movil/report_generator.py` and `app-movil/backend-cnn/report_generator.py` byte-for-byte SHA256-synced) with aligned Page 2 MO sign-off checkboxes (`MO Clinical Amendment`, `Order GeneXpert / Sputum AFB x3`, `Order Tier 1 Spirometry / LDCT`).
+- **Additive Anatomical Lung/Heart Contours & 3-Case CTR Gate (`anatomy_seg_v2_6_5.py`):** Added `AnatomySeg v2.6.5` (`spectra_anatomy_seg_v2_6_5.ts`, `384px`, `ConvNeXt-Tiny + FPN`, `sha256: db11a59a6bd4`) restoring genuine per-image Right Lung, Left Lung, and Heart contours plus automatic 3-case Cardiothoracic Ratio (CTR) gating (`valid` bilateral frontal CXR / `partial_view` `< 35%` symmetry withholding contours & CTR / `obscured_silhouette`), while keeping `RAD-DINO v2.6.1` pathology weights (`best_v2_6_merged.pt`, `sha256: 649ad18ca6f9`) strictly frozen with zero numerical regression.
+- **Safety Banner & Hardware QA Hardening (`server.py`):** Deduplicated overlapping `[JS-2]`/`[JS-3]` safety banners, tightened the external ECG hardware detector inside the thoracic field, and aligned clean Low-Risk AI CAD captions when zero active heatmap zones fire.
+
+---
+
+## [v2.6.4] — 2026-12-14 (5-Level Clinical Triage Priority, Score Parity & PDF Integrity)
+
+- **Unified 5-Tier Headline & Canonical Score Parity (`report_generator.py`):** Added deterministic 5-level clinical headline waterfall (`resolve_v2_6_headline`) surfacing dominant malignancy/pneumonia findings alongside Borderline TB sub-notes, unified Fibrosis/ILD and 8-class calibrated score parity across Web UI/API/PDF, eliminated the leaked `REF-00000000` footer block, standardized `CALIBRATED TB (TEMP)` calibration headers, and consolidated `[JS-1]` saliency gating (`35%–49.9%` class range, suppressed under low-risk/emergency).
+
+---
+
+## [v2.6.3] — 2026-12-14 (Whole-App Reliability, DICOM/CLIP Hardening & Clinical AI CPG Alignment)
+
+- **3-Engine MOH CPG Assistant & DICOM/Auth Hardening (`clinical_assistant_v2.py`, `backend-chat/server.py`, `backend-validate-xrays/server.py`):** Integrated the 3-Engine MOH CPG Clinical AI Assistant (`ClinicalAssistantV2`, 14 indexed CPGs, graceful HTTP 402 fallback) and `Verified CPG Q&A (99)` browser into primary `v2.6` cutover, added multi-frame/RGB/VOI-LUT 16-bit DICOM decoding, PACS drag-to-pan zoom, IDOR-protected report endpoints, and auth session revocation hardening.
+
+---
+
+## [v2.6.2] — 2026-12-13 (Clinical Safety Alignment, JS-5 White-Out Net & Direct PDF Delivery)
+
+- **Pilot Scope & Safety Rules (`report_generator.py`, `raddino_v2_6_engine.py`):** Aligned pilot clinical scope (PTB Triage + Emergency Pneumothorax, 100% MO review), added `JS-5` Unilateral Hemithorax White-Out safety net, strict `89.9%` `BS-1` Pneumothorax banner alignment, consistent `JS-3` escalation for non-TB findings `>= 40%`, and popup-blocker-proof direct `Blob` PDF download.
+
+---
+
 ## [v2.6.1-shadow-rc1] — 2026-12-12 (RAD-DINO Merged Bundle, Tier-1 `0.9500` AUROC & Silent Shadow Engine)
 
 > **Colab Pro L4 Training (`MyDrive/SPECTRA_LHI_v2_6_artifacts/RELEASE_V2_6_1_SHADOW_BUNDLE/`):** `microsoft/rad-dino` (`ViT-B/14` + All-Linear LoRA `r=16`, `alpha=32`, merged into zero-PEFT `best_v2_6_merged.pt` `348.104 MB`), Epoch 4 best (`val_macro_auroc = 0.9398`, `val_tb = 0.9848`, `val_tb_tbx11k = 0.98607`, `val_tb_vindr = 0.98314`, `val_tb_india = 0.87543`, `val_pneumo = 0.9778`, `val_spn = 0.8646`).  
