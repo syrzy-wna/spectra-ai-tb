@@ -21,6 +21,7 @@ from dicom_utils import (  # noqa: E402
     extract_dicom_chest_metadata,
     is_chest_dicom_metadata,
     is_dicom_bytes,
+    is_non_chest_dicom_metadata,
 )
 
 app = Flask(__name__)
@@ -220,6 +221,15 @@ def validate_xray():
             return jsonify({"error": "Saiz imej melebihi had maksimum (50 MB)."}), 413
 
         dicom_meta = extract_dicom_chest_metadata(raw_bytes) if is_dicom_bytes(raw_bytes) else {}
+        if is_non_chest_dicom_metadata(dicom_meta):
+            reason_tok = dicom_meta.get("body_part") or dicom_meta.get("modality") or "non-chest"
+            return jsonify({
+                "is_xray": False,
+                "score": 0.0,
+                "top_label": f"non-chest dicom ({reason_tok})",
+                "uncertain_qa": False,
+                "all_probs": {"dicom_non_chest_metadata": 1.0},
+            })
         if is_chest_dicom_metadata(dicom_meta):
             # Decode check so corrupted pixel arrays still return 415 instead of passing silently
             try:
@@ -242,7 +252,9 @@ def validate_xray():
         score_orig, probs_orig = _score_clip_cxr(img)
         score = score_orig
         probs = probs_orig
-        if score_orig < 0.72:
+        # Never invert MONOCHROME2 DICOM pixels (polarity already normalized; avoids non-chest false positives)
+        allow_invert = str(dicom_meta.get("photometric") or "").upper() != "MONOCHROME2"
+        if allow_invert and score_orig < 0.72:
             try:
                 inv_img = ImageOps.invert(img.convert("RGB"))
                 score_inv, probs_inv = _score_clip_cxr(inv_img)

@@ -31,9 +31,10 @@ V26_DIR = Path(__file__).resolve().parent
 REPO_ROOT = V26_DIR.parents[1]
 DL_ROOT = REPO_ROOT / "deep-learning"
 V2_2_DIR = DL_ROOT / "spectra-lhi-v2_2"
-BACKEND_CNN_DIR = REPO_ROOT / "app-movil" / "backend-cnn"
+APP_MOVIL_DIR = REPO_ROOT / "app-movil"
+BACKEND_CNN_DIR = APP_MOVIL_DIR / "backend-cnn"
 
-for _p in (str(V26_DIR), str(DL_ROOT), str(V2_2_DIR), str(BACKEND_CNN_DIR)):
+for _p in (str(V26_DIR), str(DL_ROOT), str(V2_2_DIR), str(APP_MOVIL_DIR), str(BACKEND_CNN_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -109,23 +110,33 @@ def _parse_binary_label(val: Any) -> int:
 
 def _load_gray_image(path: Path) -> np.ndarray:
     if path.suffix.lower() == ".dcm":
-        import pydicom
-        from pydicom.pixel_data_handlers.util import apply_voi_lut
-
-        ds = pydicom.dcmread(str(path))
-        arr = ds.pixel_array.astype(np.float32)
-        slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
-        intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
-        arr = arr * slope + intercept
+        raw_bytes = path.read_bytes()
         try:
-            arr = apply_voi_lut(arr, ds).astype(np.float32)
-        except Exception:
-            pass
-        if str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).upper() == "MONOCHROME1":
-            arr = float(np.max(arr)) - arr
-        lo, hi = np.percentile(arr, [0.1, 99.9])
-        denom = max(float(hi - lo), 1e-6)
-        return np.clip((arr - float(lo)) / denom * 255.0, 0, 255).astype(np.uint8)
+            from dicom_utils import decode_dicom_to_gray_u8
+
+            gray_u8, _ = decode_dicom_to_gray_u8(raw_bytes)
+            return gray_u8
+        except ImportError:
+            import pydicom
+            from pydicom.pixel_data_handlers.util import apply_windowing
+
+            ds = pydicom.dcmread(str(path), force=True)
+            arr = ds.pixel_array
+            if hasattr(ds, "WindowCenter") and hasattr(ds, "WindowWidth"):
+                try:
+                    arr = apply_windowing(arr, ds)
+                except Exception:
+                    pass
+            arr = arr.astype(np.float32)
+            slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+            intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+            if abs(slope - 1.0) > 1e-6 or abs(intercept) > 1e-6:
+                arr = arr * slope + intercept
+            if str(getattr(ds, "PhotometricInterpretation", "MONOCHROME2")).upper() == "MONOCHROME1":
+                arr = float(np.max(arr)) - arr
+            lo, hi = np.percentile(arr, [0.5, 99.5])
+            denom = max(float(hi - lo), 1e-6)
+            return np.clip((arr - float(lo)) / denom * 255.0, 0, 255).astype(np.uint8)
 
     img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
     if img is None:

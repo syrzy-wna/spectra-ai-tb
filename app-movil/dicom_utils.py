@@ -1,12 +1,13 @@
 """Shared hospital DICOM & raster image helpers for SPECTRA backends."""
 
 from io import BytesIO
+import re
 from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
 import pydicom
-from pydicom.pixel_data_handlers.util import apply_modality_lut, apply_voi_lut
+from pydicom.pixel_data_handlers.util import apply_modality_lut, apply_voi_lut, apply_windowing
 
 _RASTER_MAGICS = (
     b"\x89PNG\r\n\x1a\n",  # PNG
@@ -46,8 +47,18 @@ def is_dicom_bytes(buf: bytes) -> bool:
         return False
 
 
+_CHEST_TOKEN_RE = re.compile(r"\b(?:CHEST|THORAX|CXR|LUNG|PULMON|DADA|CHES)\b", re.IGNORECASE)
+_NON_CHEST_MODALITIES = {"CT", "MR", "MRI", "US", "PT", "NM", "MG"}
+_NON_CHEST_BODY_RE = re.compile(
+    r"\b(?:COCCYX|SACRUM|PELVIS|ABDOMEN|SKULL|HEAD|BRAIN|C-?SPINE|CERVICAL|"
+    r"L-?SPINE|LUMBAR|KNEE|ANKLE|FOOT|HAND|WRIST|ELBOW|FOREARM|FEMUR|TIBIA|"
+    r"FIBULA|HIP|EXTREMITY|BREAST|MAMMO|DENTAL|JAW|SINUS|NECK)\b",
+    re.IGNORECASE,
+)
+
+
 def extract_dicom_chest_metadata(buf: bytes) -> Dict[str, str]:
-    """Return lowercase Modality / BodyPart / Description metadata for DICOM fast-path checks."""
+    """Return uppercase Modality / BodyPart / Photometric / View metadata for DICOM gate checks."""
     if not is_dicom_bytes(buf):
         return {}
     try:
@@ -56,26 +67,45 @@ def extract_dicom_chest_metadata(buf: bytes) -> Dict[str, str]:
         body_part = str(getattr(ds, "BodyPartExamined", "") or "").strip().upper()
         study_desc = str(getattr(ds, "StudyDescription", "") or "").strip().upper()
         series_desc = str(getattr(ds, "SeriesDescription", "") or "").strip().upper()
+        photometric = str(getattr(ds, "PhotometricInterpretation", "") or "").strip().upper()
+        view_position = str(getattr(ds, "ViewPosition", "") or "").strip().upper()
         return {
             "modality": modality,
             "body_part": body_part,
             "study_desc": study_desc,
             "series_desc": series_desc,
+            "photometric": photometric,
+            "view_position": view_position,
         }
     except Exception:
         return {}
 
 
-def is_chest_dicom_metadata(meta: Dict[str, str]) -> bool:
-    """Check whether DICOM header explicitly identifies a Chest/Thorax radiograph."""
+def is_non_chest_dicom_metadata(meta: Dict[str, str]) -> bool:
+    """Return True when DICOM header explicitly specifies a non-chest modality or body part."""
     if not meta:
         return False
-    mod = meta.get("modality", "")
+    mod = str(meta.get("modality", "") or "").strip().upper()
+    if mod in _NON_CHEST_MODALITIES:
+        return True
+    body_part = str(meta.get("body_part", "") or "").strip().upper()
+    if body_part and _NON_CHEST_BODY_RE.search(body_part) and not _CHEST_TOKEN_RE.search(body_part):
+        return True
+    return False
+
+
+def is_chest_dicom_metadata(meta: Dict[str, str]) -> bool:
+    """Check whether DICOM header explicitly identifies a Chest/Thorax radiograph."""
+    if not meta or is_non_chest_dicom_metadata(meta):
+        return False
+    mod = str(meta.get("modality", "") or "").strip().upper()
     if mod not in {"CR", "DX", "RG", "DR"}:
         return False
     combined = " ".join(
         [meta.get("body_part", ""), meta.get("study_desc", ""), meta.get("series_desc", "")]
     )
+    if _CHEST_TOKEN_RE.search(combined):
+        return True
     return any(tok in combined for tok in ("CHEST", "THORAX", "CXR", "LUNG", "PULMON", "DADA"))
 
 
@@ -92,6 +122,37 @@ def _normalize_to_u8_percentile(arr: np.ndarray) -> np.ndarray:
         f = (f - vmin) / (vmax - vmin)
         return (f * 255.0).clip(0, 255).astype(np.uint8)
     return np.zeros_like(f, dtype=np.uint8)
+
+
+def _apply_dicom_luts(arr: np.ndarray, ds: pydicom.Dataset) -> np.ndarray:
+    """Apply Modality LUT and VOI LUT / Windowing safely without pydicom float-LUT warnings."""
+    has_mod_seq = hasattr(ds, "ModalityLUTSequence")
+    try:
+        slope = float(getattr(ds, "RescaleSlope", 1.0) or 1.0)
+    except Exception:
+        slope = 1.0
+    try:
+        intercept = float(getattr(ds, "RescaleIntercept", 0.0) or 0.0)
+    except Exception:
+        intercept = 0.0
+    if has_mod_seq or abs(slope - 1.0) > 1e-6 or abs(intercept) > 1e-6:
+        try:
+            arr = apply_modality_lut(arr, ds)
+        except Exception:
+            pass
+
+    if hasattr(ds, "VOILUTSequence"):
+        try:
+            arr_int = np.rint(arr).astype(np.int32) if np.issubdtype(np.asarray(arr).dtype, np.floating) else arr
+            arr = apply_voi_lut(arr_int, ds)
+        except Exception:
+            pass
+    elif hasattr(ds, "WindowCenter") and hasattr(ds, "WindowWidth"):
+        try:
+            arr = apply_windowing(arr, ds)
+        except Exception:
+            pass
+    return arr
 
 
 def decode_dicom_to_gray_u8(buf: bytes) -> Tuple[np.ndarray, bool]:
@@ -133,15 +194,8 @@ def decode_dicom_to_gray_u8(buf: bytes) -> Tuple[np.ndarray, bool]:
         # Otherwise multi-frame monochrome (N, H, W) -> always select frame 0 consistently
         arr = arr[0]
 
-    # Single-frame monochrome: apply Modality LUT (RescaleSlope/Intercept) then VOI LUT / Windowing
-    try:
-        arr = apply_modality_lut(arr, ds)
-    except Exception:
-        pass
-    try:
-        arr = apply_voi_lut(arr, ds)
-    except Exception:
-        pass
+    # Single-frame monochrome: apply Modality LUT and VOI LUT / Windowing cleanly
+    arr = _apply_dicom_luts(arr, ds)
 
     arr = np.asarray(arr, dtype=np.float32)
     if photometric == "MONOCHROME1":
