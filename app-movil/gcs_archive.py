@@ -17,11 +17,12 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 import hashlib
+from io import BytesIO
 import json
 import os
 import sys
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
 _MYT = timezone(timedelta(hours=8))
@@ -128,6 +129,37 @@ def _build_uploader_summary(user_ctx: Optional[Dict[str, Any]], user_hash: str) 
     }
 
 
+def _redact_burned_in_corner_phi_png(png_bytes: bytes) -> Tuple[bytes, bool]:
+    """Lindungi privasi PDPA dengan menghitamkan teks PHI PACS pada bucu kiri-atas sebelum arkib GCS."""
+    if not png_bytes:
+        return png_bytes, False
+    flag = os.getenv("SPECTRA_GCS_REDACT_CORNER_PHI", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return png_bytes, False
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(BytesIO(png_bytes)) as im:
+            rgb = im.convert("RGB")
+            arr = np.asarray(rgb, dtype=np.uint8).copy()
+        h, w = arr.shape[:2]
+        if h < 100 or w < 100:
+            return png_bytes, False
+        y_end = max(1, int(round(0.075 * h)))
+        x_end = max(1, int(round(0.38 * w)))
+        strip = arr[:y_end, :x_end]
+        bright_frac = float(np.mean(strip.max(axis=2) >= 235))
+        if bright_frac < 0.0020:
+            return png_bytes, False
+        arr[:y_end, :x_end] = 0
+        out = BytesIO()
+        Image.fromarray(arr, mode="RGB").save(out, format="PNG")
+        return out.getvalue(), True
+    except Exception:
+        return png_bytes, False
+
+
 def _upload_blob(
     bucket: Any,
     object_name: str,
@@ -168,8 +200,10 @@ def archive_analysis_async(
         user_hash = _compute_user_hash(user_ctx)
         prefix = f"uploads/{now_myt.strftime('%Y/%m/%d')}/{now_myt.strftime('%H%M%S')}_{case_id}_{user_hash}/"
 
-        orig_bytes = _decode_data_url_bytes(original_b64)
-        ann_bytes = _decode_data_url_bytes(annotated_b64)
+        orig_bytes_raw = _decode_data_url_bytes(original_b64)
+        ann_bytes_raw = _decode_data_url_bytes(annotated_b64)
+        orig_bytes, orig_redacted = _redact_burned_in_corner_phi_png(orig_bytes_raw)
+        ann_bytes, ann_redacted = _redact_burned_in_corner_phi_png(ann_bytes_raw)
         rep_bytes = (report_html or "").encode("utf-8")
 
         meta_in = dict(metadata or {})
@@ -198,6 +232,7 @@ def archive_analysis_async(
                 "original_png_bytes": len(orig_bytes),
                 "annotated_png_bytes": len(ann_bytes),
                 "report_html_bytes": len(rep_bytes),
+                "corner_phi_redacted": bool(orig_redacted or ann_redacted),
             },
         }
         meta_bytes = json.dumps(full_meta, ensure_ascii=False, indent=2).encode("utf-8")

@@ -764,7 +764,7 @@ def evaluate_clinical_safety_rules(
     # JS-4: CTR tidak dapat diukur atau luar julat normal pada imej yang lulus QC
     # Langkau JS-4 secara terkawal apabila not_applicable_raddino atau partial_view (sudah ditangani oleh amaran Partial View QA)
     skip_ctr_raddino = str(sv2.get("ctr_reason") or "").strip().lower() in ("not_applicable_raddino", "partial_view")
-    if (not skip_ctr_raddino) and (not has_qa_suboptimal) and (not ctr_valid_flag or ctr_num is None or ctr_num > ctr_limit or ctr_num < 0.25):
+    if (not skip_ctr_raddino) and (not has_qa_suboptimal) and (not ctr_valid_flag or ctr_num is None or round(ctr_num, 2) > ctr_limit or ctr_num < 0.25):
         ctr_note_ms = "tidak dapat diukur" if (ctr_num is None or not ctr_valid_flag) else f"luar julat normal ({ctr_num:.2f})"
         ctr_note_en = "not measurable" if (ctr_num is None or not ctr_valid_flag) else f"out of reference range ({ctr_num:.2f})"
         _add_banner(
@@ -2480,7 +2480,7 @@ def generate_tb_report(
         ctr_num = None
 
     ap_ctr_caveat = bool(
-        ctr_num is not None and ctr_valid_flag and ctr_num > ctr_limit and has_cardio_cls and _cardio_pct < 25.0
+        ctr_num is not None and ctr_valid_flag and round(ctr_num, 2) > ctr_limit and has_cardio_cls and _cardio_pct < 25.0
     )
 
     has_safety_warning = bool(
@@ -2551,7 +2551,7 @@ def generate_tb_report(
         ctr_display_ms = f"{ctr_num:.2f}"
         ctr_display_en = f"{ctr_num:.2f}"
         ctr_pct_str = f"{ctr_num * 100.0:.1f}%"
-        if ctr_num > ctr_limit:
+        if round(ctr_num, 2) > ctr_limit:
             ctr_status_ms = f"Melebihi Julat Pediatrik (> {ctr_limit:.2f})" if is_pediatric else "Membesar / Kardiomegali (> 0.50)"
             ctr_status_en = f"Above Pediatric Range (> {ctr_limit:.2f})" if is_pediatric else "Cardiomegaly (> 0.50)"
             ctr_color = "#dc2626"
@@ -2641,7 +2641,7 @@ def generate_tb_report(
         ap_note_en = " CTR may appear elevated on AP projections or with suboptimal inspiration — correlate clinically." if ap_ctr_caveat else ""
 
         if ctr_num is not None and ctr_valid_flag:
-            if ctr_num > ctr_limit:
+            if round(ctr_num, 2) > ctr_limit:
                 ms_txt = (
                     f"<strong>Saiz Jantung (Nisbah CTR):</strong> CTR diukur pada <strong>{ctr_display_ms} ({ctr_pct_str})</strong> "
                     f"&mdash; melebihi paras rujukan {ctr_limit:.2f}. "

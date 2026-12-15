@@ -655,6 +655,22 @@ def _assess_cxr_quality_and_artifacts(
     }
 
 
+def _detect_cad_color_overlay(rgb: np.ndarray) -> bool:
+    """Kesan imej beranotasi / peta haba CAD pihak ketiga (cth. Lunit OT) berbanding radiograf DX asal."""
+    if rgb is None or rgb.ndim != 3 or rgb.shape[2] < 3 or rgb.size == 0:
+        return False
+    h, w = rgb.shape[:2]
+    if max(h, w) > 512:
+        sc = 512.0 / float(max(h, w))
+        small = cv2.resize(rgb[:, :, :3], (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
+    else:
+        small = rgb[:, :, :3]
+    chroma = small.max(axis=2).astype(np.int16) - small.min(axis=2).astype(np.int16)
+    frac_32 = float(np.mean(chroma > 32))
+    frac_45 = float(np.mean(chroma > 45))
+    return (frac_45 >= 0.0025) or (frac_32 >= 0.0065)
+
+
 def _generate_annotated_cxr(rgb: np.ndarray, prob_pct: float) -> tuple:
     """
     Menjana imej Chest X-Ray (CXR) dengan penandaan visual AI CAD (Computer-Aided Detection):
@@ -1399,6 +1415,19 @@ def _localize_quality_info(q_info: dict, lang: str) -> tuple[dict, str]:
             ),
         }, "Valid CXR — Suboptimal / Repeat (Monitor Capture)"
 
+    if bool(q_info.get("cad_overlay")):
+        return {
+            "has_artifact": True,
+            "cad_overlay": True,
+            "status": "Suboptimal / Annotated CAD Overlay Detected",
+            "artifact_type": "Third-Party CAD / Color Heatmap Overlay (OT)",
+            "warning_title": "Annotated CAD / Heatmap Overlay Detected — Upload Native Radiograph (DX/DICOM)",
+            "warning_message": (
+                "This image contains burned-in color heatmap/CAD annotations (such as a processed OT screen export) "
+                "which can distort independent AI scoring. Please upload the native unannotated radiograph (DX/DICOM) directly from PACS."
+            ),
+        }, "Valid CXR — Annotated CAD Overlay Detected"
+
     return {
         "has_artifact": True,
         "status": "Suboptimal Quality (External Artifacts / Foreign Body Detected)",
@@ -1541,6 +1570,29 @@ def _merge_monitor_photo_qa(quality_info: dict, is_monitor_photo: bool) -> dict:
     return quality_info
 
 
+def _merge_cad_overlay_qa(quality_info: dict, is_cad_overlay: bool) -> dict:
+    """Suntik amaran jika pengguna memuat naik tangkapan peta haba CAD pihak ketiga (Series OT)."""
+    if not is_cad_overlay or bool(quality_info.get("partial_view")):
+        return quality_info
+    if bool(quality_info.get("has_artifact")) and (
+        "monitor" in str(quality_info.get("status", "")).lower() or "moiré" in str(quality_info.get("status", "")).lower()
+    ):
+        return quality_info
+    return {
+        "has_artifact": True,
+        "cad_overlay": True,
+        "wire_score": int(quality_info.get("wire_score", 0) or 0),
+        "status": "Suboptimum / Imej Beranotasi CAD Dikesan",
+        "artifact_type": "Peta Haba / Anotasi CAD Pihak Ketiga (OT)",
+        "warning_title": "Imej Beranotasi / Peta Haba CAD Dikesan — Sila Muat Naik Radiograf Asal (DX/DICOM)",
+        "warning_message": (
+            "Imej ini mengandungi anotasi atau peta haba berwarna daripada perisian CAD luar (eksport OT), "
+            "yang boleh mengganggu ketepatan analisis AI bebas. Sila muat naik radiograf asal tanpa anotasi (DX/DICOM) daripada PACS."
+        ),
+        "boxes": list(quality_info.get("boxes") or []),
+    }
+
+
 def _is_report_owner_or_admin(rec: dict, user_doc: dict | None) -> bool:
     """Halang IDOR apabila pengesahan diaktifkan: benarkan pemilik laporan, admin, atau rekod legasi tanpa pemilik."""
     if user_doc is None:
@@ -1670,6 +1722,7 @@ def analyze_image():
                 )
                 quality_info = _merge_partial_view_qa(quality_info, v2_res)
                 quality_info = _merge_monitor_photo_qa(quality_info, is_mon)
+                quality_info = _merge_cad_overlay_qa(quality_info, _detect_cad_color_overlay(rgb))
                 probability = v2_res["overall_prob"]
                 raw_probability = v2_res["raw_infiltrate_prob"]
                 pct = round(probability * 100.0, 1)

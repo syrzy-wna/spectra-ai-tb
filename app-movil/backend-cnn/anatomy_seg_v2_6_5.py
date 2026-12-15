@@ -212,11 +212,27 @@ class AnatomySegV265:
             else:
                 rgb_3 = rgb
 
+            # Trim opaque dark PACS letterbox borders so 384px lung/heart segmentation keeps full resolution
+            gray_full = cv2.cvtColor(rgb_3, cv2.COLOR_RGB2GRAY)
+            row_mask = gray_full.mean(axis=1) > 12.0
+            col_mask = gray_full.mean(axis=0) > 12.0
+            y0, y1 = 0, in_h
+            x0, x1 = 0, in_w
+            if np.any(row_mask) and np.any(col_mask):
+                ys = np.where(row_mask)[0]
+                xs = np.where(col_mask)[0]
+                cy0, cy1 = int(ys[0]), int(ys[-1]) + 1
+                cx0, cx1 = int(xs[0]), int(xs[-1]) + 1
+                if (cy1 - cy0) >= int(0.55 * in_h) and (cx1 - cx0) >= int(0.55 * in_w) and (cy0 > 0 or cy1 < in_h or cx0 > 0 or cx1 < in_w):
+                    y0, y1, x0, x1 = cy0, cy1, cx0, cx1
+            work_rgb = rgb_3[y0:y1, x0:x1]
+            wh, ww = work_rgb.shape[:2]
+
             sz = self.input_size
-            scale = float(sz) / float(max(1, in_h, in_w))
-            new_h = max(1, int(round(in_h * scale)))
-            new_w = max(1, int(round(in_w * scale)))
-            resized = cv2.resize(rgb_3, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            scale = float(sz) / float(max(1, wh, ww))
+            new_h = max(1, int(round(wh * scale)))
+            new_w = max(1, int(round(ww * scale)))
+            resized = cv2.resize(work_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
             pad_top = (sz - new_h) // 2
             pad_bottom = sz - new_h - pad_top
             pad_left = (sz - new_w) // 2
@@ -232,20 +248,29 @@ class AnatomySegV265:
                 seg_logits = self.model(x_t)
                 seg_probs_sq = torch.sigmoid(seg_logits)[0, :3].cpu().numpy().astype(np.float32)
 
-            # Resize 96x96 seg probabilities back to 384x384, strip letterbox padding, then scale to (in_w, in_h)
+            # Resize 96x96 seg probabilities back to 384x384, strip letterbox padding, then scale to trimmed (ww, wh)
             unpadded_ch = []
             for ch_idx in range(3):
                 p_sq = cv2.resize(seg_probs_sq[ch_idx], (sz, sz), interpolation=cv2.INTER_LINEAR)
                 p_unpad = p_sq[pad_top : pad_top + new_h, pad_left : pad_left + new_w]
-                p_orig = cv2.resize(p_unpad, (in_w, in_h), interpolation=cv2.INTER_LINEAR)
+                p_orig = cv2.resize(p_unpad, (ww, wh), interpolation=cv2.INTER_LINEAR)
                 unpadded_ch.append(p_orig)
-            seg_orig = np.stack(unpadded_ch, axis=0)
+            seg_crop = np.stack(unpadded_ch, axis=0)
             dt_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         except Exception as exc:
             print(f"[AnatomySegV265] Inference fallback: {exc}", flush=True)
             return _empty_fallback("not_applicable_raddino")
 
-        return evaluate_anatomical_masks(seg_orig, wo_detected=wo_detected, latency_ms=dt_ms)
+        res = evaluate_anatomical_masks(seg_crop, wo_detected=wo_detected, latency_ms=dt_ms)
+        if y0 > 0 or y1 < in_h or x0 > 0 or x1 < in_w:
+            masks_dict = res.get("anatomy_masks") or {}
+            for m_key in ("right_lung", "left_lung", "heart", "thorax_mask_full"):
+                sub_m = masks_dict.get(m_key)
+                if sub_m is not None:
+                    full_m = np.zeros((in_h, in_w), dtype=bool)
+                    full_m[y0:y1, x0:x1] = np.asarray(sub_m, dtype=bool)
+                    masks_dict[m_key] = full_m
+        return res
 
 
 def evaluate_anatomical_masks(
